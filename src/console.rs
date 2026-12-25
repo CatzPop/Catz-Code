@@ -16,7 +16,9 @@
 //!   the exit code only appears in the summary text (`... completed (exit code 0)` / `failed with exit code 1`). `TaskStop` (input `task_id`) kills a task.
 //! * LIVE vs LAST POLLED: transcript / `.out` carry NO output for a running background task. Live tail = read the `output_file` tail
 //!   ([`read_file_tail`], [`refresh_live`]). If the file is gone (temp cleanup) the only text is what a `Read` of it returned, which the
-//!   transcript holds as an ordinary tool_result and which is not linked back here. Foreground commands only show output when they finish.
+//!   transcript holds as an ordinary tool_result and which is not linked back here.
+//! * A foreground command writes to such a file too (`b<random>.output`, made when it starts, gone when it ends), but nothing in the stream names it:
+//!   [`Parser::find_live`] takes the one file it can be, and none when there is a doubt (then its output shows when it finishes).
 //! * Visible terminal (`--term-mcp`, server `terminal`): tool_use `mcp__terminal__run` (input `command`, `description`, `timeout_ms`); its result is
 //!   plain text: the output, then a last line `Exit code N` with `is_error:true` for a non-zero exit. A `[Still running after N ms.` note means the
 //!   command is still going (kept Running until the next prompt). `mcp__terminal__interrupt` is not a command.
@@ -54,7 +56,7 @@ pub struct Entry {
     pub description: String,
     pub background: bool,
     pub task_id: Option<String>,
-    /// Where a background task's output grows live.
+    /// Where the output grows live: named by the stream for a background task, found by [`Parser::find_live`] for a foreground command.
     pub output_file: Option<String>,
     pub state: State,
     /// Last lines of output known from the stream (foreground result); for background use [`refresh_live`].
@@ -224,7 +226,7 @@ impl Parser {
         let content = e["message"]["content"].as_array();
         if ty == "user" && is_prompt(e) && self.entries.iter().any(|en| !en.background && en.is_running()) {
             // A new prompt means the turn ended: a foreground call still open was interrupted (its result never came).
-            for en in self.out().iter_mut().filter(|en| !en.background && en.is_running()) { en.state = State::Killed; en.ts_end = ts.clone(); }
+            for en in self.out().iter_mut().filter(|en| !en.background && en.is_running()) { en.state = State::Killed; en.ts_end = ts.clone(); en.live = false; en.output_file = None; }
             changed = true;
         }
         if ty == "assistant" {
@@ -270,6 +272,7 @@ impl Parser {
                 changed = true;
                 self.live_seen.remove(id); // the stream's text replaced the live tail: read the output file again
                 let en = &mut self.out()[i];
+                if !en.background { en.live = false; en.output_file = None; }
                 if en.shell == Shell::Terminal { terminal_result(en, &text, is_err, tail_lines, &ts); continue; }
                 let body = if sr.is_object() && (sr["stdout"].is_string() || sr["stderr"].is_string()) {
                     let (o, er) = (s(sr, "stdout").unwrap_or(""), s(sr, "stderr").unwrap_or(""));
@@ -309,14 +312,35 @@ impl Parser {
         true
     }
 
-    /// [`refresh_live`], reading a background entry's output file only when its size or time changed since the last read
+    /// Find the output file of the foreground command that runs (see the module doc; IO: backend threads only). Only when no other command of the
+    /// chat could own it: one runs, and one file that no background task has was made since it was asked for. (A subagent's command can still be taken
+    /// for it while its own waits for permission; its file goes when it ends, and then the next pass looks again.)
+    pub fn find_live(&mut self, root: &Path, session: &str) {
+        let mut open = self.entries.iter().enumerate().filter(|(_, e)| e.is_running() && e.shell != Shell::Terminal && (!e.background || e.output_file.is_none()));
+        let (Some((i, en)), None) = (open.next(), open.next()) else { return };
+        if en.background || en.output_file.is_some() || session.is_empty() { return; }
+        let Some(since) = en.ts_start.as_deref().and_then(crate::util::parse_iso) else { return };
+        let mut found = vec![];
+        for f in std::fs::read_dir(root).into_iter().flatten().flatten().filter_map(|d| std::fs::read_dir(d.path().join(session).join("tasks")).ok()).flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let Some(task) = name.strip_suffix(".output").filter(|t| t.starts_with('b') && !self.by_task.contains_key(*t)) else { continue };
+            let made = f.metadata().ok().and_then(|m| m.created().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+            if made >= since && !task.is_empty() { found.push(f.path()); }
+        }
+        if let [p] = found.as_slice() { let p = p.to_string_lossy().into_owned(); self.out()[i].output_file = Some(p); }
+    }
+
+    /// [`refresh_live`], reading an entry's output file only when its size or time changed since the last read
     /// (IO: backend threads only). True when an entry changed.
     pub fn refresh_live(&mut self, tail_lines: usize) -> bool {
         let mut changed = false;
         for i in 0..self.entries.len() {
             let en = &self.entries[i];
-            let Some(p) = en.output_file.as_ref().filter(|_| en.background) else { continue };
-            let Ok(md) = std::fs::metadata(p) else { continue };
+            let Some(p) = en.output_file.as_ref().filter(|_| en.background || en.is_running()) else { continue };
+            let Ok(md) = std::fs::metadata(p) else {
+                if !en.background { let id = en.tool_id.clone(); self.out()[i].output_file = None; self.live_seen.remove(&id); } // it ended (its result comes), or the file was another's
+                continue
+            };
             let sig = (md.len(), crate::util::mtime_ms(&md) as u64);
             if self.live_seen.get(&en.tool_id) == Some(&sig) { continue; }
             let (id, p) = (en.tool_id.clone(), p.clone());
@@ -348,6 +372,9 @@ pub fn parse_jsonl(text: &str, tail_lines: usize) -> Vec<Entry> {
     p.feed_jsonl(text, tail_lines);
     p.into_entries()
 }
+
+/// Where Claude Code keeps its commands' output files: `<here>/<hash>/<session>/tasks/`.
+pub fn tasks_root() -> std::path::PathBuf { std::env::var_os("CLAUDE_CODE_TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("claude") }
 
 /// Last `max_bytes` of a file as text (lossy; cut to a line start when it didn't start at 0). None if unreadable.
 pub fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
@@ -396,6 +423,46 @@ mod tests {
         assert_eq!(e[1].state, State::Failed(Some(3)));
         assert_eq!(e[1].shell, Shell::PowerShell);
         assert!(e[2].is_running() && !e[2].background);
+    }
+
+    #[test]
+    fn a_foreground_command_shows_its_output_live() {
+        let root = std::env::temp_dir().join(format!("catz-console-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tasks = root.join("0a1b").join("sess").join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let at = |mut v: Value, ts: &str| { v["timestamp"] = json!(ts); v };
+        const OLD: &str = "2020-01-01T00:00:00.000Z";
+        let run = |ts: &str| { let mut p = Parser::default(); p.feed(&at(tu("a", "Bash", json!({"command":"cargo build"})), ts), 5); p };
+        let look = |p: &mut Parser| { p.find_live(&root, "sess"); p.refresh_live(5) };
+        let file = |n: &str, t: &str| std::fs::write(tasks.join(n), t).unwrap();
+        let mut p = run(OLD);
+        file("a1.output", "an agent's");
+        assert!(!look(&mut p) && !p.entries[0].live, "no file of its own yet");
+        file("b1.output", "Compiling x\n");
+        assert!(look(&mut p));
+        assert_eq!((p.entries[0].live, p.entries[0].is_running(), p.entries[0].output_tail.as_str()), (true, true, "Compiling x"));
+        file("b1.output", "Compiling x\nCompiling y\n");
+        assert!(look(&mut p) && p.entries[0].output_tail.ends_with("y"));
+        // it ends: the file goes, then its result comes
+        std::fs::remove_file(tasks.join("b1.output")).unwrap();
+        assert!(!look(&mut p) && p.entries[0].output_tail.ends_with("y"), "the text stays until the result is there");
+        p.feed(&tr("a", "done", false, json!({"stdout":"done","stderr":""})), 5);
+        assert_eq!((p.entries[0].live, p.entries[0].output_file.is_none(), p.entries[0].output_tail.as_str()), (false, true, "done"));
+        // a doubt: none is taken
+        file("b2.output", "x");
+        let mut p = run("2999-01-01T00:00:00.000Z");
+        assert!(!look(&mut p), "a file from before it");
+        let mut p = run(OLD);
+        p.feed(&at(tu("b", "Bash", json!({"command":"ls"})), OLD), 5);
+        assert!(!look(&mut p), "two commands run");
+        file("b3.output", "y");
+        assert!(!look(&mut run(OLD)), "two files");
+        let mut p = Parser::default();
+        for l in [tu("tb", "Bash", json!({"command":"srv","run_in_background":true})), tr("tb", "Command running in background with ID: b2. Output is being written to: C:\\t\\b2.output.", false, json!({"backgroundTaskId":"b2"})), at(tu("a", "Bash", json!({"command":"make"})), OLD)] { p.feed(&l, 5); }
+        look(&mut p);
+        assert_eq!(p.entries[1].output_tail, "y", "the other one is a background task's");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

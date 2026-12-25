@@ -25,7 +25,7 @@ pub struct Build {
 
 impl Build {
     pub fn word(&self, now: f64) -> String {
-        if self.place > 0 { return format!("{} in line", nth(self.place)); }
+        if self.place > 0 { return if self.why.contains("paused") { "builds paused".into() } else { format!("{} in line", nth(self.place)) }; }
         if self.app { return "running".into(); }
         if self.testing { return "testing".into(); }
         // longer than last time: nobody knows how much is left (a build after a small change says nothing about a full one)
@@ -39,8 +39,8 @@ impl Build {
         let left = self.last - (now - self.run);
         format!("cargo {}: {} so far{}", self.args, dur(now - self.run), if self.last <= 0.0 || self.app { String::new() } else if left > 0.0 { format!(", about {} left", dur(left)) } else { ", longer than last time".into() })
     }
-    /// It has output to look at.
-    pub fn runs(&self) -> bool { self.place == 0 }
+    /// It builds or tests right now: neither waits nor is a program that `cargo run` started.
+    pub fn builds(&self) -> bool { self.place == 0 && !self.app }
 }
 
 fn nth(n: usize) -> String {
@@ -89,23 +89,41 @@ fn alive(pid: u32, start: u64) -> bool { crate::util::pid_alive(pid) && (start =
 
 /// The word for what a chat does, from its last activity line (`Summary::last_activity`): the tool call that runs ("Running Bash: cargo test"),
 /// the one before ("Last: Read: x.rs"), or its own words. Between two calls it keeps "reading" and "writing", or the word would jump all the time.
-pub fn act_word(line: &str) -> &'static str {
+/// The line has its command on one line and cut short: the whole one is among the chat's commands (`ran`), once the console has read it.
+pub fn act_word(line: &str, ran: &[crate::console::Entry]) -> &'static str {
     let (runs, what) = match (line.strip_prefix("Running "), line.strip_prefix("Last: ")) { (Some(x), _) => (true, x), (_, Some(x)) => (false, x), _ => return match line.split(' ').next() { Some("Editing" | "Writing") => "writing", Some("Reading") => "reading", _ => "thinking" } };
     let (tool, arg) = what.split_once(": ").unwrap_or((what, ""));
     let w = match tool {
         "Read" | "Grep" | "Glob" | "LS" | "WebFetch" | "WebSearch" | "ToolSearch" => "reading",
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "writing",
-        "Bash" | "PowerShell" | "run" | "Monitor" => command_word(arg),
+        "Bash" | "PowerShell" | "run" | "Monitor" => command_word(ran.iter().rev().find(|e| e.is_running() && crate::util::clip(&e.command, 140) == arg).map_or(arg, |e| &e.command)),
         _ if what.contains(' ') && arg.is_empty() => command_word(what),
         _ => "working",
     };
     if runs || matches!(w, "reading" | "writing") { w } else { "thinking" }
 }
 
-/// The commands of a shell line: cut at `&&`, `||`, `;`, `|` and line ends that are not inside quotes.
+/// A script without the text it feeds to a command (`<<EOF` up to its `EOF`), its lines that go on after a `\` made one.
+fn no_heredocs(cmd: &str) -> String {
+    let (mut out, mut end) = (String::new(), None::<String>);
+    for l in cmd.replace("\r\n", "\n").replace("\\\n", " ").lines() {
+        if let Some(e) = &end { if l.trim() == e { end = None; } continue; }
+        if let Some((_, r)) = l.split_once("<<").filter(|(_, r)| !r.starts_with('<')) {
+            let r = r.trim_start_matches('-').trim_start().trim_start_matches(['"', '\'']);
+            end = Some(r.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect()).filter(|e: &String| e.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+        }
+        out.push_str(l); out.push('\n');
+    }
+    out
+}
+
+/// The commands of a shell script: cut at `&&`, `||`, `;`, `|` and line ends that are not inside quotes, without its comments.
 fn pieces(cmd: &str) -> Vec<String> {
-    let (mut v, mut quote) = (vec![String::new()], None);
-    for c in cmd.chars() {
+    let (mut v, mut quote, mut note) = (vec![String::new()], None, false);
+    for c in no_heredocs(cmd).chars() {
+        if note && c != '\n' { continue; }
+        note = quote.is_none() && c == '#' && v.last().unwrap().trim().is_empty();
+        if note { continue; }
         match quote { Some(q) if q == c => quote = None, None if matches!(c, '"' | '\'') => quote = Some(c), None if matches!(c, ';' | '|' | '&' | '\n') => { v.push(String::new()); continue; } _ => {} }
         v.last_mut().unwrap().push(c);
     }
@@ -169,7 +187,8 @@ impl Said {
     /// `writes` = it is typing a file right now (known before its log has it).
     pub fn word(&self, chat: &str, status: Status, writes: bool) -> Option<String> {
         if !matches!(status, Status::Work | Status::Wait) { return None; }
-        if let Some(b) = self.build(chat) { return Some(b.word(crate::util::now_ms())); }
+        // (a program that `cargo run` started can run for hours: what the chat does meanwhile says more)
+        if let Some(b) = self.build(chat).filter(|b| !b.app || status == Status::Wait) { return Some(b.word(crate::util::now_ms())); }
         if status != Status::Work { return None; }
         if writes { return Some("writing".into()); }
         self.acts.get(chat).or_else(|| if chat.starts_with("home-") { DEMO.acts.get(chat) } else { None }).map(|w| w.to_string())
@@ -182,7 +201,7 @@ static DEMO: LazyLock<Said> = LazyLock::new(|| {
     let id = |name: &str| s.sessions.iter().find(|x| x.name == name).map(|x| x.session_id.clone()).unwrap_or_default();
     let b = |place, ago: f64, last: f64, args: &str| Build { place, at: t - ago, run: t - ago, last, args: args.into(), ..Default::default() };
     let builds = [(id("Erosion pass"), b(0, 541_500.0, 1_320_000.0, "build --release")), (id("Patrol + chase"), b(2, 90_000.0, 60_000.0, "test ai::"))].into_iter().collect();
-    Said { builds: Arc::new(builds), acts: Arc::new(s.sessions.iter().filter_map(|x| Some((x.session_id.clone(), act_word(x.last_activity.as_deref()?)))).collect()) }
+    Said { builds: Arc::new(builds), acts: Arc::new(s.sessions.iter().filter_map(|x| Some((x.session_id.clone(), act_word(x.last_activity.as_deref()?, &[])))).collect()) }
 });
 
 #[cfg(test)]
@@ -258,7 +277,21 @@ mod tests {
             ("Running Bash: rg \"cargo test|a;b\" src | head -3", "reading"), ("Running Bash: cat a.txt; ./deploy.sh", "running"), ("Running PowerShell: Get-Content x", "reading"),
             ("Running Bash: npm run build", "building"), ("Running run: python -m pytest -q", "testing"), ("Running Bash: node tests/test.js", "testing"), ("Running Bash: RUST_LOG=1 cargo run", "running"),
             ("Last: Bash: cargo test", "thinking"), ("I found the cause.", "thinking"), ("You: go on", "thinking"), ("", "thinking"),
-        ] { assert_eq!(act_word(line), w, "{line}"); }
+        ] { assert_eq!(act_word(line, &[]), w, "{line}"); }
+    }
+
+    #[test]
+    fn a_script_of_several_lines_is_read_whole() {
+        let word = |cmd: &str| {
+            let l = serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":cmd}}]}});
+            act_word(&format!("Running {}", crate::util::describe_tool("Bash", &serde_json::json!({"command":cmd}))), &crate::console::parse_entries(&[l], 5))
+        };
+        for (cmd, w) in [
+            ("cd /d/app\nnpm test", "testing"), ("# don't skip any\npytest -q", "testing"), ("cd /d/app\r\ncargo build", "building"), ("cargo \\\n  test", "testing"),
+            ("cat <<'EOF'\nnpm test\nEOF\nls", "reading"), ("cat <<EOF\nit's\nEOF\ncargo check", "building"), ("echo \"a # b\"; cargo test", "testing"), ("grep x <<< \"$a\"\ncargo test", "testing"),
+        ] { assert_eq!(word(cmd), w, "{cmd}"); }
+        assert_eq!(word(&format!("cd {}\ncargo test", "x/".repeat(100))), "testing", "past where the line is cut");
+        assert_eq!(act_word("Running Bash: ls", &crate::console::parse_entries(&[serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"cargo test"}}]}})], 5)), "reading", "another command's text doesn't count");
     }
 
     #[test]
@@ -271,6 +304,11 @@ mod tests {
         s.builds = Arc::new([("a".to_string(), Build { place: 12, ..Default::default() })].into());
         assert_eq!(s.word("a", Status::Wait, false).as_deref(), Some("12th in line"), "its turn is over, its build isn't");
         assert_eq!((s.word("a", Status::Need, false), s.word("b", Status::Work, false)), (None, None));
+        s.builds = Arc::new([("a".to_string(), Build { place: 2, why: "builds are paused by the user".into(), ..Default::default() })].into());
+        assert_eq!(s.word("a", Status::Work, false).as_deref(), Some("builds paused"));
+        // a server that `cargo run` started hours ago
+        s.builds = Arc::new([("a".to_string(), Build { app: true, ..Default::default() })].into());
+        assert_eq!((s.word("a", Status::Work, false).as_deref(), s.word("a", Status::Work, true).as_deref(), s.word("a", Status::Wait, false).as_deref()), (Some("reading"), Some("writing"), Some("running")));
     }
 
     #[test]

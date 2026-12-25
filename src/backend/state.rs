@@ -683,7 +683,7 @@ impl Backend {
             changed |= fresh;
             let c = &mut st.p;
             if changed { prof.time("trim", || c.parser.trim(crate::console::KEEP_FINISHED)); }
-            changed |= prof.time("live", || c.parser.refresh_live(crate::console::KEEP_LINES));
+            changed |= prof.time("live", || { if live { c.parser.find_live(&crate::console::tasks_root(), id); } c.parser.refresh_live(crate::console::KEEP_LINES) });
             n_changed += changed as usize;
             // A chat whose process is gone shows its running commands as stopped: a copy, kept until something changes.
             let entries = if live || !c.parser.entries.iter().any(|e| e.is_running()) { c.dead = None; c.parser.entries.clone() } else {
@@ -1307,7 +1307,7 @@ impl Backend {
         }).collect();
         prof.mark("chat_topics");
         let last_action: HashMap<String, String> = out.iter().filter_map(|s| last_action_line(console.get(&s.session_id).map(|v| v.as_slice()), s.last_activity.as_deref()).map(|l| (s.session_id.clone(), l))).collect();
-        crate::buildq::set_acts(out.iter().filter(|s| s.live && s.level == Level::Busy).map(|s| (s.session_id.clone(), crate::buildq::act_word(s.last_activity.as_deref().unwrap_or("")))).collect());
+        crate::buildq::set_acts(out.iter().filter(|s| s.live && s.level == Level::Busy).map(|s| (s.session_id.clone(), crate::buildq::act_word(s.last_activity.as_deref().unwrap_or(""), console.get(&s.session_id).map_or(&[], |v| v.as_slice())))).collect());
         let (changes_sig, changes) = { let c = self.changes_out.lock().unwrap(); (c.0, c.1.clone()) };
         let (git_sig, git) = { let c = self.git_out.lock().unwrap(); (c.0, c.1.clone()) };
         prof.mark("last_action");

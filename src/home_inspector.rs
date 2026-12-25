@@ -117,7 +117,7 @@ pub fn command_log<'a>(entries: &'a [Entry], dir: &str) -> Vec<LogLine<'a>> {
         for ln in e.output_tail.trim_end().lines() { v.push(LogLine { kind: LogKind::Out, text: Cow::Borrowed(ln.trim_end()) }); }
         let mut s = match e.state {
             State::Running if e.background => if e.live { "running in background, output is live".to_string() } else { "running in background".to_string() },
-            State::Running => "running, output shows when it finishes".to_string(),
+            State::Running => if e.live { "running, output is live" } else { "running, output shows when it finishes" }.to_string(),
             State::Exited(c) => format!("exit {c}"),
             State::Failed(Some(c)) => format!("failed, exit {c}"),
             State::Failed(None) => "failed".to_string(),

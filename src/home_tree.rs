@@ -244,9 +244,9 @@ fn row_does(c: &ChatBox, said: &crate::buildq::Said, st: &HomeState) -> Option<S
     said.word(&c.id, c.status, st.code_live.get(&c.id).is_some_and(|l| matches!(l.name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit")))
 }
 
-/// A click on a chat's row opens it; one whose build runs opens on its Console tab, where the build's output is.
+/// A click on a chat's sidebar row opens it; one whose build runs asks for its Console tab, where the build's output is (`Ui::output_tab`).
 fn chat_click(layout: &Layout, c: &ChatBox, said: &crate::buildq::Said, st: &HomeState) -> Option<HomeAction> {
-    if row_does(c, said, st).is_none() || !said.build(&c.id).is_some_and(|b| b.runs()) { return layout.action_for(&Hit::Chat(c.id.clone())); }
+    if row_does(c, said, st).is_none() || !said.build(&c.id).is_some_and(|b| b.builds()) { return layout.action_for(&Hit::Chat(c.id.clone())); }
     crate::buildq::ask_output(&c.id);
     Some(HomeAction::OpenChat(c.id.clone()))
 }
@@ -631,24 +631,26 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             // measured first, so a narrow row drops the right things: the odd model, then the number, before the name (kept to ~90 px) and the wait words (~40 px) get cut
             let small = FontId::proportional(10.0 * k);
             let small_w = |t: &str| if t.is_empty() { 0.0 } else { p.layout_no_wrap(t.to_string(), small.clone(), *DIM).size().x };
-            // (a chat that waits for its own build: the build's word says it better)
-            let (wait, wc) = if cb.status == Status::Wait && row_does(cb, &said, st).is_some() { (String::new(), *DIM) } else { row_wait(cb) };
+            // what a working chat does ("writing", "building 41%") stands where the others have their model and spend (its hover has those)
+            let does = row_does(cb, &said, st);
+            let does_col = if said.build(&cb.id).is_some_and(|b| b.place > 0) { alpha(*DIM, 0.85) } else { BUSY };
+            // (a chat that waits for its own build: the build's word says it better, and keeps its room on a tight row as the wait words do)
+            let own = does.clone().filter(|_| cb.status == Status::Wait);
+            let (wait, wc) = match &own { Some(w) => (w.clone(), does_col), None => row_wait(cb) };
             let wait_full = small_w(&wait);
             let wait_min = if wait.is_empty() { 0.0 } else { wait_full.min(40.0 * k) + 7.0 * k };
             let title_font = FontId::proportional(12.0 * k);
             let title_w = p.layout_no_wrap(cb.title.clone(), title_font.clone(), *TEXT).size().x;
             let name_min = title_w.min(90.0 * k);
             let spend_only = cb.spend.as_deref().map(|s| s.strip_suffix(" tokens").unwrap_or(s).to_string()).unwrap_or_default();
-            // what a working chat does ("writing", "building 41%") stands where the others have their model and spend (its hover has those)
-            let does = row_does(cb, &said, st);
-            let nums = match &does { Some(w) => [w.clone(), w.clone(), String::new()], None => [row_spend(cb), spend_only, String::new()] };
+            let nums = match &does { _ if own.is_some() => Default::default(), Some(w) => [w.clone(), w.clone(), String::new()], None => [row_spend(cb), spend_only, String::new()] };
             let num_w = |t: &str| if t.is_empty() { 0.0 } else { small_w(t) + 6.0 * k };
             let new_font = semibold(10.0 * k);
             let new_w = if cb.unseen { p.layout_no_wrap("new".into(), new_font.clone(), OK).size().x + 7.0 * k } else { 0.0 };
             let files_w = [false, true].map(|short| if cb.changed > 0 { small_w(&files_word(cb.changed, short)) + 7.0 * k } else { 0.0 });
             let wait_whole = if wait.is_empty() { 0.0 } else { wait_full + 7.0 * k };
             let (files_short, n) = chat_fit(right - nx, title_w, name_min, new_w + if cb.credit { 14.0 * k } else { 0.0 }, files_w, [num_w(&nums[0]), num_w(&nums[1]), 0.0], [wait_whole, wait_min]);
-            if !nums[n].is_empty() { right -= rline(&p, right, cy, &nums[n], small.clone(), if does.is_some() && !said.build(&cb.id).is_some_and(|b| !b.runs()) { BUSY } else { alpha(*DIM, 0.85) }, 100.0 * k) + 6.0 * k; }
+            if !nums[n].is_empty() { right -= rline(&p, right, cy, &nums[n], small.clone(), if does.is_some() { does_col } else { alpha(*DIM, 0.85) }, 100.0 * k) + 6.0 * k; }
             // files this chat changed that aren't committed yet ("3 files", on a tight row "3"; the row's hover says it in full)
             if cb.changed > 0 { right -= rline(&p, right, cy, &files_word(cb.changed, files_short), small.clone(), *DIM, 100.0 * k) + 7.0 * k; }
             if cb.credit {
@@ -709,7 +711,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             if !sub.is_empty() && !one { line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), if cb.failed || !cb.wait.is_empty() { alpha(c, 0.85) } else { alpha(*DIM, 0.8) }, (sub_right - r.min.x - 34.0).max(20.0)); }
         }
         let rsp = if side { rsp.on_hover_text(match said.build(&cb.id).filter(|_| row_does(cb, &said, st).is_some()) { Some(b) => format!("{}\n{}", row_tip(cb), b.tip(crate::util::now_ms())), None => row_tip(cb) }) } else { rsp };
-        if rsp.clicked() { out.extend(chat_click(layout, cb, &said, st)); }
+        if rsp.clicked() { out.extend(if side { chat_click(layout, cb, &said, st) } else { layout.action_for(&Hit::Chat(cb.id.clone())) }); }
         rsp.context_menu(|ui| {
             if ui.button("Open beside").on_hover_text("Open this chat in the second pane, next to what is open").clicked() { out.push(HomeAction::OpenBeside(cb.id.clone())); ui.close(); }
             if !cb.cwd.is_empty() && ui.button("Open folder").clicked() { out.push(HomeAction::OpenFolder(cb.cwd.clone())); ui.close(); }
