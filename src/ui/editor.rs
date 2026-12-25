@@ -1340,6 +1340,7 @@ pub fn bench() {
     say("type", 60, &mut |_| r.frame(vec![Event::Text("x".into())]));
     r.key(Key::F, ctrl); r.frame(vec![Event::Text("items".into())]); r.click(mid);
     say("type with find open", 60, &mut |_| r.frame(vec![Event::Text("x".into())]));
+    super::code_view::bench();
 }
 
 #[cfg(test)]
