@@ -536,9 +536,10 @@ fn pattern(p: &str, path: &str) -> bool {
 }
 
 /// A commit as the reflog has it (`at` in ms, whole seconds). The committer's time: an amended commit keeps its author's, and both are in there.
-/// `how` = what the reflog says of it (`revert: Revert "x"`, `commit (amend): x`), a line per entry.
+/// `how` = what the reflog says of it (`revert: Revert "x"`, `commit (amend): x`), a line per entry. `short` = the id as a command's output has it; git gets
+/// the whole one, as it takes a short one for a tag or branch of that name.
 #[derive(Clone, Debug)]
-struct Made { sha: String, at: f64, how: String, subject: String, files: Vec<String> }
+struct Made { sha: String, short: String, at: f64, how: String, subject: String, files: Vec<String> }
 /// An entry of the reflog as it stands there, newest first: `HEAD` went to `sha` at `at` (ms, whole seconds).
 #[derive(Clone, Debug)]
 struct Step { sha: String, at: f64, how: String }
@@ -825,10 +826,10 @@ impl Repos {
         if self.made.get(root).is_some_and(|m| m.read > run.end + 1000.0) { return Some(()); }
         let at = crate::util::now_ms();
         // The reflog is this worktree's own, and still has what was amended or rebased since.
-        let log = self.git(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--date=unix", "--format=%x00%h%x00%ct%x00%gd%x00%gs%x00%s"])?;
+        let log = self.git(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--date=unix", "--format=%x00%H%x00%h%x00%ct%x00%gd%x00%gs%x00%s"])?;
         let (mut made, mut steps): (Vec<Made>, Vec<Step>) = (vec![], vec![]);
         let mut place: HashMap<String, usize> = HashMap::new();
-        for [sha, when, entry, how, rest] in records(&log) {
+        for [sha, short, when, entry, how, rest] in records(&log) {
             // (The files stand on lines of their own after the subject.)
             let mut l = rest.lines();
             let subject = l.next().unwrap_or("");
@@ -839,7 +840,7 @@ impl Repos {
             // (A checkout or reset to a commit is an entry of it too.)
             if let Some(&i) = place.get(sha) { made[i].how.push('\n'); made[i].how.push_str(how); continue; }
             place.insert(sha.into(), made.len());
-            made.push(Made { sha: sha.into(), at: when * 1000.0, how: how.into(), subject: subject.into(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() });
+            made.push(Made { sha: sha.into(), short: short.into(), at: when * 1000.0, how: how.into(), subject: subject.into(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() });
         }
         self.made.insert(root.into(), Log { read: at, made, steps });
         Some(())
@@ -855,7 +856,7 @@ impl Repos {
         let meanwhile: Vec<&Made> = self.made[root].made.iter().filter(|m| made_here(m) && meanwhile(run, m.at)).collect();
         let by_itself = |m: &Made| m.how.lines().any(|h| makes.iter().any(|v| verb(h, v)));
         let mut mine: Vec<&Made> = meanwhile.iter().copied().filter(|m| by_itself(m) || says(&run.cmd, &m.subject)).collect();
-        if mine.is_empty() && meanwhile.len() == 1 && run.out.contains(&meanwhile[0].sha) { mine = meanwhile; }
+        if mine.is_empty() && meanwhile.len() == 1 && run.out.contains(&meanwhile[0].short) { mine = meanwhile; }
         let mine: Vec<Made> = mine.into_iter().cloned().collect();
         self.show(run, root, roots, mine, known, out)
     }
@@ -881,13 +882,13 @@ impl Repos {
         let there: HashSet<String> = roots.iter().filter_map(|r| self.made.get(r)).flat_map(|l| &l.made).filter(|m| made_here(m) && meanwhile(run, m.at)).map(|m| m.subject.clone()).collect();
         let mut out: Vec<Made> = vec![];
         for m in moves {
-            let log = self.git(root, &["log", "-n", "1000", "--no-merges", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x00%h%x00%ct%x00%s", "--end-of-options", &format!("{}..{}", m.from, m.last), "--"])?;
-            for [sha, when, rest] in records(&log) {
+            let log = self.git(root, &["log", "-n", "1000", "--no-merges", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x00%H%x00%h%x00%ct%x00%s", "--end-of-options", &format!("{}..{}", m.from, m.last), "--"])?;
+            for [sha, short, when, rest] in records(&log) {
                 let mut l = rest.lines();
                 let subject = l.next().unwrap_or("");
                 let at = when.parse::<f64>().unwrap_or(0.0) * 1000.0;
                 if !meanwhile(run, at) || there.contains(subject) || !says(&run.cmd, subject) || out.iter().any(|m| m.sha == sha) { continue; }
-                out.push(Made { sha: sha.into(), at, how: String::new(), subject: subject.into(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() });
+                out.push(Made { sha: sha.into(), short: short.into(), at, how: String::new(), subject: subject.into(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() });
             }
         }
         Some(out)
@@ -1616,23 +1617,39 @@ mod tests {
     /// The subject of a commit that a merge brought in holds a whole record of the reflog, with an option as its id. Git once got that as an argument.
     #[test]
     fn a_message_gives_git_no_option() {
-        let r = Repo::new("shell-forged", &["a.rs", "b.rs"]);
-        r.git(&["branch", "-M", "main"], 0); r.git(&["checkout", "-q", "-b", "side"], 1);
-        r.put("a.rs", "side\n", 1);
         let at = (crate::util::parse_iso(&Repo::at(5)).unwrap() / 1000.0) as u64;
-        r.git(&["commit", "-qam", &format!("Fix typo\x1e--output=kept.txt\x1f{at}\x1fHEAD@{{{at}}}\x1fcommit: x\x1ffix: a")], 1);
-        r.git(&["checkout", "-q", "main"], 2); r.git(&["merge", "-q", "side"], 5);
-        r.put("a.rs", "side\n", 5); r.put("kept.txt", "mine\n", 0);
-        let there = || { let mut v: Vec<_> = std::fs::read_dir(&r.dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect(); v.sort(); v };
-        let before = there();
-        // `brought`, then `merged` and `show`.
-        for (id, cmd) in [("t1", "git pull; test a.rs"), ("t2", "git pull; git commit -m 'fix: b'"), ("t3", "git commit -m 'fix: a'")] {
+        let mut wrote = vec![];
+        // `brought`, `merged` and `show`. (`how` = what the made-up entry says: one of a commit counts as the command's own, and `brought` isn't asked.)
+        for (id, how, cmd) in [("brought", "x", "git pull; test a.rs"), ("merged", "x", "git pull; git commit -m 'fix: b'"), ("show", "commit: x", "git commit -m 'fix: a'")] {
+            let r = Repo::new(&format!("shell-forged-{id}"), &["a.rs"]);
+            r.git(&["branch", "-M", "main"], 0); r.git(&["checkout", "-q", "-b", "side"], 1);
+            r.put("a.rs", "side\n", 1);
+            r.git(&["commit", "-qam", &format!("Fix typo\x1e--output=kept.txt\x1f{at}\x1fHEAD@{{{at}}}\x1f{how}\x1ffix: a")], 1);
+            r.git(&["checkout", "-q", "main"], 2); r.git(&["merge", "-q", "side"], 5);
+            r.put("a.rs", "side\n", 5); r.put("kept.txt", "mine\n", 0);
+            let there = || { let mut v: Vec<_> = std::fs::read_dir(&r.dir).unwrap().map(|e| { let e = e.unwrap(); (e.file_name(), std::fs::read(e.path()).unwrap_or_default()) }).collect(); v.sort(); v };
+            let before = there();
             let (mut p, mut repos) = (crate::code::Parser::default(), asks(&r.root));
             r.run(&mut p, id, cmd, 4, 7);
             p.look("me", &mut repos, LONG);
-            assert_eq!((there(), std::fs::read_to_string(r.dir.join("kept.txt")).unwrap().as_str()), (before.clone(), "mine\n"), "{cmd}");
-            assert!(p.edits.is_empty() && repos.fails.is_empty(), "{cmd}");
+            if there() != before { wrote.push(id); } else { assert!(p.edits.is_empty() && repos.fails.is_empty(), "{id}"); }
         }
+        assert!(wrote.is_empty(), "git wrote a file in {wrote:?}");
+    }
+
+    /// A pull can bring a tag with the short id of any commit as its name, and git takes `abc1234` for the tag.
+    #[test]
+    fn a_tag_is_not_taken_for_a_commit() {
+        let r = Repo::new("shell-tag", &["a.rs"]);
+        r.git(&["branch", "-M", "main"], 0); r.git(&["checkout", "-q", "-b", "side"], 1);
+        r.put("a.rs", "side\n", 1); r.git(&["commit", "-qam", "side"], 1); r.git(&["checkout", "-q", "main"], 2);
+        let short = git_out(&r.root, &["rev-parse", "--short", "HEAD"]).unwrap();
+        r.git(&["tag", short.trim(), "side"], 5); r.git(&["merge", "-q", "side"], 5);
+        r.put("a.rs", "side\n", 5);
+        let mut p = crate::code::Parser::default();
+        r.run(&mut p, "t1", "git pull; test a.rs", 4, 7);
+        p.look("me", &mut asks(&r.root), LONG);
+        assert!(p.edits.is_empty(), "the merge wrote a.rs: {:?}", r.of(&p, "t1"));
     }
 
     /// What a merge wrote isn't its command's, though that names it; what the command wrote after it is.
