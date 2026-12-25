@@ -1281,6 +1281,12 @@ mod tests {
         assert_eq!(show(vec![line("x", "go", 100_000.0), it(FeedKind::Tool, "Bash", 101_000.0), line("b", PIC, 220_000.0)], &[aside("b", PIC, 130_000.0)]), [None, b]);
         // The same after the chat's process restarted (its asides are gone).
         assert_eq!(show(vec![line("b", PIC, 220_000.0)], &[]), [b]);
+        // Two logged as one line that can't be told apart: one row with both pictures, and both replies under it in order.
+        let mut feed = vec![line("a b", "[2 images attached]\n\nhi", 220_000.0)];
+        let reply = |id: &str, r: &str| Aside { reply: Some((r.into(), 1.0)), ..aside(id, PIC, 130_000.0) };
+        super::Backend::with_asides(&mut feed, &[reply("a", "one"), reply("b", "two")]);
+        assert_eq!(feed.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["[2 images attached]\n\nhi", "one", "two"]);
+        assert_eq!(super::Backend::pics_in(&feed, &all)[&0].iter().map(|t| Some(t.uid)).collect::<Vec<_>>(), [a, b]);
         // A long text is cut in the feed, and a linked chat's note stands in front of it.
         let long = format!("{PIC}\n\n{}", "word ".repeat(2000));
         assert_eq!(show(vec![line("b", &format!("{PIC}\n\nnote\n\nword word…"), 130_100.0)], &[aside("b", &long, 130_000.0)]), [b]);

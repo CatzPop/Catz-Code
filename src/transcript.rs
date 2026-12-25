@@ -14,7 +14,8 @@ pub struct FeedItem {
     pub kind: FeedKind,
     pub text: String,
     pub ts: f64,
-    /// A tool line: the call's id. Your line: the message's id in the log (`uuid`; the one `Chat::write_message` gave it).
+    /// A tool line: the call's id. Your line: the message's id in the log (`uuid`; the one `Chat::write_message` gave it), or several with a
+    /// space between (`merged_sends`).
     pub tool_id: Option<String>,
     pub done: bool,
 }
@@ -692,6 +693,23 @@ impl Transcripts {
 
 const TAIL_BYTES: u64 = 256 * 1024;
 
+/// Messages still waiting when a turn ended, which Claude Code (2.1.354) logs as one line: their blocks in a row, the last one's id as `uuid`
+/// and the others' in `mergedSendUuids`, in order. Each message is its pictures, then its words: (ids, pictures, words) per message, or all of
+/// them as one when the blocks don't say whose they are (a picture without words, then a message without a picture). None = not such a line.
+fn merged_sends(e: &Value) -> Option<Vec<(String, usize, String)>> {
+    let mut ids: Vec<&str> = e["mergedSendUuids"].as_array().filter(|a| !a.is_empty())?.iter().filter_map(|v| v.as_str()).collect();
+    ids.push(vstr(e, "uuid")?);
+    let mut rows: Vec<(usize, &str)> = vec![];
+    let mut imgs = 0;
+    for b in e["message"]["content"].as_array()? {
+        match vstr(b, "type") { Some("image") => imgs += 1, Some("text") => rows.push((std::mem::take(&mut imgs), vstr(b, "text").unwrap_or(""))), _ => {} }
+    }
+    if imgs > 0 { rows.push((imgs, "")); }
+    if rows.len() == ids.len() { return Some(ids.iter().zip(rows).map(|(id, (n, t))| (id.to_string(), n, t.trim().to_string())).collect()); }
+    let words = rows.iter().map(|r| r.1.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+    Some(vec![(ids.join(" "), rows.iter().map(|r| r.0).sum(), words)])
+}
+
 fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) -> Summary {
     let full = text_limit > 900;
     // The open chat reads more: screenshots in a transcript are huge lines that would leave only a few steps in 256 KB.
@@ -739,6 +757,13 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                     s.last_user_prompt = Some(clip(c, 300));
                     s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
                     feed.push(FeedItem { kind: FeedKind::User, text: cut(c, if full { 6000 } else { 600 }), ts, tool_id: vstr(e, "uuid").map(Into::into), done: false });
+                }
+            } else if let Some(rows) = merged_sends(e) {
+                for (ids, imgs, words) in rows {
+                    let text = crate::attach::feed_text(&words, imgs);
+                    s.last_user_prompt = Some(clip(if words.is_empty() { &text } else { &words }, 300));
+                    s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
+                    feed.push(FeedItem { kind: FeedKind::User, text: cut(&text, if full { 6000 } else { 600 }), ts, tool_id: Some(ids), done: false });
                 }
             } else if let Some(arr) = m["content"].as_array() {
                 // Images you attached are top-level blocks (a tool's screenshots sit inside its tool_result).
@@ -1076,6 +1101,19 @@ mod tests {
         let _ = std::fs::remove_file(&f);
         assert_eq!(s.feed.iter().map(|x| (x.tool_id.as_deref(), x.done)).collect::<Vec<_>>(), [(Some("m1"), false), (Some("m2"), false), (Some("m3"), false)]);
         assert!(s.feed[2].text.starts_with("[image attached]") && s.feed[2].text.len() < 7000, "cut, and still known by its id");
+    }
+
+    #[test]
+    fn messages_logged_as_one_line_are_told_apart() {
+        let pic = || serde_json::json!({ "type": "image" });
+        let say = |t: &str| serde_json::json!({ "type": "text", "text": t });
+        let line = |merged: &[&str], content: Vec<Value>| serde_json::json!({ "uuid": "z", "mergedSendUuids": merged, "message": { "content": content } });
+        let row = |ids: &str, n: usize, t: &str| (ids.to_string(), n, t.to_string());
+        assert_eq!(merged_sends(&line(&["a", "b"], vec![pic(), say("look at this"), pic(), pic(), say("and these"), pic()])), Some(vec![row("a", 1, "look at this"), row("b", 2, "and these"), row("z", 1, "")]));
+        // A picture without words, then words without a picture: one row for all.
+        assert_eq!(merged_sends(&line(&["a", "b"], vec![pic(), say("look at this"), pic(), say("words only")])), Some(vec![row("a b z", 2, "look at this\n\nwords only")]));
+        assert_eq!(merged_sends(&line(&[], vec![say("hi")])), None);
+        assert_eq!(merged_sends(&serde_json::json!({ "uuid": "z", "message": { "content": [say("hi")] } })), None);
     }
 
     #[test]

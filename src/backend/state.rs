@@ -1406,13 +1406,17 @@ impl Backend {
                     i
                 }
             };
-            if let Some((r, ts)) = &a.reply { feed.insert(at + 1, FeedItem { kind: FeedKind::Claude, text: r.clone(), ts: ts.max(a.ts), tool_id: None, done: true }); }
+            // Under its message, after the reply of another one on the same line.
+            let under = at + 1 + feed[at + 1..].iter().take_while(|f| f.kind == FeedKind::Claude && f.done).count();
+            if let Some((r, ts)) = &a.reply { feed.insert(under, FeedItem { kind: FeedKind::Claude, text: r.clone(), ts: ts.max(a.ts), tool_id: None, done: true }); }
         }
     }
 
     /// The small pictures of the feed's messages (after `with_asides`), by index. One whose line isn't in this feed (cut off, not logged yet) has none.
     pub(crate) fn pics_in(feed: &[FeedItem], sent: &[crate::attach::Sent]) -> HashMap<usize, Vec<crate::attach::Thumb>> {
-        sent.iter().filter_map(|s| Some((line_of(feed, s.id.as_deref()?)?, s.thumbs.clone()))).collect()
+        let mut out: HashMap<usize, Vec<crate::attach::Thumb>> = HashMap::new();
+        for s in sent { if let Some(i) = s.id.as_deref().and_then(|id| line_of(feed, id)) { out.entry(i).or_default().extend(s.thumbs.iter().cloned()); } }
+        out
     }
 
     fn build_feed_of(&self, id: &str) -> String {
@@ -1453,7 +1457,7 @@ impl Backend {
 }
 
 /// Your message with this id in a feed (its first line: one with several text blocks has more).
-fn line_of(feed: &[FeedItem], id: &str) -> Option<usize> { feed.iter().position(|f| f.kind == FeedKind::User && f.tool_id.as_deref() == Some(id)) }
+fn line_of(feed: &[FeedItem], id: &str) -> Option<usize> { feed.iter().position(|f| f.kind == FeedKind::User && f.tool_id.as_deref().is_some_and(|t| t.split(' ').any(|t| t == id))) }
 
 #[cfg(test)]
 mod diff_tests {
