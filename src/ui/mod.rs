@@ -8,6 +8,7 @@ pub(crate) mod chat_view;
 pub mod code_view;
 mod composer;
 mod demo;
+pub mod editor;
 mod git_view;
 mod md;
 mod panels;
