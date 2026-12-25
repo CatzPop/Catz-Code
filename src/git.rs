@@ -1104,6 +1104,7 @@ fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
     let mut k = git(dir, true); k.args(["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"]);
     if run_or_none(k).is_empty() { return Ok(()); }
     let failed = |e: String| format!("Couldn't get the files this merge needs from the remote, so nothing was changed. {}", e.lines().find(|l| l.starts_with("fatal")).unwrap_or(&e));
+    let get = |a: &str, b: &str| { let mut c = git(dir, false); c.args(NO_CLEAN_UP).args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([a, b, "--"]); c };
     // Two branches that were merged into each other have several bases. Git merges those first, from the last one it lists to the first, each merge with bases of its own.
     let (mut todo, mut seen) = (vec![vec![from.to_string(), "HEAD".into()]], std::collections::HashSet::new());
     while let Some(sides) = todo.pop() {
@@ -1111,18 +1112,19 @@ fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
         // (None: it fails without a word, and git refuses such a merge itself.)
         let out = match run(b, 180) { Err(e) if !e.is_empty() => return Err(failed(e)), r => r.unwrap_or_default() };
         let bases: Vec<String> = out.lines().rev().map(String::from).collect();
-        // Several bases: git merges them into one, and that is often the very file an earlier merge of them made. Git writes it, but where a folder of
-        // `.git/objects` was read before that it takes the file for missing (its id says which folder: by chance), and stops. So those are fetched too.
-        let mut made = vec![];
-        if bases.len() > 1 {
-            let mut m = git(dir, true); m.args(["rev-list", "--merges", "--max-count=30"]).args(&sides).arg("--not").args(&bases);
-            made = run(m, 180).map_err(failed)?.lines().map(String::from).collect();
-        }
-        for (base, side) in bases.iter().flat_map(|b| sides.iter().map(move |s| (b, s))).chain(made.iter().map(|m| (&bases[0], m))) {
+        for (base, side) in bases.iter().flat_map(|b| sides.iter().map(move |s| (b, s))) {
             if !seen.insert((base.clone(), side.clone())) { continue; }
             if seen.len() > 60 { return Ok(()); } // (a history like that: what is missing then stops the merge)
-            let mut c = git(dir, false); c.args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([base, side, "--"]);
-            run(c, 180).map_err(failed)?;
+            run(get(base, side), 180).map_err(failed)?;
+        }
+        // Several bases: git merges them into one, and that is often the very file an earlier merge of just these made. Git writes it, but where that folder
+        // of `.git/objects` was read before (its id says which: by chance) it then takes the file for missing, and stops. So those are fetched too, if they can be.
+        if bases.len() > 1 {
+            let mut m = git(dir, true); m.args(["rev-list", "--merges", "--parents"]).args(&sides).arg("--not").args(&bases).arg("--");
+            for l in run_or_none(m).lines() {
+                let ids: Vec<&str> = l.split_whitespace().collect();
+                if let [made, first, ..] = ids[..] && ids[1..].iter().all(|p| bases.iter().any(|b| b == p)) { let _ = run(get(first, made), 180); }
+            }
         }
         todo.extend((1..bases.len()).map(|i| bases[..=i].iter().rev().cloned().collect()));
     }
