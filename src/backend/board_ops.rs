@@ -1521,9 +1521,9 @@ impl Backend {
             // The user's word goes over a [~] that still had to be written.
             if set.is_ok() { if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.start_over(id); } }
             if let Err(e) = set { b.toast(e, true); }
-            // Ticked off by hand: the user has looked, so a pause the reviewer asked for is settled, and a retry that still waits to start isn't wanted.
+            // Ticked off by hand: the user has looked, so a pause the reviewer asked for or its chat's early end left is settled, and a retry that still waits to start isn't wanted.
             else if status == crate::board::Status::Done {
-                let cleared = b.board_mem.lock().unwrap().get_mut(&project).is_some_and(|m| { m.reopen_over(id); let r = matches!(m.gates.get(&id).map(|g| &g.phase), Some(crate::board::CheckPhase::Paused(w)) if w.starts_with("the reviewer")) || m.retry_waits(id); if r { m.gates.remove(&id); } r });
+                let cleared = b.board_mem.lock().unwrap().get_mut(&project).is_some_and(|m| { m.user_done(id) });
                 if cleared { b.board_checks_save(); }
             }
             if b.board_owed(&project) != before { b.board_checks_write(); }

@@ -931,6 +931,13 @@ impl AutoMem {
     pub fn try_end(&mut self, id: u32, action: crate::gate::Action, at: Option<f64>, left: Option<bool>, now: f64) -> bool {
         match (left, at) { (Some(merged), Some(at)) => self.keep_undone(id, action, merged, at, now), _ => { self.undone_over(id); false } }
     }
+    /// The user ticked step `id` off: what waited for them to look at it is settled. True = its gate went.
+    pub fn user_done(&mut self, id: u32) -> bool {
+        self.reopen_over(id);
+        let r = matches!(self.gates.get(&id).map(|g| &g.phase), Some(CheckPhase::Paused(w)) if w.starts_with("the reviewer") || w == CHAT_ENDED) || self.retry_waits(id);
+        if r { self.gates.remove(&id); }
+        r
+    }
     /// Step `id`'s [x] couldn't be taken off: `reopen_due` hands it out again. True = tell the user (once, and not when its undone action was told already).
     pub fn keep_reopen(&mut self, id: u32, now: f64) -> bool {
         if !self.gates.contains_key(&id) { return false; }
@@ -1067,6 +1074,7 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
                     _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); }
                         // (Not while the gate's own next move still waits for BOARD.md.)
                         else if !mem.undone_stands(s.id) && let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)) {
+                            // (No "needs you" toast: the app says already that the chat stopped.)
                             g.phase = CheckPhase::Paused(CHAT_ENDED.into()); g.at = now;
                             // Ticked off by its chat before the check passed: open again (`reopen_due`), so nothing starts on it.
                             if s.status == Status::Done && !mem.follow.contains(&s.id) { mem.reopen.insert(s.id, (now, UNDONE_MS)); }
@@ -1763,6 +1771,12 @@ mod shared_tests {
         gate_look(&mut m, &done, &one(C::Busy), true, 30e3);
         for t in [70e3, 70e3 + GATE_SETTLE_MS] { assert!(gate_look(&mut m, &done, &one(C::Failed), true, t).is_empty()); }
         assert_eq!(m.reopen_due(&done, 90e3), [1]);
+        // Ticked off by hand meanwhile: a question in its chat after that is a follow-up, and the tick stays.
+        let mut hand = m.clone();
+        assert!(hand.user_done(1) && !hand.gates.contains_key(&1));
+        gate_look(&mut hand, &done, &one(C::Busy), true, 100e3);
+        for t in [110e3, 110e3 + GATE_SETTLE_MS] { assert!(gate_look(&mut hand, &done, &one(C::Failed), true, t).is_empty()); }
+        assert!(hand.follow_up(1) && hand.reopen_due(&done, 130e3).is_empty());
         gate_look(&mut m, &done, &one(C::Busy), true, 100e3);
         assert!(phase(&m, 1) == CheckPhase::Fixing && !m.follow_up(1));
         // The same at any fix; with auto-advance on an open step goes on by itself.
