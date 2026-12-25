@@ -638,7 +638,10 @@ pub fn run_timeout(mut cmd: std::process::Command, stdin_data: Option<String>, s
     let mut child = cmd.spawn().ok()?;
     #[cfg(windows)]
     adopt_child(&child);
-    if let (Some(data), Some(mut si)) = (stdin_data, child.stdin.take()) { let _ = si.write_all(data.as_bytes()); }
+    if let (Some(data), Some(mut si)) = (stdin_data, child.stdin.take()) {
+        // (On a thread: a program that answers while it reads would wait for us as we wait for it.)
+        std::thread::spawn(move || { let _ = si.write_all(data.as_bytes()); });
+    }
     let pipes: Vec<Box<dyn OutPipe>> = vec![Box::new(child.stdout.take()?), Box::new(child.stderr.take()?)];
     let (mut out, mut err) = (vec![], vec![]);
     let deadline = Instant::now().checked_add(Duration::from_secs(secs)); // (None: `NO_LIMIT`)
