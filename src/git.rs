@@ -1,6 +1,6 @@
 //! Git state of a project folder for the home tree's git line (mockups/git-designs.html #2): branch, changed files, commits to push / pull.
 //! `parse` is pure; everything else runs git and waits: backend threads only, never the UI thread. Every call hides its console window and
-//! has a timeout, but for those that commit (`NO_LIMIT`). Reading never takes `index.lock` (`--no-optional-locks`), so it can't make a chat's own git command fail.
+//! has a timeout, but for those that commit or push (`NO_LIMIT`). Reading never takes `index.lock` (`--no-optional-locks`), so it can't make a chat's own git command fail.
 //! The background calls (`silent`) can't ask for a password in any way; the ones the user clicked may show git's own sign-in window.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -580,9 +580,11 @@ fn git(dir: &str, silent: bool) -> Git { Git { off: may_run(Path::new(dir)).err(
 fn git_led(dir: &Path) -> Git { Git { off: None, c: git_free(&dir.to_string_lossy(), true) } }
 /// The same, not `silent`.
 fn git_led_loud(dir: &Path) -> Git { Git { off: None, c: git_free(&dir.to_string_lossy(), false) } }
+/// The git the app starts: the one in the PATH.
+#[cfg(not(test))] pub(crate) fn program() -> &'static str { "git" }
+#[cfg(test)] pub(crate) fn program() -> PathBuf { tests::PROGRAM.with_borrow(|p| p.clone().unwrap_or("git".into())) }
 fn git_free(dir: &str, silent: bool) -> Command {
-    #[cfg(not(test))] let mut c = Command::new("git");
-    #[cfg(test)] let mut c = Command::new(tests::PROGRAM.with_borrow(|p| p.clone().unwrap_or("git".into())));
+    let mut c = Command::new(program());
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(if silent { &SAFE } else { safe(Path::new(dir)) });
     if !silent { c.args(CALM); }
@@ -593,11 +595,12 @@ fn git_free(dir: &str, silent: bool) -> Command {
 /// How long a git call may take. On a busy PC git can take longer than the app would wait, and that must not decide a test.
 pub(crate) fn limit(secs: u64) -> u64 { if cfg!(test) { 600 } else { secs } }
 
-/// For a git that makes a commit: it can run the user's hooks, and those take as long as they take. Stopping it isn't possible from here: on Windows
+/// For a git that makes a commit or pushes: it can run the user's hooks, and those take as long as they take. Stopping it isn't possible from here: on Windows
 /// the program we start is a small one (`Git\cmd\git.exe`) that starts the real git, which goes on alone. With its index taken away it then commits
-/// an empty tree, and a merge that was called undone still comes. Ending the hook too could lose edits it has set aside. So it is waited for, and
+/// an empty tree, a merge that was called undone still comes, and a `pre-push` that writes something is cut off by it, after which the push goes
+/// out unchecked. Ending the hook too could lose edits it has set aside. So it is waited for, and
 /// the Git pane says so (`Backend::git_busy`).
-const NO_LIMIT: u64 = crate::util::NO_LIMIT;
+pub(crate) const NO_LIMIT: u64 = crate::util::NO_LIMIT;
 
 const TOO_SLOW: &str = "git took too long, and may still be working on it. Look again in a moment";
 const NO_ANSWER: &str = "git didn't answer (not installed, or it timed out)";
@@ -609,7 +612,7 @@ fn run_in(c: Git, stdin: Option<String>, secs: u64) -> Result<String, String> {
     if let Some(why) = c.off { return Err(why); }
     let c = c.c;
     #[cfg(test)] if tests::MUTE.get().is_some_and(|m| c.get_args().any(|a| a == m)) { return Err("no answer".into()); }
-    #[cfg(test)] let short = tests::HOOK_SECS.get().filter(|_| c.get_args().any(|a| a == "commit" || a == "merge"));
+    #[cfg(test)] let short = tests::HOOK_SECS.get().filter(|_| c.get_args().any(|a| a == "commit" || a == "merge" || a == "push"));
     #[cfg(not(test))] let short = None;
     match crate::util::run_timeout(c, stdin, if secs == NO_LIMIT { secs } else { short.unwrap_or(limit(secs)) }) {
         Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
@@ -1065,7 +1068,7 @@ pub fn draft_material(dir: &str, paths: &[String], files: &[String], max_chars: 
 }
 
 /// Push the current branch to the branch it tracks. Never forces.
-pub fn push(dir: &str) -> Result<(), String> { let mut c = git(dir, false); c.arg("push"); run(c, 180).map(|_| ()) }
+pub fn push(dir: &str) -> Result<(), String> { let mut c = git(dir, false); c.arg("push"); run(c, NO_LIMIT).map(|_| ()) }
 
 /// Fetch, then move the branch forward to the remote's. Fails (changing nothing) when the two have diverged.
 pub fn pull(dir: &str) -> Result<(), String> {
@@ -1232,7 +1235,7 @@ pub fn merge_branch(dir: &str, from: &str, into: &str, current: &str, push_after
     let tail = |work: &str| -> String {
         if !push_after { return format!("Merged {from} into {into}"); }
         let mut p = git(work, false); p.arg("push");
-        match run(p, 180) { Ok(_) => format!("Merged {from} into {into} and pushed it"), Err(e) => format!("Merged {from} into {into}, but the push failed: {}", e.lines().next().unwrap_or("")) }
+        match run(p, NO_LIMIT) { Ok(_) => format!("Merged {from} into {into} and pushed it"), Err(e) => format!("Merged {from} into {into}, but the push failed: {}", e.lines().next().unwrap_or("")) }
     };
     if into == current {
         return merge_here(dir, from, conflict).map(|_| tail(dir));
@@ -1398,6 +1401,9 @@ pub(crate) fn lose_blob(dir: &Path, file: &str) {
 /// What `f` gives on this thread when git doesn't start.
 #[cfg(test)]
 pub(crate) fn without_git<T>(f: impl FnOnce() -> T) -> T { tests::PROGRAM.set(Some("no-such-git".into())); let r = f(); tests::PROGRAM.set(None); r }
+/// What `f` gives on this thread with the git the app gets on Windows (`tests::wrapper`).
+#[cfg(test)]
+pub(crate) fn through_wrapper<T>(f: impl FnOnce() -> T) -> T { tests::PROGRAM.set(tests::wrapper()); let r = f(); tests::PROGRAM.set(None); r }
 
 #[cfg(test)]
 mod tests {
@@ -1406,7 +1412,7 @@ mod tests {
     thread_local! {
         /// The git this test's calls start, in place of the one in the PATH.
         pub(super) static PROGRAM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-        /// The limit of this test's commits and merges, where they have one.
+        /// The limit of this test's commits, merges and pushes, where they have one.
         pub(super) static HOOK_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         /// A call of this test's with this argument gets no answer.
         pub(super) static MUTE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
@@ -1414,7 +1420,7 @@ mod tests {
         pub(super) static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
     /// The git the app gets from the PATH on Windows: a program that starts the real one, which outlives it. (In Git Bash the PATH has the real one.)
-    fn wrapper() -> Option<PathBuf> {
+    pub(super) fn wrapper() -> Option<PathBuf> {
         let o = Command::new("git").arg("--exec-path").output().unwrap();
         Path::new(String::from_utf8_lossy(&o.stdout).trim()).ancestors().map(|d| d.join("cmd/git.exe")).find(|p| p.is_file())
     }
@@ -1455,6 +1461,30 @@ mod tests {
             assert_eq!((r.is_ok(), log_of(&dir, into), st(&dir).files), (true, 2, vec![]), "a merge into {into}: {r:?}");
         }
         PROGRAM.set(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    /// A `pre-push` that takes longer than the app would wait. Stopped there, the real git went on: a hook that writes something ended at its next word,
+    /// before it could refuse, and the push went out.
+    #[test]
+    fn a_push_waits_for_a_slow_hook() {
+        let (base, dir, d) = small_repo("slow-push");
+        by_hand(&base, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        by_hand(&dir, &["remote", "add", "origin", "../remote.git"]); by_hand(&dir, &["push", "-qu", "origin", "main"]);
+        put(&dir, "a.rs", "two\n"); by_hand(&dir, &["commit", "-qam", "two"]);
+        let hook = |code: u32| {
+            put(&dir, ".git/hooks/pre-push", &format!("#!/bin/sh\nfor i in 1 2 3; do echo looking; sleep 1; done\nexit {code}\n"));
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir.join(".git/hooks/pre-push"), std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        };
+        let short = || { HOOK_SECS.set(Some(1)); let r = through_wrapper(|| push(&d)); HOOK_SECS.set(None); r };
+        // (`origin/main` moves with a push that went out.)
+        let out = || g(&d, &["rev-parse", "origin/main"]) == g(&d, &["rev-parse", "main"]);
+        hook(1);
+        let r = short();
+        if r.as_ref().is_err_and(|e| e == TOO_SLOW) { std::thread::sleep(std::time::Duration::from_secs(5)); }
+        assert!(!out(), "the hook refused it, and it went out: {r:?}");
+        assert!(r.as_ref().is_err_and(|e| e.contains("failed to push")), "{r:?}");
+        hook(0);
+        assert_eq!((short(), out()), (Ok(()), true));
         let _ = std::fs::remove_dir_all(&base);
     }
     /// How many parents a branch's last commit has.

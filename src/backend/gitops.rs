@@ -370,13 +370,14 @@ pub(super) fn git_far_now(folder: &str) -> Option<String> {
     far
 }
 
-/// A commit or a merge waits for the user's hooks without a limit (`git::NO_LIMIT`): one that takes long says what it may be waiting for.
+/// A commit, a merge or a push waits for the user's hooks without a limit (`git::NO_LIMIT`): one that takes long says what it may be waiting for.
 pub fn busy_say(label: &'static str, since: Duration) -> &'static str {
     if since < Duration::from_secs(20) { return label; }
     match label {
         "Committing…" => "Committing… (a git hook may still be running)",
         "Merging…" => "Merging… (a git hook may still be running)",
         "Pulling…" => "Pulling… (a git hook may still be running)",
+        "Pushing…" => "Pushing… (a git hook may still be running)",
         l => l,
     }
 }

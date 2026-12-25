@@ -23,13 +23,21 @@ pub enum Merged {
 pub fn branch_name(step: u32) -> String { format!("board/{step}") }
 pub fn dir(project: &Path, step: u32) -> PathBuf { project.join(".worktrees").join(format!("board-{step}")) }
 
-/// How long a git command may take before it is stopped (seconds): the board's one job worker waits for it. Those that write files or
-/// run hooks get long, because stopping one halfway leaves a mess.
+/// How long a git command may take before it is stopped (seconds): the board's one job worker waits for it. Those that write files get long,
+/// because stopping one halfway leaves a mess. A merge has no limit (`crate::git::NO_LIMIT` says why): stopped in a slow hook it was called failed,
+/// and its commit came when the hook ended. While the board waits it says so (`Backend::stuck_note`).
 fn limit(args: &[&str]) -> u64 {
+    let secs = match args.first() {
+        Some(&"merge") if !args.contains(&"--abort") => crate::git::NO_LIMIT,
+        Some(&("merge" | "worktree" | "branch")) => 300,
+        _ => 30,
+    };
     #[cfg(test)]
-    { if args.iter().any(|a| matches!(*a, "add" | "--no-ff")) { if let Some(s) = tests::WRITE_SECS.get() { return s; } } }
-    if cfg!(test) { return 600; } // on a busy PC git can take longer than the app would wait, and that must not decide a test
-    if matches!(args.first(), Some(&("merge" | "worktree" | "branch"))) { 300 } else { 30 }
+    if secs != crate::git::NO_LIMIT {
+        if args.iter().any(|a| matches!(*a, "add" | "--no-ff")) { if let Some(s) = tests::WRITE_SECS.get() { return s; } }
+        return 600; // on a busy PC git can take longer than the app would wait, and that must not decide a test
+    }
+    secs
 }
 
 /// Runs git: (it succeeded, stdout, stderr). `Err` = it couldn't be started, it was stopped at its time limit, or its answer couldn't be
@@ -37,7 +45,7 @@ fn limit(args: &[&str]) -> u64 {
 fn git(dir: &Path, args: &[&str]) -> Result<(bool, String, String), String> { git_within(dir, args, limit(args)) }
 fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, String), String> {
     crate::git::may_run(dir)?;
-    let mut c = Command::new("git");
+    let mut c = Command::new(crate::git::program());
     c.arg("-C").arg(dir).args(crate::git::safe(dir)).args(["-c", "core.quotepath=off"])
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
         .env("GIT_OPTIONAL_LOCKS", "0"); // a `status` that is stopped must not leave an index.lock behind
@@ -189,16 +197,16 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
     let ff = is_ancestor(project, "HEAD", &branch);
     let msg = format!("Merge board step {written}");
     let args: Vec<&str> = if ff { vec!["merge", "--ff-only", &branch] } else { vec!["merge", "--no-ff", "--no-edit", "-m", &msg, &branch] };
-    // (A merge stopped at its limit goes the way of a failed one: what it left is aborted.)
-    let (ok, out, err, stopped) = match git(project, &args) { Ok((ok, out, err)) => (ok, out, err, false), Err(e) => (false, String::new(), e, true) };
-    // No answer, yet the branch is in: it was stopped after the merge itself (in a post-merge hook, say), so it did merge.
-    if ok || (stopped && is_ancestor(project, &branch, "HEAD")) { return Ok(if ff { Merged::FastForward } else { Merged::Merge }); }
+    // (A merge without an answer goes the way of a failed one: what it left is aborted.)
+    let (ok, out, err) = git(project, &args).unwrap_or_else(|e| (false, String::new(), e));
+    // Whatever git said: with the branch in, it did merge (it was ended after that, in a post-merge hook, say, or its answer couldn't be read).
+    if ok || is_ancestor(project, &branch, "HEAD") { return Ok(if ff { Merged::FastForward } else { Merged::Merge }); }
     let files = git_ok(project, &["diff", "--name-only", "--diff-filter=U", NESTED]).unwrap_or_default();
     let files: Vec<String> = files.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     if files.is_empty() {
         // Not a content conflict (e.g. an untracked file in the way, no git identity). Make sure nothing is left half-done.
         if git(project, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).map(|r| r.0).unwrap_or(false) { let _ = git(project, &["merge", "--abort"]); }
-        // Stopped while it was writing files (the time limit, a file it couldn't get): there is no merge to abort, and undoing it by force is not ours to do.
+        // Stopped while it was writing files (someone ended it, a file it couldn't get): there is no merge to abort, and undoing it by force is not ours to do.
         let left = if !dirty(project).is_ok_and(|d| d.is_empty()) { "; it may have left the main tree half-merged, look at `git status` there" } else { "" };
         return Err(format!("git merge failed: {}{left}", if err.is_empty() { out } else { err }));
     }
@@ -468,7 +476,7 @@ mod tests {
     }
 
     thread_local! {
-        /// The limit of a `worktree add` and of a merge commit in this test, in place of the real 300 s.
+        /// The limit of a `worktree add` in this test, in place of the real 300 s, and of a merge where that has one.
         pub(super) static WRITE_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     }
     /// A git hook that says it was reached, then waits until it is released (or the test process ends).
@@ -554,45 +562,50 @@ mod tests {
         cleanup(&p);
     }
 
-    #[test]
-    fn a_stopped_merge_is_undone() {
-        let prep = |p: &Path| {
-            let wt = create(p, 1).unwrap();
-            std::fs::write(wt.join("b.txt"), "b\n").unwrap(); commit(&wt, "step");
-            std::fs::write(p.join("c.txt"), "c\n").unwrap(); commit(p, "main moved");
-        };
-        // commit-msg runs when the files are merged and the commit isn't made yet.
-        let (p, hook, e) = stopped_in_hook("hang-merge", "commit-msg", prep, |p| merge(p, 1));
-        assert!(!e.contains("half-merged"), "{e}");
-        assert_eq!(git_ok(&p, &["log", "-1", "--format=%s"]).unwrap(), "main moved", "no merge commit");
-        assert_eq!(git_ok(&p, &["status", "--porcelain"]).unwrap(), "", "the main tree is as it was");
-        hook.release();
-        assert_eq!(merge(&p, 1).unwrap(), Merged::Merge, "and the merge can be run again");
+    /// A merge of two sides through the git the app gets on Windows, with a hook `name` that takes longer than the limit this test would give a
+    /// merge (and the 2 s its open pipes get after that), and exits with `code`. What git does is all done when this returns, also that of a git that was given up on.
+    fn merge_with_slow_hook(name: &str, code: u32) -> (PathBuf, Result<Merged, String>) {
+        let p = repo(&format!("slow-{name}-{code}"));
+        let wt = create(&p, 1).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap(); commit(&wt, "step");
+        std::fs::write(p.join("c.txt"), "c\n").unwrap(); commit(&p, "main moved");
+        let (file, ended) = (p.join(".git/hooks").join(name), p.join(".git/hook-ended"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("#!/bin/sh\nsleep 6\n: > '{}'\nexit {code}\n", ended.to_string_lossy().replace('\\', "/"))).unwrap();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        WRITE_SECS.set(Some(1));
+        let r = crate::git::through_wrapper(|| merge(&p, 1));
+        WRITE_SECS.set(None);
+        let waited = ended.exists();
+        for _ in 0..600 { if ended.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(100)); }
+        assert!(ended.exists(), "the {name} hook never ran: {r:?}");
+        if !waited { std::thread::sleep(std::time::Duration::from_secs(2)); }
+        std::fs::remove_file(&file).unwrap();
+        (p, r)
+    }
+    fn merged_after(name: &str) {
+        let (p, r) = merge_with_slow_hook(name, 0);
+        assert_eq!((r, git_ok(&p, &["log", "-1", "--format=%s"]).unwrap().as_str()), (Ok(Merged::Merge), "Merge board step 1"), "{name}");
+        assert_eq!(git_ok(&p, &["status", "--porcelain"]).unwrap(), "", "{name}");
         cleanup(&p);
     }
-
+    // Stopped in this one, a merge that was called failed was made after all.
     #[test]
-    fn a_merge_stopped_after_its_commit_is_a_merge() {
-        // A git too slow to get to its last hook within the limit is given a longer one, in another repository.
-        for secs in [2, 10, 60, 300] {
-            let p = repo(&format!("late-hook-{secs}"));
-            let wt = create(&p, 1).unwrap();
-            std::fs::write(wt.join("b.txt"), "b\n").unwrap(); commit(&wt, "step");
-            std::fs::write(p.join("c.txt"), "c\n").unwrap(); commit(&p, "main moved");
-            let hook = Hook::set(&p, "post-merge");
-            WRITE_SECS.set(Some(secs));
-            let r = merge(&p, 1);
-            WRITE_SECS.set(None);
-            let reached = hook.reached.exists();
-            hook.release();
-            if reached {
-                assert_eq!(r, Ok(Merged::Merge));
-                assert!(p.join("b.txt").exists() && dirty(&p).unwrap().is_empty());
-            }
-            cleanup(&p);
-            if reached { return; }
-        }
-        panic!("git never got to its post-merge hook");
+    fn a_merge_waits_for_a_slow_pre_merge_commit() { merged_after("pre-merge-commit"); }
+    #[test]
+    fn a_merge_waits_for_a_slow_commit_msg() { merged_after("commit-msg"); }
+    #[test]
+    fn a_merge_waits_for_a_slow_post_merge() { merged_after("post-merge"); }
+    #[test]
+    fn a_merge_a_slow_hook_refuses_is_undone() {
+        let (p, r) = merge_with_slow_hook("pre-merge-commit", 1);
+        let e = r.unwrap_err();
+        assert!(e.starts_with("git merge failed") && !e.contains("half-merged") && !e.contains("was stopped"), "{e}");
+        assert_eq!(git_ok(&p, &["log", "-1", "--format=%s"]).unwrap(), "main moved", "no merge commit");
+        assert_eq!(git_ok(&p, &["status", "--porcelain"]).unwrap(), "", "the main tree is as it was");
+        assert_eq!(merge(&p, 1).unwrap(), Merged::Merge, "and the merge can be run again");
+        cleanup(&p);
     }
 
     /// Repos somebody unpacked, in the project and in a step's worktree, and a project whose own config names programs.
