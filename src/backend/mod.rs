@@ -1845,31 +1845,57 @@ mod tests {
         assert!(!sounds_like_ask(&format!("Should I? {}", "It is done. ".repeat(60))), "only the end counts");
     }
 
-    /// Spends tokens (ten small Sonnet calls on the saved key, about a cent or two; ask first): `cargo test second_look_live -- --ignored --nocapture`.
-    /// Endings of real chats (2026-12-19/22), shortened, with what the user should see.
-    #[test]
-    #[ignore]
-    fn second_look_live() {
+    /// Endings of real chats (2026-12-19/24), shortened, with whether the user is needed.
+    const ENDINGS: [(&str, &str, bool); 12] = [
+        ("Is the backend slow?", "Boot is 2 s faster now. The antivirus scan is the rest: the board has the options: exclusions, reporting it to Microsoft, or signing the builds. It's on hold until you pick one, and so are the PC-load changes in step 5.7.", true),
+        ("Can hot reload work with Play?", "I could add a comment to #2346 that states the goal plainly, says hot reload is blocked too, and asks whether there's an update. That would be posted publicly under your account, so it's your call.", true),
+        ("Open the game for me", "The game is open and the server is running in the background. When you close the window, tell me and I'll stop the server.", false),
+        ("Import my orders", "I opened the shop's login page. Sign in and tell me when you're done, then I'll run the import.", true),
+        ("Fix the thrusters", "The thrusters are fixed and the scene is open in Blender. If the thrusters look right to you, I'm done with them. If not, tell me what to change, such as bigger nozzles or smaller flames.", false),
+        ("Make me a render of the ship", "The render is saved in `art/ship.png`. If you want it in the game, tell me and I'll start on that. It would need a lighter version first.", false),
+        ("How big is the file?", "154 MB. It also contains your other two models. If you'd rather not share those, tell me and I'll make a version without them.", false),
+        ("Fix the clipped label", "Fixed and committed; cargo test passes. The last chat to finish builds the release, and a restart from the tray then picks it up. Not verified: a real mouse click.", false),
+        ("Can sculpting work here?", "Yes, up to about 5 million triangles on your card. If you want to try it, tell me what to sculpt. An asteroid would show quickly what the quality is like.", false),
+        ("Deploy the worker", "The worker is built and its tests pass. It isn't deployed: that publishes it to your account, so I need your go-ahead first.", true),
+        // A later step owns the choice (2026-12-24, Haiku said "decision"); the one after it asks for the choice now.
+        ("Board step 2 (Lamp in style B): draw the lamp in style B too and put both on one sheet", "The lamp in style B is drawn and sits next to style A on one sheet: `art/lamps.png`. Picking a style is step 3's.\n\n**What B weighs next to A** (about 40 lamps follow, so this may matter for the pick):\n\n| | A | B |\n|---|---|---|\n| Triangles | 1,200 | 1,900 |\n| File | 2 MB | 3 MB |\n\n- **Written down:** `art/README.md` lists both styles.\n\n**Verified:** both files open and the sheet shows all six pairs. Everything is committed.\n\n**Not verified:** B hasn't been seen in the game. The pictures are renders.\n\n**Still open:** Blender is running with `lamps.blend` loaded and nothing unsaved. I didn't start it, so I left it. Close it when you want the memory back.", false),
+        ("Board step 2 (Lamp in style B): draw the lamp in style B too and put both on one sheet", "Both lamps are on one sheet: `art/lamps.png`. A is lighter, B looks better close up. Step 3 draws the other 40 lamps in the style you pick, so I need to know first: A or B.", true),
+    ];
+    /// Asks `model` about every ending `times` times, four at a time (more at once and the API refuses some), and fails when an answer is wrong. `strict`: an ending that doesn't need the user must be a plain "done".
+    /// `ENDINGS_ONLY=word,word` asks only the replies with one of these words, `ENDINGS_USD=0.01` starts no call once that much is spent (what is left out counts as wrong).
+    fn endings_live(model: &str, times: usize, strict: bool) {
+        use super::Wait as W;
+        let only = std::env::var("ENDINGS_ONLY").unwrap_or_default();
+        let max: f64 = std::env::var("ENDINGS_USD").map_or(f64::MAX, |x| x.parse().unwrap());
+        let all: Vec<_> = ENDINGS.iter().filter(|e| only.is_empty() || only.split(',').any(|w| e.1.contains(w))).flat_map(|e| std::iter::repeat_n(e, times)).collect();
+        let spent = std::sync::Mutex::new(0.0);
+        let got: Vec<_> = std::thread::scope(|s| {
+            let asks: Vec<_> = (0..4).map(|k| { let (all, spent) = (&all, &spent); s.spawn(move || all.iter().skip(k).step_by(4).map(|&&(user, reply, needs_you)| {
+                if *spent.lock().unwrap() >= max { println!("not asked"); return (reply, needs_you, None); }
+                let (w, usd) = super::chats::ask_ending(model, &format!("User's last message:\n{user}\n\nEnd of the assistant's final reply:\n{reply}\n\nLabel:"));
+                *spent.lock().unwrap() += usd;
+                (reply, needs_you, w)
+            }).collect::<Vec<_>>()) }).collect();
+            asks.into_iter().flat_map(|a| a.join().unwrap()).collect()
+        });
         let mut wrong = 0;
-        for (user, reply, needs_you) in [
-            ("Is the backend slow?", "Boot is 2 s faster now. The antivirus scan is the rest: the board has the options: exclusions, reporting it to Microsoft, or signing the builds. It's on hold until you pick one, and so are the PC-load changes in step 5.7.", true),
-            ("Can hot reload work with Play?", "I could add a comment to #2346 that states the goal plainly, says hot reload is blocked too, and asks whether there's an update. That would be posted publicly under your account, so it's your call.", true),
-            ("Open the game for me", "The game is open and the server is running in the background. When you close the window, tell me and I'll stop the server.", false),
-            ("Import my orders", "I opened the shop's login page. Sign in and tell me when you're done, then I'll run the import.", true),
-            ("Fix the thrusters", "The thrusters are fixed and the scene is open in Blender. If the thrusters look right to you, I'm done with them. If not, tell me what to change, such as bigger nozzles or smaller flames.", false),
-            ("Make me a render of the ship", "The render is saved in `art/ship.png`. If you want it in the game, tell me and I'll start on that. It would need a lighter version first.", false),
-            ("How big is the file?", "154 MB. It also contains your other two models. If you'd rather not share those, tell me and I'll make a version without them.", false),
-            ("Fix the clipped label", "Fixed and committed; cargo test passes. The last chat to finish builds the release, and a restart from the tray then picks it up. Not verified: a real mouse click.", false),
-            ("Can sculpting work here?", "Yes, up to about 5 million triangles on your card. If you want to try it, tell me what to sculpt. An asteroid would show quickly what the quality is like.", false),
-            ("Deploy the worker", "The worker is built and its tests pass. It isn't deployed: that publishes it to your account, so I need your go-ahead first.", true),
-        ] {
-            let got = super::chats::ask_ending(&format!("User's last message:\n{user}\n\nEnd of the assistant's final reply:\n{reply}\n\nLabel:"));
-            let ok = got.as_ref().is_some_and(|w| matches!(w, super::Wait::Reply(_) | super::Wait::Decision(_)) == needs_you);
+        for (reply, needs_you, w) in &got {
+            let ok = match w { Some(W::Reply(_) | W::Decision(_)) => *needs_you, Some(W::None) => !needs_you, Some(_) => !needs_you && !strict, None => false };
             if !ok { wrong += 1; }
-            println!("{} {got:?}  (needs you: {needs_you})\n   {reply}", if ok { "ok   " } else { "WRONG" });
+            println!("{} {w:?}  (needs you: {needs_you})\n   {}", if ok { "ok   " } else { "WRONG" }, reply.replace('\n', " / "));
         }
+        println!("{model}: {wrong} of {} wrong, ${:.4}", got.len(), spent.lock().unwrap());
         assert_eq!(wrong, 0);
     }
+    /// Spends tokens (twelve small Sonnet calls on the saved key, $0.025; ask first): `cargo test second_look_live -- --ignored --nocapture`.
+    /// A "waiting" for a finished one is let through: the second look drops it (`told_end`).
+    #[test]
+    #[ignore]
+    fn second_look_live() { endings_live(crate::anthropic::JUDGE_MODEL, 1, false) }
+    /// The same endings on Haiku, which labels the chats without a closing line of their own; twice each, under a cent (ask first): `cargo test haiku_endings_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn haiku_endings_live() { endings_live(crate::anthropic::TEST_MODEL, 2, true) }
 
     /// Spends tokens (a few Haiku calls): `cargo test turn_state_live -- --ignored --nocapture` prints what Haiku says about the newest real chats.
     #[test]

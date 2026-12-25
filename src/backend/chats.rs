@@ -95,11 +95,12 @@ done
 reply: <what it needs from the user, at most 8 words>
 decision: <the choice the user has to make, at most 8 words>
 waiting: <the thing it waits on, at most 6 words>
+A sentence that starts from what the user might want (\"if you want ...\", \"if you'd rather ...\") is an offer, also when it goes on with \"tell me what\" or \"tell me which\": it never makes a reply or a decision by itself.
 Check them in this order and take the first that fits:
-1. decision = it asks the user to pick between options, or to approve a plan or proposal it has not carried out.
+1. decision = it asks the user to pick between options, or to approve a plan or proposal it has not carried out. Not this when it leaves the choice to a later step or another chat: that is done.
 2. reply = part of the task is still open and only the user can unblock it: it asks for a go-ahead or an OK (to push, merge, deploy, show a window), asks the user to look at, click, run or test something themselves and report back, or asks for information. Not this when it opened or started something for the user and all that is left is closing or stopping it once they are done with it: that is done. But when the user must do something there first (sign in, fill in, test) before the task can go on, it is reply. Use reply even when it also waits on other things.
 3. waiting = part of the task is still open and it waits on something that is not the user: another chat or session, a pull request, review or CI run by other people, a build, test or background command still running, a timer, a usage limit. Name that thing; never write none.
-4. done = everything else: the work is finished or the question answered. Notes about what was not tested or verified, things it left alone, what a later board step or another chat will do, optional offers (\"say so if you want X\", \"unless you want it fixed\") and suggestions all still count as done. So does something it opened or started for the user (a game, a page, a server) when only closing or stopping it is left (\"tell me when you're done and I'll stop the server\"). A status report or an explanation is done.";
+4. done = everything else: the work is finished or the question answered. Notes about what was not tested or verified, things it left alone, what a later board step or another chat will do (also a release build or a restart) and suggestions all still count as done. So does an offer of something extra or different after what was asked is finished, however it is worded (\"say so if you want X\", \"if you'd rather have Y, tell me\"): the user can ignore it. So does something it opened or started for the user (a game, a page, a server) when only closing or stopping it is left (\"tell me when you're done and I'll stop the server\"). A status report or an explanation is done.";
 
 pub(super) fn turn_state_question(sum: &Summary, reply: &str) -> String {
     format!("User's last message:\n{}\n\nEnd of the assistant's final reply:\n{reply}\n\nLabel:", sum.last_user_prompt.as_deref().unwrap_or("(not known)"))
@@ -138,7 +139,12 @@ pub(super) fn told_end(told: Wait, second: Option<Wait>, age_ms: f64) -> (Level,
 /// The second look's call: Sonnet on the API key only.
 fn ask_ending_text(question: &str) -> Option<String> { ask_small(crate::anthropic::JUDGE_MODEL, TURN_STATE_PROMPT, question, 40).filter(|t| parse_turn_state(t).is_some()) }
 #[cfg(test)]
-pub(super) fn ask_ending(question: &str) -> Option<Wait> { parse_turn_state(&ask_ending_text(question)?) }
+/// For the live tests: one ending asked on the key only (no `claude -p` behind it), and what the call cost in USD.
+/// `TURN_STATE_PROMPT_FILE` = a file with another wording to try, without a build.
+pub(super) fn ask_ending(model: &str, question: &str) -> (Option<Wait>, f64) {
+    let other = std::env::var("TURN_STATE_PROMPT_FILE").ok().map(|p| std::fs::read_to_string(p).unwrap());
+    match crate::anthropic::messages(model, other.as_deref().unwrap_or(TURN_STATE_PROMPT), question, 40) { Ok((t, u)) => (parse_turn_state(&t), crate::anthropic::price_usd(model, &u)), Err(e) => { println!("{e}"); (None, 0.0) } }
+}
 
 /// The end of a reply reads like it wants something from the user (cheap words only: it picks what `second_look` asks about, nothing more).
 pub(super) fn sounds_like_ask(reply: &str) -> bool {
