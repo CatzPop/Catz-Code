@@ -1102,6 +1102,8 @@ pub(crate) mod tests_pipe {
         for p in &all { fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::copy(std::env::var("ComSpec").unwrap(), p).unwrap(); }
         (dir, all)
     }
+    /// (Windows can hold on to a program's file for a moment after its last process is gone.)
+    fn clear(dir: &Path) { for _ in 0..100 { if fs::remove_dir_all(dir).is_ok() { return; } std::thread::sleep(Duration::from_millis(50)); } }
     const PING: &str = "ping -n 600 127.0.0.1 > nul";
     fn runs(m: &Member, exe: &str) -> bool { m.handle.as_ref().and_then(image_of).is_some_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(exe))) }
     /// Wait until `n` of them run `exe`.
@@ -1126,7 +1128,7 @@ pub(crate) mod tests_pipe {
         let of = |exe: &str| left.iter().filter(|m| runs(m, exe)).map(|m| (m.pid == seen, m.parent == seen)).collect::<Vec<_>>();
         assert_eq!((of("browser.exe"), of("ping.exe"), left.iter().all(|m| m.kept)), (vec![(true, false)], vec![(false, true)], true));
         assert!(all.end(Duration::from_secs(120)));
-        let _ = fs::remove_dir_all(&dir);
+        clear(&dir);
     }
 
     /// The browser is one that a launcher started which is gone by now. And one that has only just started gets a moment to show its window.
@@ -1149,7 +1151,7 @@ pub(crate) mod tests_pipe {
             let left = all.members(None).unwrap();
             assert_eq!((left.iter().filter(|m| runs(m, "opera.exe")).count(), left.iter().filter(|m| runs(m, "ping.exe")).count()), if shows { (1, 1) } else { (0, 0) });
             assert!(all.end(Duration::from_secs(120)));
-            let _ = fs::remove_dir_all(&dir);
+            clear(&dir);
         }
     }
 
@@ -1187,7 +1189,7 @@ pub(crate) mod tests_pipe {
             assert_eq!(left.iter().any(|m| m.pid == pid && !m.can_end), !goes);
             assert_eq!((left.iter().filter(|m| runs(m, "browser.exe")).count(), left.iter().filter(|m| runs(m, "ping.exe")).count()), if web_there { (1, 1) } else { (0, 0) });
             assert!(all.end(Duration::from_secs(120)));
-            let _ = fs::remove_dir_all(&dir);
+            clear(&dir);
         }
     }
 
