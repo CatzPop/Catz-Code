@@ -1319,6 +1319,10 @@ struct Find { open: bool, q: String, case: bool, from: Pos, /** Give the box the
 #[derive(Default)]
 struct View { scroll: [f64; 2], preedit: String, taps: (u8, f64, Pos2), took: (Pos, Pos), drag: Option<Pos2>, reveal: Option<bool> }
 
+/// How the user looked at the text before the call `key` took all of it out: the selection (as it was, and as it was put back last; None = the user chose
+/// another one since) and each pane's scroll (true = it goes with Claude; no entry = the user looks somewhere else by now).
+struct Back { key: u32, sel: Option<(Sel, Sel)>, views: HashMap<Option<Id>, ([f64; 2], bool)>, /** All letters are there, and the lines found again among them. */ landed: bool }
+
 /// A file open in the Code tab: its text and how it is looked at.
 pub struct Editor {
     pub text: Text,
@@ -1333,6 +1337,7 @@ pub struct Editor {
     reveal: Option<bool>,
     /// Bring this place on screen: where Claude writes, while the editor follows it.
     pub chase: Option<Pos>,
+    back: Option<Back>,
     /// When the cursor last moved: it doesn't blink then.
     moved: f64,
     widest: Option<(u64, u32)>,
@@ -1352,7 +1357,7 @@ pub fn focused(ctx: &egui::Context) -> bool { let f = ctx.memory(|m| m.focused()
 impl Editor {
     pub fn new(path: &str, disk: Arc<Disk>) -> Editor { Editor::of(Text::new(path, disk)) }
     pub fn of(text: Text) -> Editor {
-        Editor { text, scroll: [0.0; 2], find: Find::default(), preedit: String::new(), taps: (0, -9.0, Pos2::ZERO), took: Default::default(), drag: None, reveal: None, chase: None, moved: -9.0, widest: None, toks: (0, HashMap::new()), pane: None, others: HashMap::new(), drawn: (0, 0, 0.0) }
+        Editor { text, scroll: [0.0; 2], find: Find::default(), preedit: String::new(), taps: (0, -9.0, Pos2::ZERO), took: Default::default(), drag: None, reveal: None, chase: None, back: None, moved: -9.0, widest: None, toks: (0, HashMap::new()), pane: None, others: HashMap::new(), drawn: (0, 0, 0.0) }
     }
     /// The pane `id` is drawn now. One seen for the first time begins where the last one is.
     fn turn_to(&mut self, id: Id) {
@@ -1369,8 +1374,45 @@ impl Editor {
     pub fn adopt(&mut self, f: Fresh, disk: Arc<Disk>) { let s = self.text.adopt(f, disk); self.follow(&s); }
     /// `Text::begin`; what is on screen stays where it is.
     pub fn begin(&mut self, a: Pos, b: Pos) -> u32 { let k = self.text.begin(a, b); self.follow(&[Shift { at: a.line, old: b.line - a.line + 1, new: 1 }]); k }
-    /// `Text::take_back`; what is on screen stays where it is. False = it can't be done.
-    pub fn take_back(&mut self, key: u32) -> bool { let s = self.text.take_back(key); if let Some(s) = s { self.follow(&[s]); } s.is_some() }
+    /// `begin` for a call that writes the whole text again: the cursor and the scroll come back to their lines as those are there again (`Back`).
+    pub fn begin_all(&mut self, a: Pos, b: Pos) -> u32 {
+        let (sel, views) = (self.text.sel, std::iter::once((self.pane, self.scroll)).chain(self.others.iter().map(|(id, v)| (Some(*id), v.scroll))).map(|(id, s)| (id, (s, false))).collect());
+        let key = self.begin(a, b);
+        self.back = Some(Back { key, sel: Some((sel, self.text.sel)), views, landed: false });
+        key
+    }
+    /// The user's selection and scroll, with `shifts` in the lines; `all` = also where the view went with Claude.
+    fn put_back(&mut self, sel: Option<Sel>, shifts: &[Shift], all: bool) {
+        let Some(b) = &mut self.back else { return };
+        if let (Some(s), Some(sel)) = (&mut b.sel, sel) { self.text.sel = Sel { anchor: self.text.clamp(sel.anchor), head: self.text.clamp(sel.head) }; s.1 = self.text.sel; }
+        for (id, (at, _)) in b.views.iter().filter(|(_, v)| all || !v.1) {
+            let to = if self.pane == *id { &mut self.scroll } else { match id.and_then(|id| self.others.get_mut(&id)) { Some(v) => &mut v.scroll, None => continue } };
+            *to = [at[0], shifted(at[1], shifts)];
+        }
+    }
+    /// The selection isn't the one that was put back: it is the user's own.
+    fn own_sel(&mut self, key: u32) { if let Some(b) = self.back.as_mut().filter(|b| b.key == key) { b.sel = b.sel.filter(|s| s.1 == self.text.sel); } }
+    /// The call `key` is written to its end: the cursor and the scroll go where a new text of the disk would have moved them.
+    pub fn landed(&mut self, key: u32) {
+        if self.back.as_ref().is_none_or(|b| b.key != key || b.landed) { return; }
+        self.own_sel(key);
+        let Some(b) = &mut self.back else { return };
+        b.landed = true;
+        let Some(old) = self.text.undo.iter().find(|g| g.kind == Kind::Claude(key)).map(|g| &g.changes[0].old) else { return };
+        let mut t = Text::of("", old.iter().map(|(t, e)| Line::new(t.clone(), *e)).collect(), self.text.base.clone());
+        t.len = bytes(old);
+        if let Some(s) = b.sel { t.sel = s.0; }
+        let shifts = t.reload("", Arc::new(Disk { hash: 0, raw: self.text.raw(), enc: self.text.base.enc }));
+        self.put_back(Some(t.sel), &shifts, false);
+    }
+    /// `Text::take_back`; what is on screen stays where it is, or goes back to where it was before `begin_all`. False = it can't be done.
+    pub fn take_back(&mut self, key: u32) -> bool {
+        self.own_sel(key);
+        let Some(s) = self.text.take_back(key) else { return false };
+        self.follow(&[s]);
+        if self.back.as_ref().is_some_and(|b| b.key == key) { let sel = self.back.as_ref().and_then(|b| b.sel).map(|s| s.0); self.put_back(sel, &[], true); self.back = None; }
+        true
+    }
     /// `Text::merge`; what is on screen stays where it is. False = it can't be done.
     pub fn merge(&mut self, base: &str, theirs: &str) -> bool { let s = self.text.merge(base, theirs); if let Some(s) = &s { self.follow(s); } s.is_some() }
     /// More of what the call `key` writes, with the file's usual line ends. False = its place isn't there now (`Text::lost`).
@@ -1378,16 +1420,14 @@ impl Editor {
         let Some(p) = self.text.place(key) else { return false };
         let new = pieces(&self.text.ours(s));
         let shift = Shift { at: p.line, old: 1, new: new.len() };
+        self.own_sel(key);
         self.text.apply(p, p, new, Way::On(key)); self.follow(&[shift]);
+        // (By the number of the line, as far as there are so many: which line is which shows when all of them are there.)
+        if self.back.as_ref().is_some_and(|b| b.key == key && !b.landed) { let sel = self.back.as_ref().and_then(|b| b.sel).map(|s| s.0); self.put_back(sel, &[], false); }
         true
     }
     fn follow(&mut self, shifts: &[Shift]) {
-        for y in std::iter::once(&mut self.scroll[1]).chain(self.others.values_mut().map(|v| &mut v.scroll[1])) {
-        let top = (*y / ROW as f64) as usize;
-        let mut by = 0i64;
-        for s in shifts { if s.at + s.old <= top { by += s.new as i64 - s.old as i64; } else if s.at < top { by -= (top - s.at).saturating_sub(s.new) as i64; } }
-        *y = (*y + by as f64 * ROW as f64).max(0.0);
-        }
+        for y in std::iter::once(&mut self.scroll[1]).chain(self.others.values_mut().map(|v| &mut v.scroll[1])) { *y = shifted(*y, shifts); }
     }
 
     fn widest(&mut self) -> u32 {
@@ -1471,6 +1511,14 @@ impl Editor {
     }
 }
 
+/// How far a view scrolled to `y` is scrolled when it still shows the same lines.
+fn shifted(y: f64, shifts: &[Shift]) -> f64 {
+    let top = (y / ROW as f64) as usize;
+    let mut by = 0i64;
+    for s in shifts { if s.at + s.old <= top { by += s.new as i64 - s.old as i64; } else if s.at < top { by -= (top - s.at).saturating_sub(s.new) as i64; } }
+    (y + by as f64 * ROW as f64).max(0.0)
+}
+
 /// A scroll bar in `track`: moves `at` (0..=`max`; `page` of it is on screen). Gives back its thumb and how strongly to draw it.
 fn bar(ui: &egui::Ui, id: Id, track: Rect, axis: usize, at: &mut f64, max: f64, page: f64, touched: &mut bool, clicked: &mut bool) -> Option<(Rect, f32)> {
     let len = track.size()[axis];
@@ -1510,6 +1558,9 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
     let page = [view.width() as f64, view.height() as f64];
     let limit = |e: &mut Editor| [(e.widest() as f64 * cw as f64 + 60.0 - page[0]).max(0.0), (e.text.rows() as f64 * ROW as f64 + 40.0 - page[1]).max(0.0)];
     let max = limit(e);
+    // (What was put back may be further down than the text goes yet: a click counts from what is on screen.)
+    for a in 0..2 { e.scroll[a] = e.scroll[a].min(max[a]); }
+    let seen = e.scroll;
     let tracks = [Rect::from_min_max(pos2(view.left(), area.bottom() - BAR), pos2(area.right() - BAR, area.bottom())), Rect::from_min_max(pos2(area.right() - BAR, area.top()), area.max)];
     let (mut bars, mut on_bar) = ([None; 2], false);
     for a in 0..2 { bars[a] = bar(ui, id.with(("bar", a)), tracks[a], a, &mut e.scroll[a], max[a], page[a], &mut out.touched, &mut on_bar); }
@@ -1592,6 +1643,11 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
         if hidden && middle { e.scroll[1] = y - page[1] / 2.0; } else if hidden { e.scroll[1] = if y < e.scroll[1] + above { y - above } else { y + below - page[1] }; }
         let room = (4.0 * cw as f64).min(page[0] / 4.0);
         if x < e.scroll[0] { e.scroll[0] = x - room; } else if x + room > e.scroll[0] + page[0] { e.scroll[0] = x + room - page[0]; }
+    }
+    // Whoever looks around while Claude writes the text again stays there.
+    if let Some(b) = &mut e.back {
+        if e.text.sel != was || e.text.version != version { b.sel = None; }
+        if e.scroll != seen || e.text.sel != was || e.text.version != version { b.views.remove(&e.pane); } else if e.chase.is_some() { if let Some(v) = b.views.get_mut(&e.pane) { v.1 = true; } }
     }
     // (Only up and down, with some lines below; not against what the user does in this very frame.)
     if let Some(p) = e.chase.take().filter(|_| !out.touched) {

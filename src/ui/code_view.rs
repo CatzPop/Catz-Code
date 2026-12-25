@@ -57,7 +57,7 @@ impl Live {
     fn full(&self, text: &str) -> Option<String> { if self.whole { Some(self.new.clone()) } else { text.contains(&self.old).then(|| text.replacen(&self.old, &self.new, 1)) } }
     /// How far `new` may go in.
     fn all(&self) -> usize { self.new.len() - usize::from(self.end && self.new.ends_with('\n')) }
-    fn put_to(&mut self, e: &mut Editor, to: usize) { if let Some(s) = self.new.get(self.put..to).filter(|s| !s.is_empty()) { if e.write_on(self.key, s) { self.put = to; } } }
+    fn put_to(&mut self, e: &mut Editor, to: usize) { if let Some(s) = self.new.get(self.put..to).filter(|s| !s.is_empty()) { if e.write_on(self.key, s) { self.put = to; } } if self.done && self.put == self.all() { e.landed(self.key); } }
 }
 /// What becomes of a call: it goes on, the file has it, it failed, or its place is gone from the file (it may come again).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +145,7 @@ impl Doc {
                     .filter(|(a, _)| e.text.same_line(&now, now[..now.find(&full.0).unwrap_or(0)].matches('\n').count(), a.line))
             };
             let Some((a, b)) = at else { return };
-            let key = e.begin(a, b);
+            let key = if whole { e.begin_all(a, b) } else { e.begin(a, b) };
             self.live.push(Live { id: id.into(), key, whole, end: !whole && full.0.ends_with('\n'), old: full.0.clone(), new: String::new(), put: 0, done, held: false, ok: false, asked: false, sure: false, read: false, shut: None });
         }
         let (Some(l), Some(e)) = (self.live.iter_mut().find(|l| l.id == id), &mut self.ed) else { return };
@@ -1726,6 +1726,54 @@ mod tests {
             frame(&mut st, &call("2", 1, "theme.rs"), vec![]); assert!(st.pick.contains_key("c"));
             click(&mut st, &l, 940.0, 24.0); assert!(st.pick.is_empty(), "{way}: the button"); for _ in 0..3 { frame(&mut st, &call("1", 121, "recent.rs"), vec![]); }
             let (y, line, _) = see(&st); assert!(line as f64 * 21.0 > y && (line as f64) * 21.0 < y + 350.0, "{way}: back at Claude's line");
+        }
+    }
+    /// A Write takes the whole text out and types the new one in: the cursor, the selection and the scroll come back to their lines, line by line as those
+    /// are there again; also when it is denied. Who follows Claude, or looks around meanwhile, stays there.
+    #[test]
+    fn a_write_keeps_the_place_of_the_user() {
+        let ctx = egui::Context::default(); let mut fonts = egui::FontDefinitions::default(); let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
+        let mut snap = Snapshot::default(); snap.code = Arc::new([("c".to_string(), demo_code("C:\\demo"))].into());
+        let k = norm_path("C:\\demo\\src\\recent.rs");
+        let p = |line, byte| editor::Pos { line, byte };
+        let line = |i: usize| format!("line {i}\n");
+        let time = std::cell::Cell::new(0.0);
+        for nl in ["\n", "\r\n"] {
+        let was: String = (0..200).map(line).collect();
+        // Two lines more at the top, one gone below the cursor.
+        let new: String = format!("a\nb\n{}", was.replace("line 150\n", ""));
+        let call = |n: usize, done: bool| crate::chat::LiveView { id: "w".into(), name: "Write".into(), path: Some("C:\\demo\\src\\recent.rs".into()), total: n, lines: new[..n].matches('\n').count() + 1, code: new[..n].into(), full: Some(Arc::new((String::new(), new[..n].into()))), written: done.then_some(1.0), ..Default::default() };
+        let frame = |st: &mut CodeUi, l: Option<&crate::chat::LiveView>, events: Vec<egui::Event>| { time.set(time.get() + 1.0); let input = egui::RawInput { time: Some(time.get()), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 400.0))), events, ..Default::default() }; let mut o = ctx.clone().run_ui(input, |ui| show(ui, &snap, st, "c", "C:\\demo", l)); o.textures_delta.clear(); };
+        let see = |st: &CodeUi| { let d = st.fake.as_ref().unwrap().1.lock().unwrap(); let e = d.docs[&k].ed.as_ref().unwrap(); (e.scroll[1], e.text.sel.anchor, e.text.sel.head) };
+        let start = |pick: bool| {
+            let mut st = CodeUi { fake: Some(("code".into(), Default::default())), ..Default::default() }; if pick { st.pick.insert("c".into(), "C:\\demo\\src\\recent.rs".into()); } frame(&mut st, None, vec![]);
+            { let mut d = st.fake.as_ref().unwrap().1.lock().unwrap(); let d = d.docs.get_mut(&k).unwrap(); let mut e = Editor::new("a.rs", Arc::new(Disk { hash: 1, raw: was.replace('\n', nl), enc: Enc::Utf8 })); e.text.select(p(102, 2), p(104, 3)); d.ed = Some(e); }
+            frame(&mut st, None, vec![]); st.fake.as_ref().unwrap().1.lock().unwrap().docs.get_mut(&k).unwrap().ed.as_mut().unwrap().scroll[1] = 1805.0; frame(&mut st, None, vec![]);
+            assert_eq!(see(&st), (1805.0, p(102, 2), p(104, 3))); st
+        };
+        let write = |st: &mut CodeUi| for n in [10, 400, 900, 1300, new.len()] { frame(st, Some(&call(n, false)), vec![]); frame(st, Some(&call(n, false)), vec![]); };
+        let desk = |st: &CodeUi, f: &dyn Fn(&mut Desk)| f(&mut st.fake.as_ref().unwrap().1.lock().unwrap());
+        let lands = |d: &mut Desk| { let Read::Text(t) = disk(&new.replace('\n', nl)) else { panic!() }; d.read(&k, Read::Text(t)); assert!(!d.docs[&k].unsaved() && d.docs[&k].live.is_empty() && d.docs[&k].clash.is_none()); };
+        let denied = |d: &mut Desk| { d.docs.get_mut(&k).unwrap().settle(None, vec![End::Out]); };
+        let row = 21.0;
+        // Written to its end, then it lands; or it lands while it is still typed out.
+        for early in [false, true] {
+            let mut st = start(true); if early { frame(&mut st, Some(&call(700, false)), vec![]); desk(&st, &|d| d.docs.get_mut(&k).unwrap().write("w", true, &(String::new(), new.clone()), 700, true)); } else { write(&mut st); frame(&mut st, Some(&call(new.len(), true)), vec![]); assert_eq!(see(&st), (1805.0 + 2.0 * row, p(104, 2), p(106, 3)), "it is all there, and waits for its OK"); }
+            desk(&st, &lands); frame(&mut st, None, vec![]); assert_eq!(see(&st), (1805.0 + 2.0 * row, p(104, 2), p(106, 3)), "{early}");
+        }
+        // Denied: half of it was there, or all.
+        for all in [false, true] {
+            let mut st = start(true); frame(&mut st, Some(&call(300, false)), vec![]); if all { write(&mut st); frame(&mut st, Some(&call(new.len(), true)), vec![]); }
+            desk(&st, &denied); frame(&mut st, None, vec![]); assert_eq!(see(&st), (1805.0, p(102, 2), p(104, 3)), "{all}");
+        }
+        // Following Claude: the view goes with it, the cursor comes back. Denied: all of it does.
+        let mut st = start(false); write(&mut st); frame(&mut st, Some(&call(new.len(), true)), vec![]); let y = see(&st).0; assert!(y > 3000.0, "{y}"); desk(&st, &lands); frame(&mut st, None, vec![]); assert_eq!(see(&st), (y, p(104, 2), p(106, 3)));
+        let mut st = start(false); write(&mut st); desk(&st, &denied); frame(&mut st, None, vec![]); assert_eq!(see(&st), (1805.0, p(102, 2), p(104, 3)));
+        // Clicked into meanwhile: that is where the user is now.
+        let mut st = start(true); frame(&mut st, Some(&call(700, false)), vec![]); let b = |pressed| egui::Event::PointerButton { pos: egui::pos2(600.0, 200.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for e in [egui::Event::PointerMoved(egui::pos2(600.0, 200.0)), b(true), b(false)] { frame(&mut st, Some(&call(700, false)), vec![e]); } let at = see(&st); assert!(at.0 < 1805.0 && at.1 == at.2 && at.1.line < 95 && at.1.line > 60, "{at:?}");
+        frame(&mut st, Some(&call(new.len(), true)), vec![]); frame(&mut st, Some(&call(new.len(), true)), vec![]); assert_eq!(see(&st), at); desk(&st, &lands); frame(&mut st, None, vec![]); assert_eq!(see(&st), at);
         }
     }
     /// Ctrl+S while Claude writes in the file: it waits, and the file's name says so, and for what. With nothing of the user's to save it says nothing.

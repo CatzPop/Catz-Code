@@ -248,6 +248,8 @@ pub struct Ui {
     /// Folders picked in the (threaded) folder dialog: (None = new chat | Some(session id), folders).
     dir_tx: std::sync::mpsc::Sender<(Option<BoxKey>, Vec<String>)>,
     dir_rx: std::sync::mpsc::Receiver<(Option<BoxKey>, Vec<String>)>,
+    /// Those for a chat that the snapshot doesn't have (yet: Claude gave it a new id while the dialog was open), and since when.
+    late_dirs: Vec<(BoxKey, Vec<String>, Instant)>,
     answers: HashMap<String, String>,
     qsel: HashMap<String, Vec<HashSet<usize>>>,
     add_project: Option<AddProject>,
@@ -352,6 +354,9 @@ pub struct Ui {
 /// A message box's key as noted when something was started for it, and how many `Ui::renames` there were then: an old chat opened again
 /// keeps what is started from it after the rename.
 type BoxKey = (String, usize);
+
+/// The folders `picked` that aren't in `list` yet, nor the chat's own.
+fn add_dirs(list: &mut Vec<String>, picked: &[String], cwd: &str) { for d in picked { if !same_dir(d, cwd) && !list.iter().any(|x| same_dir(x, d)) { list.push(d.clone()); } } }
 
 /// (needs you, working): drives the tray badge/tooltip.
 pub fn attention(snap: &Snapshot) -> (usize, usize) {
@@ -558,7 +563,7 @@ impl Ui {
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
         Ui { b, docked_prev: 0, followed: HashMap::new(), follow_due: HashSet::new(), renames: vec![], shown_at: HashMap::new(), box_from: HashMap::new(), #[cfg(test)] test_snap: None, home_page: false, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
-            attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx,
+            attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx, late_dirs: vec![],
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, confirm_close: None, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, home_mode: prefs_mode, set_home_mode: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
@@ -707,19 +712,22 @@ impl Ui {
             if !self.is_follow(&id) { self.select(Sel::Session(id)); }
         }
         while let Ok((target, picked)) = self.dir_rx.try_recv() {
-            let add = |list: &mut Vec<String>, cwd: &str| for d in &picked { if !same_dir(d, cwd) && !list.iter().any(|x| same_dir(x, d)) { list.push(d.clone()); } };
             match target {
-                None => { let cwd = self.panes.views.iter().find_map(|v| if let Sel::New(p) = v { Some(p.clone()) } else { None }).unwrap_or_default(); add(&mut self.new_dirs, &cwd); }
-                Some(key) => {
-                    let id = self.box_now(key);
-                    let snap = self.b.snapshot.read().unwrap().clone();
-                    let Some(sv) = snap.sessions.iter().find(|x| x.session_id == id) else { continue };
-                    let mut list = sv.add_dirs.clone();
-                    let before = list.len();
-                    add(&mut list, &sv.cwd);
-                    if list.len() != before { self.b.set_chat_dirs(&id, list); }
-                }
+                None => { let cwd = self.panes.views.iter().find_map(|v| if let Sel::New(p) = v { Some(p.clone()) } else { None }).unwrap_or_default(); add_dirs(&mut self.new_dirs, &picked, &cwd); }
+                // (All that was picked for one chat goes in at once: the snapshot doesn't have the first pick when the second one is added.)
+                Some(key) => { let id = self.box_now(key.clone()); match self.late_dirs.iter().position(|l| self.box_now(l.0.clone()) == id) { Some(i) => self.late_dirs[i].1.extend(picked), None => self.late_dirs.push((key, picked, Instant::now())) } }
             }
+        }
+        for (key, picked, since) in std::mem::take(&mut self.late_dirs) {
+            let id = self.box_now(key.clone());
+            let Some(sv) = snap.sessions.iter().find(|x| x.session_id == id) else {
+                if since.elapsed() < Duration::from_secs(60) { self.late_dirs.push((key, picked, since)); } else { self.b.toast("Folders not added: their chat isn't in the list any more", true); }
+                continue;
+            };
+            let mut list = sv.add_dirs.clone();
+            let before = list.len();
+            add_dirs(&mut list, &picked, &sv.cwd);
+            if list.len() != before { self.b.set_chat_dirs(&id, list); }
         }
         // Free thumbnails of images that were sent or removed.
         if !self.thumbs.is_empty() {
@@ -1420,6 +1428,13 @@ mod tests {
                 // What comes back with the old id, a picture read meanwhile and a send that failed, lands in the renamed chat.
                 app.att_tx.send((started, Ok(late))).unwrap(); b.failed_sends.lock().unwrap().push(("g3".into(), "again".into(), vec![sent])); frame(&mut app, &s, vec![]);
                 assert_eq!((app.drafts["h"].as_str(), uids(&app, "h")), ("ha-+*lf\nnew\nagain", ids)); assert!(!app.drafts.contains_key("g3") && !app.attach.contains_key("g3"));
+                // Folders picked while the dialog's chat got a new id: they wait until the snapshot has it, a second pick with them.
+                let (at, dirs) = (app.box_key("h"), |id: &str| crate::backend::chat_meta(id)["addDirs"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(String::from)).collect::<Vec<_>>()));
+                b.phone_remap.lock().unwrap().insert("h".into(), "i".into()); app.dir_tx.send((Some(at.clone()), vec!["C:\\one".into()])).unwrap(); frame(&mut app, &s, vec![]); app.dir_tx.send((Some(at), vec!["C:\\two".into(), "C:\\one".into()])).unwrap(); frame(&mut app, &s, vec![]);
+                std::thread::sleep(Duration::from_millis(100)); assert_eq!((dirs("h"), dirs("i")), (None, None)); let mut s = found(&["i", "g3", &a], &claude); Arc::make_mut(&mut s).sessions[0].add_dirs = vec!["C:\\had".into()]; frame(&mut app, &s, vec![]);
+                let from = Instant::now(); while dirs("i").is_none() { assert!(from.elapsed() < Duration::from_secs(5), "the folders are gone"); std::thread::sleep(Duration::from_millis(10)); }
+                assert_eq!(dirs("i").unwrap(), ["C:\\had", "C:\\one", "C:\\two"]);
+                b.phone_remap.lock().unwrap().remove("h"); app.move_box("i", "h"); app.select(view("h")); let s = found(&["h", "g3", &a], &claude); frame(&mut app, &s, vec![]);
                 // The old chat opened again keeps what is started from it now.
                 app.select(view("g3")); frame(&mut app, &s, vec![]); let (own, back) = (pic(5), pic(6)); let ids = [&back, &own].map(|i| i.uid).to_vec();
                 app.att_tx.send((app.box_key("g3"), Ok(own))).unwrap(); frame(&mut app, &s, vec![]);
