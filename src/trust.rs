@@ -93,7 +93,7 @@ pub(crate) fn repo_of(dir: &Path) -> Option<&Path> { dir.ancestors().find(|d| ha
 /// A real path as git takes it and a person writes it: `canonicalize` gives `\\?\C:\x`.
 pub(crate) fn plain(real: &Path) -> PathBuf {
     let Some(t) = real.to_str() else { return real.into() };
-    match (t.strip_prefix(r"\\?\UNC\"), t.strip_prefix(r"\\?\")) { (Some(share), _) => format!(r"\\{share}").into(), (_, Some(p)) => p.into(), _ => real.into() }
+    match (t.get(..8).filter(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")), t.strip_prefix(r"\\?\")) { (Some(_), _) => format!(r"\\{}", &t[8..]).into(), (_, Some(p)) if p.as_bytes().get(1) == Some(&b':') => p.into(), _ => real.into() }
 }
 
 /// Is `d` a worktree on record in a trusted folder's repo? Its `.git` file alone says nothing (anybody can write one): the repo has to name `d` too.
@@ -277,6 +277,7 @@ pub(crate) mod tests {
         // Only a folder in the repo is trusted: git reads the same `.git` for the rest of it, and its worktrees go with it. The other repos in there don't.
         let sub = [a.join("src")];
         assert!(ok(&a.join("src"), &sub) && ok(&wt, &sub) && ok(&a, &sub) && !ok(&a.join("got"), &sub) && !ok(&d, &sub));
+        assert_eq!([r"\\?\unc\host\s", r"\\?\GLOBALROOT\Device\x"].map(|p| plain(Path::new(p))), [r"\\host\s", r"\\?\GLOBALROOT\Device\x"].map(PathBuf::from), "a link can hold these: not a folder beside it");
         assert_eq!([r"\\?\C:\x", r"\\?\UNC\host\share\x", r"C:\x"].map(|p| plain(Path::new(p))), [r"C:\x", r"\\host\share\x", r"C:\x"].map(PathBuf::from));
         let _ = std::fs::remove_dir_all(&d);
     }

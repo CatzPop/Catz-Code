@@ -155,6 +155,8 @@ pub(crate) fn safe(dir: &Path) -> &'static [&'static str] {
 pub(crate) const NESTED: &str = "--ignore-submodules=dirty";
 /// The same as a setting, for what takes no such flag. An `ignore = none` in `.gitmodules` undoes it, so it is only a second lock (`stay_out`).
 pub(crate) const CALM: [&str; 2] = ["-c", "diff.ignoreSubmodules=dirty"];
+/// Git's own rule for the user's submodules in a diff, whatever the user's settings say of all of them (`submodule.<name>.ignore` still counts).
+pub(crate) const AS_GIT: &str = "diff.ignoreSubmodules=untracked";
 /// Text as it is in the repo, not through a `diff.external` or `diff.<name>.textconv` program.
 pub(crate) const PATCH: [&str; 2] = ["--no-ext-diff", "--no-textconv"];
 /// An object a partial clone doesn't have is missing, not fetched (which would run `core.sshCommand` or an `ext::` remote).
@@ -362,8 +364,8 @@ pub(crate) fn far(dir: &Path) -> Result<(), Far> {
     if let Some((at, of, r)) = &seen.last { if !cfg!(test) && *of == round && at.elapsed().as_millis() < 1000 { return r.clone(); } }
     let r = match root_git_takes(dir, root) {
         // (Slow now isn't fine. Another error git gives again, before it goes anywhere.)
-        Err(e) => if [TOO_SLOW, NO_ANSWER].contains(&e.as_str()) || e.as_bytes() == crate::util::CUT_SHORT { Err(Far { why: e, ..Default::default() }) } else { Ok(()) },
-        Ok(root) => seen.look(&root).map_or(Ok(()), |((f, to), repo)| Err(Far::new(&f, to, repo.as_deref())))
+        Err(e) => if no_word(&e) { Err(Far { why: e, ..Default::default() }) } else { Ok(()) },
+        Ok(root) => seen.look(&root).map_or(Ok(()), |((f, to), repo)| Err(if f.as_os_str().is_empty() { Far { why: to, ..Default::default() } } else { Far::new(&f, to, repo.as_deref()) }))
     };
     seen.last = Some((std::time::Instant::now(), round, r.clone()));
     r
@@ -373,7 +375,7 @@ static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 pub(crate) fn look_again() { ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 type Stamp = Option<(std::time::SystemTime, u64)>;
 fn stamp(p: &Path) -> Stamp { std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len()))) }
-struct Listed { at: std::time::SystemTime, subs: Vec<PathBuf>, git: bool, /** a junction in it that leads away, and where to */ out: Option<(PathBuf, String)> }
+struct Listed { at: std::time::SystemTime, subs: Vec<PathBuf>, git: bool, /** the junctions in it that lead away, and where to */ out: Vec<(PathBuf, String)> }
 /// What `far` knows of a repo's folders. A folder is listed again when its time changed (a new entry does that); all of it when the rules for ignored
 /// files changed, and every ten minutes. Git doesn't go into ignored folders (`target`, `node_modules`), it only looks for a `.git` right in them.
 /// (Measured with git 2.55 and an address that never answers, which takes 21 s: `clean -ffd` goes where the `.git/commondir` right in an ignored folder leads;
@@ -399,9 +401,10 @@ impl Seen {
             let mut next = vec![];
             for d in &level {
                 let Some(l) = self.list(d) else { continue };
-                if let Some(j) = &l.out { return Some((j.clone(), None)); }
-                if l.git && d != root { if let Some(f) = leads_away(d, root, &own) { return Some((f, Some(d.clone()))); } }
-                next.extend(l.subs.iter().cloned());
+                let (out, has_git) = (l.out.clone(), l.git); next.extend(l.subs.iter().cloned());
+                // (Git doesn't go into one it ignores.)
+                for j in out { let mut c = git_led(root); c.args(["check-ignore", "-q", "--no-index", "--"]).arg(j.0.strip_prefix(root).unwrap_or(&j.0)); if self.kept.contains(&j.0) || run(c, 10).is_err() { return Some((j, None)); } }
+                if has_git && d != root { if let Some(f) = leads_away(d, root, &own) { return Some((f, Some(d.clone()))); } }
             }
             let new: Vec<&PathBuf> = next.iter().filter(|d| !self.asked.contains_key(*d)).collect();
             if !new.is_empty() {
@@ -425,7 +428,7 @@ impl Seen {
     fn list(&mut self, d: &Path) -> Option<&Listed> {
         let at = std::fs::metadata(d).and_then(|m| m.modified()).ok()?;
         if self.dirs.get(d).is_none_or(|l| l.at != at) {
-            let mut l = Listed { at, subs: vec![], git: false, out: None };
+            let mut l = Listed { at, subs: vec![], git: false, out: vec![] };
             for e in std::fs::read_dir(d).ok()?.flatten() {
                 let (name, Ok(t)) = (e.file_name(), e.file_type()) else { continue };
                 if name.eq_ignore_ascii_case(".git") { l.git = true; continue; }
@@ -437,7 +440,7 @@ impl Seen {
                 // (Git goes through a junction as through a folder, but not through a symbolic link: one to another PC is left alone.)
                 if t.is_symlink() {
                     let Ok(to) = std::fs::read_link(e.path()) else { continue };
-                    match away(d, &crate::trust::plain(&to).to_string_lossy(), d) { Some(to) => if is_junction(&e.path()) { l.out.get_or_insert((e.path(), to)); }, None => if e.path().is_dir() { l.subs.push(e.path()); } }
+                    match away(d, &crate::trust::plain(&to).to_string_lossy(), d) { Some(to) => if is_junction(&e.path()) { l.out.push((e.path(), to)); }, None => if e.path().is_dir() { l.subs.push(e.path()); } }
                 } else if t.is_dir() { l.subs.push(e.path()); }
             }
             // One that changed just now can change again within the same tick of the clock.
@@ -463,6 +466,8 @@ fn away_by(from: &Path, to: &str, own: &Path, links: &mut u32) -> Option<String>
 #[cfg(windows)]
 fn is_junction(p: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt; use windows_sys::Win32::Storage::FileSystem as fs;
+    // (`\\?\`: also a path longer than 260.)
+    let p = std::path::absolute(p).map(|p| if p.to_string_lossy().starts_with(r"\\") { p } else { Path::new(&format!(r"\\?\{}", p.display())).into() }).unwrap_or_else(|_| p.into());
     let name: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
     unsafe { let mut d: fs::WIN32_FIND_DATAW = std::mem::zeroed(); let h = fs::FindFirstFileW(name.as_ptr(), &mut d); if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE { return true; } fs::FindClose(h); d.dwReserved0 == 0xA000_0003 }
 }
@@ -507,7 +512,7 @@ fn leads_away(d: &Path, root: &Path, own: &Path) -> Option<(PathBuf, String)> {
     }
     None
 }
-/// The same for a config file and those it includes, under whatever condition. "" = it can't be told.
+/// The same for a config file and those it includes, under whatever condition. "" = it can't be told. No file at all: git gave no answer, and why.
 fn settings_away(file: &Path, root: &Path, own: &Path, done: &mut std::collections::HashSet<PathBuf>) -> Option<(PathBuf, String)> {
     let low = String::from_utf8_lossy(&std::fs::read(file).ok()?).to_lowercase();
     // (Files that include each other. Git gives up on ten levels; more files than this nobody has.)
@@ -517,7 +522,7 @@ fn settings_away(file: &Path, root: &Path, own: &Path, done: &mut std::collectio
     let dir = file.parent()?;
     let mut c = git_led(root); c.args(["config", "--file"]).arg(file).args(["--no-includes", "-z", "--get-regexp", r"^(include\.path|includeif\..*\.path|core\.worktree|extensions\.refstorage)$"]);
     // (One that git can't read stops git too, once it has opened what stands before the fault.)
-    let out = match run(c, 10) { Err(e) if !e.is_empty() => return Some((file.into(), String::new())), r => r.unwrap_or_default() };
+    let out = match run(c, 10) { Err(e) if no_word(&e) => return Some((PathBuf::new(), e)), Err(e) if !e.is_empty() => return Some((file.into(), String::new())), r => r.unwrap_or_default() };
     for (k, v) in out.split('\0').filter_map(|r| r.split_once('\n')) {
         // (`files:///x`: a store of its own for the branches.)
         let v = if k == "extensions.refstorage" { let Some((_, at)) = v.split_once("://") else { continue }; at } else { v };
@@ -562,6 +567,8 @@ const NO_LIMIT: u64 = crate::util::NO_LIMIT;
 
 const TOO_SLOW: &str = "git took too long, and may still be working on it. Look again in a moment";
 const NO_ANSWER: &str = "git didn't answer (not installed, or it timed out)";
+/// Not git's own words: it was too slow or didn't start, and the next time can go well.
+fn no_word(e: &str) -> bool { [TOO_SLOW, NO_ANSWER].contains(&e) || e.as_bytes() == crate::util::CUT_SHORT }
 /// Run git; Ok(stdout) or Err(what git said, one short text).
 fn run(c: Git, secs: u64) -> Result<String, String> { run_in(c, None, secs) }
 fn run_in(c: Git, stdin: Option<String>, secs: u64) -> Result<String, String> {
@@ -872,7 +879,7 @@ fn diffs(dir: &str, args: &[&str], spec: Option<&str>) -> Vec<Result<String, Str
     let mut v = vec![run(c, 30)];
     // (`spec` names one path, or a new folder, which holds no link.)
     let ours: Vec<String> = l.ours.into_iter().filter(|p| spec.is_none_or(|s| low(s).ends_with(&format!("){}", low(p))))).collect();
-    if !ours.is_empty() { let mut c = git(dir, true); c.args(["--no-optional-locks", "diff"]).args(args).arg("--").args(only(&ours)); v.push(run(c, 30)); }
+    if !ours.is_empty() { let mut c = git(dir, true); c.args(["-c", AS_GIT, "--no-optional-locks", "diff"]).args(args).arg("--").args(only(&ours)); v.push(run(c, 30)); }
     v
 }
 
@@ -1635,9 +1642,10 @@ mod tests {
         link(&dir.join("j"), &win(&l.join("70/a")));
         for i in (1..=70).rev() { link(&l.join(format!("{i}/a")), &win(&l.join(format!("{}/a", i - 1)))); }
         assert!(away(&dir, &win(&l.join("70/a")), &dir).is_some() && away(&dir, &win(&l.join("20/a")), &dir).is_none());
-        let f = far(&dir).unwrap_err(); assert!(f.file.ends_with("p\\j") && f.repo.is_empty() && !f.to.is_empty(), "{f:?}"); std::fs::remove_dir(dir.join("j")).unwrap();
+        let f = far(&dir).unwrap_err(); assert!(f.file.ends_with("p\\j") && f.repo.is_empty() && !f.to.is_empty(), "{f:?}"); put(&dir, ".git/info/exclude", "/j\n"); fine("an ignored junction"); put(&dir, ".git/info/exclude", "\n"); std::fs::remove_dir(dir.join("j")).unwrap();
         fine("removed");
         // Git gave no answer: that isn't a yes, and no file is named.
+        let s = nested("got"); by_hand(&s, &["config", "include.path", "more"]); PROGRAM.set(Some("no-such-git".into())); let f = far(&dir); PROGRAM.set(None); assert!(f.is_err_and(|f| f.file.is_empty() && f.why == NO_ANSWER)); gone("got");
         std::fs::write(dir.join(".git/commondir"), ".\n").unwrap(); PROGRAM.set(Some("no-such-git".into()));
         let f = far(&dir); PROGRAM.set(None); assert!(f.is_err_and(|f| f.file.is_empty() && f.why == NO_ANSWER)); std::fs::remove_file(dir.join(".git/commondir")).unwrap();
         // Settings that stay on this PC are nobody's business.
@@ -1745,9 +1753,12 @@ mod tests {
         by_hand(&dir, &["config", "submodule.lib.ignore", "all"]);
         put(&lib, "b.rs", "two\n"); by_hand(&lib, &["commit", "-qam", "moved"]); by_hand(&dir, &["add", "-f", "lib"]);
         let s = st(&d); assert_eq!((s.files.clone(), s.untracked), (v(&["lib", "two"]), 1));
+        for (k, val) in [("submodule.lib.ignore", "all"), ("diff.ignoreSubmodules", "all")] {
+        let _ = Command::new("git").arg("-C").arg(&dir).args(["config", "--unset", "submodule.lib.ignore"]).output(); by_hand(&dir, &["config", k, val]);
         let i = details(&d, &s.files); assert_eq!((i["lib"].mark, i["two"].mark), ('M', '?'));
         assert!(file_diff(&d, "lib").contains("+Subproject commit") && !file_diff(&d, "two").contains("-dirty"));
-        let t = crate::changes::diff(&d, "HEAD", &v(&["lib", "two"])); assert!(t.matches("+Subproject commit").count() == 1 && !t.contains("-dirty"), "{t}");
+        let t = crate::changes::diff(&d, "HEAD", &v(&["lib", "two"])); assert!(t.matches("+Subproject commit").count() == 1 && !t.contains("-dirty"), "{k}: {t}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
