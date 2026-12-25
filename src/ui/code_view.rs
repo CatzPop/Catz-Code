@@ -47,7 +47,7 @@ impl Desk {
                 let k = norm_path(&p);
                 let Some(d) = self.docs.get_mut(&k) else { return };
                 let sent = d.saving.take();
-                let left = if let Saved::Left(_, name) = &s { Some(format!("Saved. The version before it is held by another program: it stays beside the file as {name} until that lets go.")) } else { None };
+                let left = if let Saved::Left(_, name) = &s { Some(format!("Saved, but another program holds the version before it, so nobody could check it. It is beside the file as {name}: it goes by itself soon if it is the one you opened. If it stays, somebody had changed the file, and that is in there.")) } else { None };
                 match s {
                     Saved::Done(hash) | Saved::Left(hash, _) => if let (Some(s), Some(e)) = (sent, &mut d.ed) { e.text.saved(Arc::new(Disk { hash, ..(*s).clone() })); (d.there, d.clash, d.err) = (true, None, left); },
                     Saved::Clash(r) => { d.again = false; if let Read::Busy(e) = &r { d.err = Some(format!("Not saved: {e}")); } self.read(&k, r); }
@@ -139,7 +139,7 @@ impl Desk {
             let d = self.docs.entry(k.clone()).or_insert_with(|| Doc { path: path.into(), ..Default::default() });
             // Read late, and typed on already: the last run's text goes under it, one Ctrl+Z away.
             if d.unsaved() {
-                if let Some(e) = &mut d.ed { let (mine, base) = (e.text.raw(), e.text.base().clone()); if mine != raw { for t in [raw.to_string(), mine] { e.reload(&d.path, Arc::new(Disk { hash: 0, raw: t, enc })); } e.text.saved(base); } }
+                if let Some(e) = &mut d.ed { let (mine, base) = (e.text.raw(), e.text.base().clone()); if mine != raw { let (sel, scroll) = (e.text.sel, e.scroll); for t in [raw.to_string(), mine] { e.reload(&d.path, Arc::new(Disk { hash: 0, raw: t, enc })); } e.text.saved(base); e.text.select(sel.anchor, sel.head); e.scroll = scroll; d.err = Some("Your unsaved text of the last run could only be read now: Ctrl+Z shows it. The file may have changed since.".into()); } }
                 continue;
             }
             d.kept = Some(Kept { raw: raw.into(), base: f["base"].as_u64(), enc });
@@ -221,7 +221,7 @@ impl CodeUi {
         let files = self.files.get_or_insert_with(|| b.files.clone());
         let desk = &mut *self.real.lock().unwrap();
         // (When its file couldn't be read at the start, it comes later; from then on it may be written again.)
-        if let Some(v) = b.unsaved_code.lock().unwrap().take() { desk.load(&v); desk.wrote = Default::default(); set_unread(&unsaved_file(), false); }
+        if let Some(v) = b.unsaved_code.lock().unwrap().take() { desk.load(&v); desk.wrote = Default::default(); set_unread(&unsaved_file(), false); files.ask(Ask::Watch(vec![])); desk.sent.clear(); } // (and what is on screen is read again)
         for g in files.take() { desk.got(g); }
         for (k, clean) in desk.docs.iter().map(|(k, d)| (k.clone(), d.clash.is_some() && !d.unsaved())).collect::<Vec<_>>() {
             if clean { desk.theirs(&k); } // (typed back to what it was: nothing of the user's is left to pick)
@@ -246,7 +246,7 @@ const HALVES_W: f32 = 520.0;
 /// The file a tool named, from the chat's folder when it is no full path, and without `..` in it.
 fn full_path(p: &str, cwd: &str) -> String {
     let odd = p.split(['/', '\\']).any(|c| c == ".." || c == ".");
-    if std::path::Path::new(p).is_absolute() && !odd { return p.to_string(); }
+    if cwd.is_empty() || (std::path::Path::new(p).is_absolute() && !odd) { return p.to_string(); }
     let q = std::path::Path::new(cwd).join(p.replace('/', "\\"));
     if odd { std::path::absolute(&q).unwrap_or(q) } else { q }.to_string_lossy().into_owned()
 }
@@ -347,6 +347,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let body = egui::Rect::from_min_max(egui::pos2(right.left(), right.top() + 48.0), right.max);
     if let Some(p) = picked { st.pick.insert(chat.into(), p); ui.ctx().request_repaint(); }
     let (Some(path), Some(k)) = (cur, cur_key) else { return words(ui, body, "No code changes in this chat yet. Files Claude writes or edits show up here; the others are under Project.") };
+    if io.is_some() && !std::path::Path::new(&path).is_absolute() { return words(ui, body, "This chat's folder isn't known, so this file can't be found."); }
     if !desk.docs.contains_key(&k) { desk.docs.insert(k.clone(), Doc { path: path.clone(), ..Default::default() }); ui.ctx().request_repaint(); }
     let d = desk.docs.get_mut(&k).unwrap();
     if d.seen.is_none_or(|t| t.elapsed() > Duration::from_millis(2500)) { ui.ctx().request_repaint(); } // (watched from the next frame on)
@@ -387,6 +388,8 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     if let Some(c) = &mut d.clash {
         // The user's text on the left, the file's on the right (in a narrow pane: above and below), each with its button above it.
         let what = if c.disk.is_none() { format!("{}. Your text is safe here but can't be saved over it.", c.say) } else if c.there { "Claude changed this file while you had unsaved text. Pick one; until then nothing is saved.".to_string() } else { "This file was deleted while you had unsaved text. Pick one; until then nothing is saved.".to_string() };
+        // A low pane has room for the two texts only without the lists.
+        let body = if narrow && body.height() < 240.0 { let all = area.shrink(1.0); ui.painter().rect_filled(all, 10.0, PANEL); ui.interact(all, ui.make_persistent_id(("code-over", chat)), Sense::click_and_drag()); all.with_min_y(all.top() + 8.0) } else { body };
         let g = ui.painter().layout(what, egui::FontId::proportional(12.5), YOU, body.width() - 36.0);
         let both = egui::Rect::from_min_max(egui::pos2(body.left(), body.top() + g.size().y + 4.0), body.max);
         ui.painter_at(body).galley(egui::pos2(body.left() + 22.0, body.top() - 2.0), g, YOU);
@@ -433,7 +436,7 @@ fn fake_fill(desk: &mut Desk, name: &str, cwd: &str, edited: &[FileSum]) {
     for p in &all {
         let raw = match p.rsplit('.').next() { Some("rs") => DEMO_FILE, Some("toml") => "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n", _ => "# Demo project\nShows the items you used last.\n" };
         let disk = |raw: &str, hash| Arc::new(Disk { hash, raw: raw.into(), enc: Enc::Utf8 });
-        let path = if std::path::Path::new(p).is_absolute() { p.clone() } else { format!("{}\\{}", cwd.trim_end_matches(['\\', '/']), p.replace('/', "\\")) };
+        let path = full_path(p, cwd);
         let k = norm_path(&path);
         if !new(desk, &path) { continue; }
         let mut e = Editor::new(p, disk(raw, 1));
@@ -562,7 +565,7 @@ mod tests {
     fn unsaved_text_that_is_read_late() {
         let mut d = open("one\n"); typed(&mut d, "old "); let v = d.to_json();
         let mut n = open("one\n"); n.load(&v); assert_eq!((raw(&n).as_str(), n.docs["a"].clash.is_none()), ("old one\n", true), "its file was open already");
-        let mut n = open("one\n"); typed(&mut n, "new "); n.load(&v); assert_eq!(raw(&n), "new one\n"); assert!(n.docs["a"].unsaved()); n.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo(); assert_eq!(raw(&n), "old one\n");
+        let mut n = open("one\n"); typed(&mut n, "new "); n.load(&v); assert_eq!(raw(&n), "new one\n"); assert!(n.docs["a"].unsaved() && n.docs["a"].err.is_some()); assert_eq!(n.docs["a"].ed.as_ref().unwrap().text.sel.head.byte, 4); n.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo(); assert_eq!(raw(&n), "old one\n");
         // Written down: at once the first time, then not again too soon, but always at the end.
         let mut n = open("one\n"); assert!(n.write_down(true, |_| panic!("nothing to keep"))); typed(&mut n, "a"); let mut got = vec![];
         assert!(n.write_down(false, |v| got.push(v))); typed(&mut n, "b"); assert!(!n.write_down(false, |_| panic!("too soon"))); assert!(n.write_down(true, |v| got.push(v)));
@@ -571,6 +574,7 @@ mod tests {
     #[test]
     fn paths_as_tools_name_them() {
         for (p, full) in [("src/a.rs", "C:\\demo\\src\\a.rs"), ("./src/../b.rs", "C:\\demo\\b.rs"), ("C:/demo/x.rs", "C:/demo/x.rs"), ("C:\\demo\\src\\..\\x.rs", "C:\\demo\\x.rs"), ("..\\up.rs", "C:\\up.rs")] { assert_eq!(full_path(p, "C:\\demo\\"), full); }
+        assert_eq!(full_path("../a.rs", ""), "../a.rs", "never the app's own folder");
     }
     /// The desk with the real threads and a real file: opened, typed in, changed by somebody else, saved, and kept over a restart.
     #[test]
