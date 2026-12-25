@@ -12,6 +12,8 @@
 //   "acks":true in its hello hands each numbered line to `claude` once per client (a resent seq <= the last one is skipped)
 //   and answers {"t":"ack","seq":N}. The client keeps a line until it is acked and resends it after a reattach.
 //   Old clients send no seq (never acked, as before); with an old host (no "acks") the client works as before.
+// What runs in the chat's job (added the same way): {"t":"procs"} -> {"t":"procs","claude_pid":N,"list":[..]|null}. An old host skips the question
+//   (`ask_procs` sends a ping behind it, so its pong says so at once).
 // One attached client at a time: a new attach drops the old client (its writes end; what it already sent is still read).
 // The host outlives the client.
 // `protocol` (here and in `<id>.json`) changes only when the wire format does; `version` is the build.
@@ -41,6 +43,8 @@ pub enum ClientMsg {
     Stdin { line: String, #[serde(default, skip_serializing_if = "is_zero")] seq: u64 },
     Kill,
     Ping,
+    /// Ask for the processes in the chat's job (`ask_procs`).
+    Procs,
 }
 fn is_zero(n: &u64) -> bool { *n == 0 }
 impl ClientMsg {
@@ -58,7 +62,26 @@ pub enum HostMsg {
     Pong,
     /// Stdin line `seq` (of the attached client) has been handed to `claude`.
     Ack { seq: u64 },
+    /// What runs in the chat's job, as it is: what each process is for, the dashboard decides (a host outlives builds). None = Windows didn't say.
+    Procs { #[serde(default)] claude_pid: u32, #[serde(default)] list: Option<Vec<Proc>> },
 }
+
+/// One process in a chat's job. A field Windows didn't tell is empty or 0.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct Proc {
+    pub pid: u32,
+    /// The number of the process that started it. Another one can have that number by now: then it started later (`started`).
+    #[serde(default)] pub parent: u32,
+    /// Start time (FILETIME ticks).
+    #[serde(default)] pub started: u64,
+    /// File name of its exe (lowercase).
+    #[serde(default)] pub name: String,
+    /// Its command line, cut. Can hold secrets (an MCP server's key): never log or show it.
+    #[serde(default)] pub cmd: String,
+}
+/// A host's answer: what ran in its chat's job at `at` (ms).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Procs { pub at: f64, pub claude_pid: u32, pub list: Vec<Proc> }
 
 pub fn parse_client(line: &str) -> Result<ClientMsg, String> { serde_json::from_str(line.trim()).map_err(|e| e.to_string()) }
 pub fn parse_host(line: &str) -> Result<HostMsg, String> { serde_json::from_str(line.trim()).map_err(|e| e.to_string()) }
@@ -80,36 +103,44 @@ pub fn read_exit(dir: &Path, id: &str) -> Option<Option<i32>> { serde_json::from
 
 /// Start time of a live process (FILETIME ticks). None = gone or not ours to query.
 pub fn process_started(pid: u32) -> Option<u64> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     if pid == 0 { return None; }
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() { return None; }
-        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let (mut c, mut e, mut k, mut u) = (z, z, z, z);
-        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
+        let t = started_of(h);
         CloseHandle(h);
-        ok.then(|| ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+        t
     }
+}
+unsafe fn started_of(h: *mut std::ffi::c_void) -> Option<u64> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+    let ok = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0;
+    ok.then(|| ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
 }
 
 /// File name of a live process's exe (lowercase). None = gone or not ours to query.
 fn process_image(pid: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     if pid == 0 { return None; }
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() { return None; }
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        let n = image_of(h);
         CloseHandle(h);
-        if !ok { return None; }
-        let p = String::from_utf16_lossy(&buf[..len as usize]);
-        Some(p.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase())
+        n
     }
+}
+unsafe fn image_of(h: *mut std::ffi::c_void) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    if unsafe { windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } == 0 { return None; }
+    let p = String::from_utf16_lossy(&buf[..len as usize]);
+    Some(p.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase())
 }
 
 /// Exe names a host has run under (the per-build copy, or the dashboard exe itself in older builds).
@@ -213,6 +244,18 @@ pub fn kill_direct(dir: &Path, id: &str, host_pid: u32) -> bool {
     connect(&info, Duration::from_millis(500)).is_some_and(|s| send_msg(&s, &ClientMsg::Kill))
 }
 
+/// What runs in the chat's job now, on a short connection of its own (no attach). Blocks, `wait` at the longest for each of connecting and the answer.
+/// None = not known: the host is too old for the question, doesn't answer, or Windows didn't say. `info` must be a live host's (`host_alive`).
+pub fn ask_procs(info: &HostInfo, wait: Duration) -> Option<Procs> {
+    let at = crate::util::now_ms();
+    let s = connect(info, wait)?;
+    s.set_read_timeout(Some(wait)).ok()?;
+    if !send_msg(&s, &ClientMsg::Procs) || !send_msg(&s, &ClientMsg::Ping) { return None; }
+    let mut line = String::new();
+    BufReader::new(&s).read_line(&mut line).ok()?;
+    match parse_host(&line) { Ok(HostMsg::Procs { claude_pid, list: Some(list) }) => Some(Procs { at, claude_pid, list }), _ => None }
+}
+
 /// Stop host `id` for good: `{kill}` on a direct connection, else (unreachable, or an older host) end it by pid,
 /// but only while `<id>.json` still names a live process that really is that host (never a stranger with a reused pid).
 /// `direct` = false: skip the `{kill}` and end it by pid straight away (a host that may not understand or read it).
@@ -305,7 +348,7 @@ fn client_session(s: TcpStream, last: &mut Option<u64>, q: &mut Queue, out: &std
                         let mut u = unacked.lock().unwrap();
                         while u.front().is_some_and(|m| m.seq() <= seq) { let m = u.pop_front().unwrap(); (on_sent.lock().unwrap())(&m); }
                     }
-                    Ok(HostMsg::Pong) | Err(_) => {}
+                    Ok(HostMsg::Pong | HostMsg::Procs { .. }) | Err(_) => {}
                 }
             }
         });
@@ -545,6 +588,7 @@ fn serve_conn(ctx: Arc<Ctx>, stream: TcpStream) {
                 if seq > 0 { if fresh { s.seqs.insert(my_client.clone(), seq); } let _ = tx.send(Out::Msg(HostMsg::Ack { seq })); }
             }
             ClientMsg::Kill => { job_terminate(ctx.job, ctx.claude_pid); }
+            ClientMsg::Procs => { let _ = tx.send(Out::Msg(HostMsg::Procs { claude_pid: ctx.claude_pid, list: job_procs(ctx.job) })); }
             ClientMsg::Attach { from_offset, client } => {
                 my_client = client;
                 let mut s = ctx.shared.lock().unwrap();
@@ -713,6 +757,54 @@ pub(crate) fn resume_process(child: &std::process::Child) {
     #[link(name = "ntdll", kind = "raw-dylib")]
     unsafe extern "system" { fn NtResumeProcess(h: *mut std::ffi::c_void) -> i32; }
     unsafe { NtResumeProcess(child.as_raw_handle() as _); }
+}
+/// Longest command line in a `Proc`.
+const CMD_KEPT: usize = 400;
+/// The processes in `job` now. None = Windows doesn't say (or there is no job). One it won't open is in the list with only its number.
+fn job_procs(job: usize) -> Option<Vec<Proc>> {
+    use windows_sys::Win32::{Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA}, System::{JobObjects::*, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}};
+    if job == 0 { return None; }
+    unsafe {
+        // `JOBOBJECT_BASIC_PROCESS_ID_LIST`: two u32 (how many there are, how many are here), then the numbers.
+        let mut ids = vec![0usize; 1 + 256];
+        while QueryInformationJobObject(job as _, JobObjectBasicProcessIdList, ids.as_mut_ptr() as *mut _, std::mem::size_of_val(&ids[..]) as u32, std::ptr::null_mut()) == 0 {
+            if GetLastError() != ERROR_MORE_DATA || ids.len() > 1 << 16 { return None; }
+            ids = vec![0; ids.len() * 4];
+        }
+        let n = *(ids.as_ptr() as *const u32).add(1) as usize;
+        let mut out = vec![];
+        for &pid in &ids[1..][..n.min(ids.len() - 1)] {
+            let mut p = Proc { pid: pid as u32, ..Default::default() };
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
+            if h.is_null() { if GetLastError() != ERROR_INVALID_PARAMETER { out.push(p); } continue; } // (that error: it is gone)
+            // Its number can be a stranger's by now.
+            let mut ours = 0;
+            let known = IsProcessInJob(h, job as _, &mut ours) != 0;
+            if known { (p.parent, p.started, p.name, p.cmd) = (parent_of(h).unwrap_or(0), started_of(h).unwrap_or(0), image_of(h).unwrap_or_default(), command_line(h).unwrap_or_default()); }
+            CloseHandle(h);
+            if !known || ours != 0 { out.push(p); }
+        }
+        Some(out)
+    }
+}
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" { fn NtQueryInformationProcess(h: *mut std::ffi::c_void, class: i32, info: *mut std::ffi::c_void, len: u32, used: *mut u32) -> i32; }
+/// The number of the process that started this one.
+unsafe fn parent_of(h: *mut std::ffi::c_void) -> Option<u32> {
+    let mut i = [0usize; 6]; // `PROCESS_BASIC_INFORMATION`, the parent last
+    (unsafe { NtQueryInformationProcess(h, 0, i.as_mut_ptr() as *mut _, std::mem::size_of_val(&i) as u32, std::ptr::null_mut()) } >= 0).then_some(i[5] as u32)
+}
+/// A process's command line, cut to `CMD_KEPT`.
+unsafe fn command_line(h: *mut std::ffi::c_void) -> Option<String> {
+    const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
+    // A `UNICODE_STRING` (length in bytes, room, pointer) and behind it the text it points to, at most 64 KB.
+    let mut buf = vec![0usize; 2 + (1 << 16) / std::mem::size_of::<usize>() + 1];
+    let size = std::mem::size_of_val(&buf[..]);
+    if unsafe { NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr() as *mut _, size as u32, std::ptr::null_mut()) } < 0 { return None; }
+    let (len, from) = ((buf[0] & 0xffff) / 2, buf[1].checked_sub(buf.as_ptr() as usize)?);
+    if from % 2 != 0 || from + len * 2 > size { return None; }
+    let text = unsafe { std::slice::from_raw_parts((buf.as_ptr() as *const u16).add(from / 2), len) };
+    Some(String::from_utf16_lossy(text).chars().take(CMD_KEPT).collect())
 }
 fn job_close(job: usize) { if job != 0 { unsafe { windows_sys::Win32::Foundation::CloseHandle(job as _); } } }
 /// Kill `claude` and everything it started (claude.cmd shims and tool processes included).
@@ -1095,6 +1187,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The host says what runs in its chat's job: `claude`, what it started (with the command line), and a program whose shell has ended.
+    #[test]
+    fn a_host_lists_the_processes_of_its_chat() {
+        let dir = temp("procs");
+        let mut cmd = Command::new("powershell");
+        // `start /b` leaves the program without a parent, like a game a chat opened.
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", "cmd /c 'start /b ping -n 60 127.0.0.1 >nul'; [Console]::Out.WriteLine('up'); while (($l = [Console]::In.ReadLine()) -ne $null) { }"]);
+        let d2 = dir.clone();
+        let host = std::thread::spawn(move || run_host(HostOpts { dir: d2, id: "t20".into(), cmd, grace: Duration::from_millis(100) }));
+        let mut a = Client::connect(&dir, "t20", None);
+        a.send(&ClientMsg::Attach { from_offset: 0, client: String::new() });
+        a.until_line("up");
+        let info = read_info(&dir, "t20").unwrap();
+        let p = ask_procs(&info, Duration::from_secs(10)).expect("an answer");
+        let of = |n: &str| p.list.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("no {n} in {:?}", p.list)).clone();
+        let (claude, ping) = (of("powershell.exe"), of("ping.exe"));
+        assert_eq!((claude.pid, claude.parent), (p.claude_pid, std::process::id()));
+        assert!(claude.started > 0 && ping.started > claude.started);
+        assert!(ping.cmd.contains("-n 60"), "{}", ping.cmd);
+        assert!(!p.list.iter().any(|x| x.pid == ping.parent), "its shell has ended");
+        assert!(!p.list.iter().any(|x| x.pid == std::process::id()), "the host is not in the job");
+        a.send(&ClientMsg::Kill); // takes the ping along
+        assert_eq!(host.join().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An older host skips the question: its pong (or its silence) means "not known", never "nothing runs".
+    #[test]
+    fn a_host_that_does_not_know_the_question_gives_no_list() {
+        for pongs in [true, false] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let info = HostInfo { port: l.local_addr().unwrap().port(), token: "tok".into(), pid: 1, version: "old".into(), protocol: PROTOCOL, started: 0 };
+            let old = std::thread::spawn(move || {
+                let (s, _) = l.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut n = 0;
+                for line in BufReader::new(s).lines().map_while(Result::ok) { n += 1; if pongs && line == r#"{"t":"ping"}"# { let _ = w.write_all(b"{\"t\":\"pong\"}\n"); } }
+                n
+            });
+            assert_eq!(ask_procs(&info, Duration::from_millis(if pongs { 5000 } else { 200 })), None);
+            assert_eq!(old.join().unwrap(), 3, "token, question, ping");
+        }
+        assert_eq!(job_procs(0), None);
+        // A host that can't say, and one from before a field was there.
+        assert_eq!(parse_host(r#"{"t":"procs","claude_pid":4}"#), Ok(HostMsg::Procs { claude_pid: 4, list: None }));
+        assert_eq!(parse_host(r#"{"t":"procs","claude_pid":4,"list":[{"pid":4}]}"#), Ok(HostMsg::Procs { claude_pid: 4, list: Some(vec![Proc { pid: 4, ..Default::default() }]) }));
+    }
+
     /// An acking host that took a line but dropped the connection before acking it: the client sends it again on the
     /// next connection (same seq), and `on_sent` waits for the ack.
     #[test]
@@ -1124,7 +1264,7 @@ mod tests {
                             let _ = w.write_all(format!("{}\n", serde_json::to_string(&HostMsg::Ack { seq }).unwrap()).as_bytes());
                         }
                         ClientMsg::Kill => { let _ = w.write_all(b"{\"t\":\"exit\",\"code\":0}\n"); return; }
-                        ClientMsg::Ping => {}
+                        ClientMsg::Procs | ClientMsg::Ping => {}
                     }
                 }
             }
