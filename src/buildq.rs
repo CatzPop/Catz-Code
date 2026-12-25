@@ -114,8 +114,8 @@ pub struct Past { pub end: f64, pub root: String, pub from: String, pub chat: St
 pub struct Queue {
     /// This PC has a build queue; its `off` file switches it off.
     pub there: bool, pub off: bool,
-    /// auto, here, away or paused; `away_builds` and `away_min`: what its settings say about "away".
-    pub mode: String, pub away_builds: usize, pub away_min: usize,
+    /// auto, here, away or paused; `away_builds`, `away_min`, `long_min` (a build this old lets one more in): what its settings say.
+    pub mode: String, pub away_builds: usize, pub away_min: usize, pub long_min: usize,
     pub run: Vec<Job>, pub wait: Vec<Job>, /** newest first, since midnight */ pub past: Vec<Past>,
     pub threads: usize, /** threads the builds leave to the user */ pub kept: usize, /** processor load in percent */ pub cpu: u32, /** free memory in GB */ pub mem: u32,
     /// The view's part has been read.
@@ -140,11 +140,13 @@ pub fn write_mode() -> std::io::Result<()> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mode) = PICKED.lock().unwrap().take() else { return Ok(()) };
-    set_mode_in(&dir(), mode)?;
+    set_mode_in(&dir(), mode, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed))?;
     wake();
     Ok(())
 }
-fn set_mode_in(dir: &Path, mode: &str) -> std::io::Result<()> {
+/// `passive`: a read-only copy of the app, which writes nothing.
+fn set_mode_in(dir: &Path, mode: &str, passive: bool) -> std::io::Result<()> {
+    if passive { return Ok(()); }
     if !MODES.contains(&mode) { return Err(std::io::Error::other("no such mode")); }
     let f = dir.join("settings.txt");
     // a waiting build may have the file open just then
@@ -167,7 +169,7 @@ impl Look {
         // can't be read just now (it is being replaced): what it said last, so a pause never seems gone
         match std::fs::read_to_string(dir.join("settings.txt")) { Ok(t) => self.settings = t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.settings.clear(), Err(_) => {} }
         let mode = self.set("mode").filter(|m| MODES.contains(m)).unwrap_or("auto").to_string();
-        Queue { there: true, off: dir.join("off").exists(), mode, away_builds: self.num("away_builds", 3), away_min: self.num("away_after_min", 10), ..Default::default() }
+        Queue { there: true, off: dir.join("off").exists(), mode, away_builds: self.num("away_builds", 3), away_min: self.num("away_after_min", 10), long_min: self.num("long_after_s", 180).div_ceil(60), ..Default::default() }
     }
     fn set(&self, k: &str) -> Option<&str> { self.settings.lines().rev().find_map(|l| l.split_once('=').filter(|x| x.0.trim() == k).map(|x| x.1.trim())) } // (the queue, too, goes by the last such line)
     fn num(&self, k: &str, or: usize) -> usize { self.set(k).and_then(|v| v.parse().ok()).unwrap_or(or) }
@@ -292,7 +294,7 @@ fn demo_queue() -> Queue {
     let (beyond, clipper) = (r"C:\demo\beyond".to_string(), r"C:\demo\clipper".to_string());
     let j = |pid, name: &str, root: &String, args: &str, at: f64, run: f64, last: f64, now: &[&str]| Job { pid, chat: id(name), from: if name.is_empty() { "check" } else { "chat" }.into(), root: root.clone(), args: args.into(), at: t - at, run: if run > 0.0 { t - run } else { 0.0 }, last, now: now.iter().map(|x| x.to_string()).collect(), limit: 12, used: now.len(), ..Default::default() };
     let p = |ago: f64, from: &str, name: &str, root: &String, args: &str, ran: f64, code| Past { end: t - ago, root: root.clone(), from: from.into(), chat: id(name), ran, code, args: args.into() };
-    Queue { there: true, mode: "auto".into(), away_builds: 3, away_min: 10, threads: 16, kept: 4, cpu: 71, mem: 13, full: true,
+    Queue { there: true, mode: "auto".into(), away_builds: 3, away_min: 10, long_min: 3, threads: 16, kept: 4, cpu: 71, mem: 13, full: true,
         run: vec![j(1, "Erosion pass", &beyond, "build --release", 560_000.0, 541_500.0, 1_320_000.0, &["world_gen", "noise_fields", "wgpu_core", "naga", "heightmap", "render_graph", "mesh_tools"]), j(2, "Wall jump", &beyond, "test movement", 50_000.0, 40_000.0, 66_000.0, &["movement", "physics"])],
         wait: vec![j(3, "", &clipper, "test --locked", 120_000.0, 0.0, 60_000.0, &[]), j(4, "Patrol + chase", &beyond, "test ai::", 90_000.0, 0.0, 60_000.0, &[])],
         past: vec![p(60e3, "chat", "Biome map", &beyond, "test biomes", 48e3, 0), p(200e3, "check", "", &clipper, "check", 35e3, 0), p(420e3, "chat", "Patrol + chase", &beyond, "test ai::", 60e3, 101), p(600e3, "chat", "Pause menu", &beyond, "build", 180e3, 0), p(900e3, "you", "", &clipper, "run", 22e3, 0)],
@@ -576,17 +578,19 @@ mod tests {
     #[test]
     fn the_mode_is_switched_and_the_other_settings_stay() {
         let d = queue("mode", &[]);
-        set_mode_in(&d, "paused").unwrap();
+        set_mode_in(&d, "paused", false).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("settings.txt")).unwrap(), "mode=paused\n", "no settings yet");
         std::fs::write(d.join("settings.txt"), "here_builds=1\r\nmode=auto\r\nkeep_free_gb=5\r\n").unwrap();
-        set_mode_in(&d, "away").unwrap();
+        set_mode_in(&d, "away", false).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("settings.txt")).unwrap(), "here_builds=1\r\nmode=away\r\nkeep_free_gb=5\r\n");
-        assert!(set_mode_in(&d, "fast").is_err());
+        assert!(set_mode_in(&d, "fast", false).is_err());
         assert_eq!(Look::default().head(&d).mode, "away");
+        set_mode_in(&d, "paused", true).unwrap();
+        assert_eq!(Look::default().head(&d).mode, "away", "a read-only copy writes nothing");
         // written by hand, with spaces
         std::fs::write(d.join("settings.txt"), "here_builds = 1\nmode = paused\n").unwrap();
         assert_eq!(Look::default().head(&d).mode, "paused");
-        set_mode_in(&d, "auto").unwrap();
+        set_mode_in(&d, "auto", false).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("settings.txt")).unwrap(), "here_builds = 1\nmode=auto\n");
         let _ = std::fs::remove_dir_all(&d);
     }

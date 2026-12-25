@@ -15,7 +15,7 @@ fn mode_text(q: &Queue, m: &str) -> (&'static str, &'static str, String) {
         "here" => ("One at a time", "one at a time", "The same, also while you are away".into()),
         "away" => ("Full speed", "full speed", format!("Up to {} at once on the whole processor, also while you work", q.away_builds)),
         "paused" => ("Pause", "paused", "New builds wait, also yours and the board checks. Running ones finish".into()),
-        _ => ("Automatic", "automatic", format!("One at a time while you use the PC, up to {} when you are away {} minutes. After some minutes of one build a second may join", q.away_builds, q.away_min)),
+        _ => ("Automatic", "automatic", format!("One at a time while you use the PC, up to {} when you are away {} minutes. After {} minutes of one build a second may join", q.away_builds, q.away_min, q.long_min)),
     }
 }
 /// The words of "Clear done" (`done` chats) and of the Builds button that fit in `room` together. The mode goes first, then the words of
