@@ -112,7 +112,7 @@ pub fn own(project: &Path, step: u32) -> Result<Option<PathBuf>, String> {
     match there(project, step) {
         Some(wt) if !crate::trust::made_for(&wt, project) => Err(not_its(&wt, &branch)),
         None if dir(project, step).exists() && branch_exists(project, &branch)? && !is_ancestor(project, &branch, "HEAD") =>
-            Err(format!("{} is empty, and branch {branch} isn't merged; delete that folder and get the worktree back with `git worktree add -f`", dir(project, step).display())),
+            Err(format!("{0} is empty, and branch {branch} isn't merged. Get the worktree back in a terminal: `git worktree add -f \"{0}\" {branch}`", dir(project, step).display())),
         wt => Ok(wt),
     }
 }
@@ -727,8 +727,16 @@ mod tests {
         // Emptied by a removal that couldn't delete it: nothing runs in the project folder instead while the branch has work of its own.
         let six = create(&p, 6).unwrap();
         std::fs::write(six.join("b.txt"), "b\n").unwrap(); commit(&six, "step");
+        for forgotten in [false, true] {
+            std::fs::remove_dir_all(&six).unwrap();
+            if forgotten { git_ok(&p, &["worktree", "prune"]).unwrap(); }
+            std::fs::create_dir(&six).unwrap();
+            let e = own(&p, 6).unwrap_err();
+            assert!(e.contains("isn't merged") && e.ends_with(&format!("`git worktree add -f \"{}\" board/6`", six.display())), "{e}");
+            by_hand(&p, &["worktree", "add", "-q", "-f", &six.to_string_lossy(), "board/6"]);
+            assert_eq!(own(&p, 6), Ok(Some(six.clone())), "what it says to do works");
+        }
         std::fs::remove_dir_all(&six).unwrap(); std::fs::create_dir(&six).unwrap();
-        assert!(own(&p, 6).is_err_and(|e| e.contains("isn't merged")));
         git_ok(&p, &["merge", "-q", "--ff-only", "board/6"]).unwrap();
         assert_eq!(own(&p, 6), Ok(None), "merged");
         // In the middle of a rebase it is on no branch, and still the step's.
