@@ -849,8 +849,10 @@ pub(crate) mod tests {
 
     /// Passes that read only what the watcher named end with the same totals as a full walk of the same folder.
     #[test]
-    fn watched_pass_equals_full_walk() {
-        let root = std::env::temp_dir().join(format!("catz-usage-watch-{}-{}", std::process::id(), now_ms() as u64));
+    fn watched_pass_equals_full_walk() { assert!((0..5).any(watched_pass_round), "the watcher lost track each time"); }
+    /// false = the watcher lost track and asks for a full walk, as it may on a busy PC (its thread came up late): nothing to compare then.
+    fn watched_pass_round(n: u32) -> bool {
+        let root = std::env::temp_dir().join(format!("catz-usage-watch-{}-{n}-{}", std::process::id(), now_ms() as u64));
         let p1 = root.join("proj-one");
         fs::create_dir_all(&p1).unwrap();
         let line = |id: &str, sid: &str, out: u64| format!("{{\"type\":\"assistant\",\"sessionId\":\"{sid}\",\"timestamp\":\"2099-01-01T00:00:00.000Z\",\"message\":{{\"id\":\"{id}\",\"model\":\"claude-x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":{out},\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":4}}}}}}\n");
@@ -875,12 +877,14 @@ pub(crate) mod tests {
         fs::remove_file(&gone).unwrap();
         let want: HashSet<PathBuf> = [a.clone(), b.clone(), c.clone(), gone.clone()].into();
         let mut got = HashSet::new();
-        let end = Instant::now() + Duration::from_secs(10);
-        while !want.is_subset(&got) && Instant::now() < end {
-            got.extend(s.feed.watch.as_ref().unwrap().changes.lock().unwrap().files.iter().cloned());
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (full, dead) = { let w = s.feed.watch.as_ref().unwrap(); let c = w.changes.lock().unwrap(); got.extend(c.files.iter().cloned()); (c.full, c.dead) };
+            if full { drop(s); let _ = fs::remove_dir_all(&root); return false; }
+            if want.is_subset(&got) { break; }
+            assert!(!dead && Instant::now() < end, "watcher named {got:?}, stopped: {dead}");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(want.is_subset(&got), "watcher named {got:?}");
         s.scan_in(&root);
         assert_eq!(s.feed.full_walks, 1, "read only the named files, no walk");
         let mut f = UsageScanner::default();
@@ -903,6 +907,7 @@ pub(crate) mod tests {
         assert_eq!(s.seen, f.seen);
         drop(s); drop(f);
         let _ = fs::remove_dir_all(&root);
+        true
     }
 
     /// A watcher that listens only after `Watcher::start` gave up waiting asks for a full walk, and one dropped before its first

@@ -1104,7 +1104,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let root = dir.to_string_lossy().into_owned();
-        let git = |a: &[&str], date: &str| { let o = Command::new("git").current_dir(&dir).env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.hooksPath=none"]).args(a).output().unwrap(); assert!(o.status.success(), "{a:?} {}", String::from_utf8_lossy(&o.stderr)); };
+        let git = |a: &[&str], date: &str| { let o = Command::new("git").current_dir(&dir).env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.hooksPath=none", "-c", "maintenance.auto=false"]).args(a).output().unwrap(); assert!(o.status.success(), "{a:?} {}", String::from_utf8_lossy(&o.stderr)); };
         let put = |f: &str, t: &str, at: &str| { let p = dir.join(f); std::fs::write(&p, t).unwrap(); let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(crate::util::parse_iso(at).unwrap() as u64); std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap(); };
         let t = |m: u32| format!("2026-12-14T10:{m:02}:00Z");
         for f in ["src/A.rs", "src/b.rs", "src/late.rs", "c.md"] { put(f, "one\n", &t(0)); }
@@ -1165,7 +1165,7 @@ mod tests {
         }
         fn at(m: u32) -> String { format!("2026-12-14T10:{m:02}:00Z") }
         fn git(&self, a: &[&str], m: u32) {
-            let o = Command::new("git").current_dir(&self.dir).env("GIT_AUTHOR_DATE", Self::at(m)).env("GIT_COMMITTER_DATE", Self::at(m)).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.hooksPath=none"]).args(a).output().unwrap();
+            let o = Command::new("git").current_dir(&self.dir).env("GIT_AUTHOR_DATE", Self::at(m)).env("GIT_COMMITTER_DATE", Self::at(m)).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.hooksPath=none", "-c", "maintenance.auto=false"]).args(a).output().unwrap();
             assert!(o.status.success(), "{a:?} {}", String::from_utf8_lossy(&o.stderr));
         }
         fn put(&self, f: &str, t: &str, m: u32) {

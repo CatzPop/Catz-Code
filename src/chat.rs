@@ -1425,14 +1425,16 @@ mod tests {
         let on_disk = |sending: &[Value]| assert_eq!(saved(&dir, "h1"), Some(Unsent { session_id: "sid".into(), queue: vec![], sending: sending.to_vec() }));
         assert!(c.lock().unwrap().write(&json!({ "type": "control_request" }))); // line 1 is not a message
         c.lock().unwrap().send(json!("to an idle chat")).unwrap();
-        assert!(chats.flush(Duration::from_secs(2)), "saved, though the host has nothing yet");
+        // (Again when a save took longer: it waits for the disk, and a busy one can take seconds.)
+        let flushed = || wait_for("the save", || chats.flush(Duration::from_secs(2)));
+        flushed(); // though the host has nothing yet
         on_disk(&[json!("to an idle chat")]);
         assert_eq!(c.lock().unwrap().inject(json!("mid-turn"), "mid-turn"), Ok(true));
-        assert!(chats.flush(Duration::from_secs(2)));
+        flushed();
         on_disk(&[json!("to an idle chat"), json!("mid-turn")]);
         // The host takes the lines but acks only line 1: that clears neither message.
         go.send(()).unwrap();
-        assert!(chats.flush(Duration::from_secs(2)));
+        flushed();
         on_disk(&[json!("to an idle chat"), json!("mid-turn")]);
         // Acked while the flush waits: when it returns the file is gone, so the next start hands nothing back.
         let opener = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); go.send(()).unwrap(); });

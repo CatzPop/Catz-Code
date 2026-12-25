@@ -1971,7 +1971,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         git(&d, OLD, &["init", "-q", "-b", "main"]);
-        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] { git(&d, OLD, &["config", k, v]); }
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false"), ("core.autocrlf", "false"), ("maintenance.auto", "false")] { git(&d, OLD, &["config", k, v]); }
         d
     }
     fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }

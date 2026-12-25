@@ -1099,7 +1099,8 @@ fn merge_here(dir: &str, from: &str, conflict: impl Fn(&str) -> String) -> Resul
     Err(conflict(&e))
 }
 /// In a partial clone: have git fetch, from the project's own remote, every file that either side of a merge changed, as it was and as it is. A
-/// diff of two commits does that, all at once, and stays out of submodules.
+/// diff of two commits does that, all at once, and stays out of submodules. Without git's clean-up after each fetch: that one goes on by itself, and
+/// a merge that starts while it packs can miss a file that is there.
 fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
     let mut k = git(dir, true); k.args(["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"]);
     if run_or_none(k).is_empty() { return Ok(()); }
@@ -1114,7 +1115,7 @@ fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
         for (base, side) in bases.iter().flat_map(|b| sides.iter().map(move |s| (b, s))) {
             if !seen.insert((base.clone(), side.clone())) { continue; }
             if seen.len() > 60 { return Ok(()); } // (a history like that: what is missing then stops the merge)
-            let mut c = git(dir, false); c.args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([base, side, "--"]);
+            let mut c = git(dir, false); c.args(NO_CLEAN_UP).args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([base, side, "--"]);
             run(c, 180).map_err(failed)?;
         }
         todo.extend((1..bases.len()).map(|i| bases[..=i].iter().rev().cloned().collect()));
@@ -1320,8 +1321,9 @@ fn arm(dir: &Path, programs: &[(&str, &str)]) -> PathBuf {
     std::fs::write(dir.join(".git/info/attributes"), "*.rs diff=trap filter=trap\n").unwrap();
     ran
 }
-/// For tests: git as the user types it, but for `core.fsmonitor`, and without the maintenance a commit can start: that packs the objects now and
-/// then, and `lose_blob` needs them loose. It has to succeed.
+/// For tests: git as the user types it, but for `core.fsmonitor`, and without the maintenance a commit can start, which `lose_blob` can't have: it
+/// packs all objects once the ids of two of them start with `17` (git's guess that there are many), so a repo with new ids each run gets packed now
+/// and then. To have it at every commit: `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=maintenance.geometric-repack.auto GIT_CONFIG_VALUE_0=-1`. It has to succeed.
 #[cfg(test)]
 pub(crate) fn by_hand(dir: &Path, args: &[&str]) {
     let o = Command::new("git").arg("-C").arg(dir).args(["-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"]).args(args).output().unwrap();
@@ -1373,9 +1375,11 @@ pub(crate) fn add_submodule(dir: &Path, name: &str) -> PathBuf {
 /// For tests: take the blob of `file` in HEAD out of the repo, as in a partial clone.
 #[cfg(test)]
 pub(crate) fn lose_blob(dir: &Path, file: &str) {
-    let o = Command::new("git").arg("-C").arg(dir).args(["-c", "core.fsmonitor=false", "rev-parse", &format!("HEAD:{file}")]).output().unwrap();
+    let o = Command::new("git").arg("-C").arg(dir).args(["-c", "core.fsmonitor=false", "rev-parse", "--verify", &format!("HEAD:{file}")]).output().unwrap();
+    assert!(o.status.success(), "git rev-parse HEAD:{file}: {}", String::from_utf8_lossy(&o.stderr));
     let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
     let p = dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    assert!(p.exists(), "{file} ({id}) is no loose object: git's maintenance packed it, so this repo needs `maintenance.auto=false`");
     // (git makes them read-only, and Windows doesn't delete those)
     let mut perm = std::fs::metadata(&p).unwrap().permissions();
     #[allow(clippy::permissions_set_readonly_false)] perm.set_readonly(false);
@@ -1509,7 +1513,7 @@ mod tests {
         let d = dir.to_string_lossy().into_owned();
         let plain = |a: &[&str]| { let _ = Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"]).args(a).output().unwrap(); };
         std::fs::write(dir.join("a.rs"), "one\n").unwrap();
-        plain(&["init", "-q"]); plain(&["add", "."]); plain(&["commit", "-qm", "start"]);
+        plain(&["init", "-q"]); plain(&["config", "maintenance.auto", "false"]); plain(&["add", "."]); plain(&["commit", "-qm", "start"]);
         std::fs::write(dir.join("a.rs"), "two\n").unwrap();
         let ran = booby_trap(&dir);
         let took = || { let t = std::fs::read_to_string(&ran).unwrap_or_default(); let _ = std::fs::remove_file(&ran); t };
@@ -2157,7 +2161,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let dir = base.to_string_lossy().into_owned();
-        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"], &["config", "commit.gpgsign", "false"]] { g(&dir, a); }
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"], &["config", "commit.gpgsign", "false"], &["config", "maintenance.auto", "false"]] { g(&dir, a); }
         for f in files { put(&base, f, &format!("{f}\nsome lines\nthat stay\n")); }
         g(&dir, &["add", "-A"]); g(&dir, &["commit", "-q", "-m", "first"]);
         (base, dir)
@@ -2340,9 +2344,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(800));
         put(&base, ".git/refs/heads/main", &new); std::fs::remove_file(own.join("index.lock")).unwrap();
         assert_eq!(t.join().unwrap(), format!("{LOCK_MARK}{me}@{since} {}", new.trim()));
-        // An app that was closed in the middle: its process is gone.
+        // An app that was closed in the middle: its process is gone. (`gone` is kept to the end: once it is dropped, Windows can give its id to a new process.)
         let mut gone = std::process::Command::new("git").arg("--version").stdout(std::process::Stdio::null()).spawn().unwrap(); gone.wait().unwrap();
-        let pid = gone.id(); drop(gone);
+        let pid = gone.id();
         let head = || g(&dir, &["rev-parse", "HEAD"]).trim().to_string();
         put(&base, ".git/index.lock", &format!("{LOCK_MARK}{pid} {}", head())); put(&base, &format!(".git/catz-index-commit-{pid}"), "x");
         commit_paths(&dir, "b", &v(&["b.txt"]), &[]).unwrap();
@@ -2370,6 +2374,7 @@ mod tests {
         // An older build's lock names no commit.
         put(&base, ".git/index.lock", &format!("{LOCK_MARK}{pid}")); free_index(&own);
         assert!(!own.join("index.lock").exists());
+        drop(gone);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2707,6 +2712,12 @@ mod tests {
         let r = merge_branch(&t, "origin/old", "main", "main", false);
         std::fs::rename(base.join("away"), &dir).unwrap();
         r.unwrap();
+        // The fetches before a merge start no clean-up, which would still be packing when the merge looks for a file. (Here it would pack each time, and be waited for.)
+        for (k, v) in [("maintenance.geometric-repack.auto", "-1"), ("maintenance.autoDetach", "false")] { by_hand(&two, &["config", k, v]); }
+        let packs = || std::fs::read_dir(two.join(".git/objects/pack")).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "pack")).count();
+        let before = packs();
+        get_files_for_merge(&t, "origin/y").unwrap();
+        assert!(packs() > before, "fetched, and not packed into one: {before} -> {}", packs());
         merge_branch(&two.join("sub").to_string_lossy(), "origin/y", "main", "main", false).unwrap();
         assert_eq!(std::fs::read_to_string(two.join("c.txt")).unwrap(), text(&[1, 10, 20, 30]));
         let _ = std::fs::remove_dir_all(&base);
