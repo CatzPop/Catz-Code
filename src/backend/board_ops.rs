@@ -2616,9 +2616,9 @@ mod tests {
         for a in [&["add", "late.txt"][..], &["commit", "-q", "-m", "late"]] { assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(a).current_dir(&trees[1]).output().unwrap().status.success()); }
         for n in [1, 2] { fs::remove_file(tp.join(format!(".worktrees/ran{n}.txt"))).unwrap(); }
         // ("Re-run check" and "Resume" on it: it has passed, so nothing runs, and the [x] stays. "Resolve": no chat for finished work.)
-        b.board_check_rerun(&tree, 2);
         b.toasts.lock().unwrap().clear(); b.board_resolve(&tree, 1, None, None);
         assert!(b.toasts.lock().unwrap().iter().any(|t| !t.error && t.text.contains(crate::board::MERGE_WAITS)));
+        b.board_check_rerun(&tree, 2);
         // The commit is noted for a shared run too.
         let share = project("share", "# Board: t\nChecks: shared\nCheck: echo fine\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nFiles: a.txt\n\n## [x] 2. b\nWorktree: yes\nCheck: none\nFiles: b.txt\n");
         crate::trust::grant(&share).unwrap();
