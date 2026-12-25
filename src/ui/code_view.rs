@@ -7,7 +7,9 @@ use crate::code::{Edit, FileSum, State};
 /// View state kept between frames: the file the user picked per chat (None = follow the file Claude works on),
 /// and how far the live call has been typed out per chat.
 #[derive(Clone, Debug, Default)]
-pub struct CodeUi { pub pick: HashMap<String, String>, typed: HashMap<String, Typed> }
+pub struct CodeUi { pub pick: HashMap<String, String>, typed: HashMap<String, Typed>,
+    /// `--demo code`: the editor on a made-up file (the real tab comes with board step 7.6).
+    pub demo: Option<Arc<std::sync::Mutex<editor::Editor>>> }
 
 /// The live call typed out character by character: (tool_use id, characters shown, last frame's time in s).
 #[derive(Clone, Debug, Default)]
@@ -69,6 +71,7 @@ enum Row<'a> {
 }
 
 pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd: &str, live: Option<&crate::chat::LiveView>) {
+    if let Some(d) = &st.demo { return demo_show(ui, &mut d.lock().unwrap()); }
     let none: Vec<Edit> = vec![];
     let edits: &[Edit] = snap.code.get(chat).map_or(&none[..], |e| &e[..]);
     let mut files = crate::code::files(edits);
@@ -225,6 +228,22 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
             });
         });
     });
+}
+
+const DEMO_FILE: &str = "//! Recently used items, newest first.\nuse std::collections::HashSet;\n\npub const LIMIT: usize = 12;\n\npub struct Row { pub id: u64, pub label: String, pub when: f64 }\n\npub fn recent(items: Vec<Item>) -> Vec<Row> {\n    let mut seen = HashSet::new();\n    let mut out = Vec::with_capacity(items.len());\n    for it in items {\n        if it.hidden { continue; }\n        let key = (it.kind, it.name.to_lowercase());\n        if !seen.insert(key) { continue; }\n        out.push(Row { id: it.id, label: it.name.clone(), when: it.ts });\n    }\n    out.sort_by(|a, b| b.when.total_cmp(&a.when));\n    out.truncate(LIMIT);\n    out\n}\n\n// Größe – naïve │ 日本 │ a tab:\t│ a hidden letter:\u{200b}│\n";
+/// The made-up file of `--demo code`. `CATZ_DEMO_FIND=<words>` opens the find bar on them.
+pub fn demo_editor() -> Arc<std::sync::Mutex<editor::Editor>> {
+    let mut e = editor::Editor::new("src/recent.rs", Arc::new(crate::backend::files::Disk { hash: 0, raw: DEMO_FILE.into(), enc: crate::backend::files::Enc::Utf8 }));
+    if let Ok(q) = std::env::var("CATZ_DEMO_FIND") { e.find_now(&q); }
+    Arc::new(std::sync::Mutex::new(e))
+}
+fn demo_show(ui: &mut egui::Ui, e: &mut editor::Editor) {
+    let area = ui.available_rect_before_wrap();
+    ui.painter().rect(area, 10.0, PANEL, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    let name = format!("src/recent.rs{}", if e.text.dirty() { " ●" } else { "" });
+    ui.painter().text(egui::pos2(area.left() + 22.0, area.top() + 24.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), *DIM);
+    let r = egui::Rect::from_min_max(egui::pos2(area.left() + 1.0, area.top() + 48.0), area.max - Vec2::splat(1.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| editor::show(ui, e, egui::Id::unique("code-demo"), false));
 }
 
 /// One editor line of a diff in row `r`: tint, sign at `gutter`, the code after it, and the typing cursor when `cursor`.

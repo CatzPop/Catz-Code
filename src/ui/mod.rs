@@ -619,7 +619,7 @@ impl Ui {
         if matches!(self.demo.as_deref(), Some("git" | "git-history" | "git-merge" | "git-gone" | "git-busy" | "git-ask")) { let mut s = (*snap).clone(); demo_git(&mut s, self.demo.as_deref() == Some("git-gone")); if self.demo.as_deref() == Some("git-ask") { demo_git_ask(&mut s); } snap = Arc::new(s); }
         if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); demo_usage(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("meters") { let mut s = (*snap).clone(); demo_limits(&mut s); snap = Arc::new(s); }
-        if self.demo.as_deref() == Some("code") { let mut s = (*snap).clone(); s.code = Arc::new(s.sessions.iter().map(|x| (x.session_id.clone(), demo_code(&x.cwd))).collect()); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("code") { let mut s = (*snap).clone(); s.code = Arc::new(s.sessions.iter().map(|x| (x.session_id.clone(), demo_code(&x.cwd))).collect()); snap = Arc::new(s); self.home.state().code.demo.get_or_insert_with(code_view::demo_editor); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
         // Public mode: show the invented demo projects and chats instead of the real ones (only the plan meters and token history stay real).
         let public = self.prefs.public && self.demo.is_none();
@@ -957,12 +957,13 @@ impl Ui {
             if let Some(f) = ctx.memory(|m| m.focused()) { ctx.memory_mut(|m| m.surrender_focus(f)); }
         }
         let term = terminal_view::focused(&ctx); // typing in a terminal: Esc, Ctrl+N and the single keys belong to the shell
-        let esc = esc_pressed && !typing && !popup && !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        let code = editor::focused(&ctx); // typing in the Code tab's editor: Esc and the single keys are its own, Ctrl+N stays the app's
+        let esc = esc_pressed && !typing && !popup && !term && !code && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let ctrl_n = !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
         if esc { if self.confirm_close.is_some() { self.confirm_close = None; } else if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else if self.project_mcp.is_some() { self.project_mcp = None; } else if self.settings.is_some() { self.settings = None; } else if self.home_page || self.panes.docked().is_empty() { if !self.clear_picked() { self.home_page = false; } } /* no pane on screen: back to the Home page, from there to the panes it covers */ else { self.select(Sel::None); } }
         if ctrl_n { let p = self.default_project(snap); self.select(Sel::New(p)); }
         // Single-key shortcuts only when you're not typing, so "/" and "j" still type in the composer.
-        if ui.ctx().text_edit_focused() || term { return; }
+        if ui.ctx().text_edit_focused() || term || code { return; }
         let (slash, j, k) = ui.input_mut(|i| {
             // Match the typed "/" rather than Key::Slash: on many layouts it's Shift+7.
             let slash = i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "/"));

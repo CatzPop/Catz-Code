@@ -4,7 +4,9 @@
 //! `Text::new` walks the whole file and touches nothing of the UI: for a big one it can run on a thread of its own.
 #![allow(dead_code)] // until the Code tab is built on it (board step 7.6)
 use crate::backend::files::Disk;
-use eframe::egui::Color32;
+use crate::look;
+use crate::ui::{PANEL2, TEXT};
+use eframe::egui::{self, pos2, vec2, Color32, Event, FontId, Id, ImeEvent, Key, Pos2, Rect, Sense};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
@@ -858,6 +860,455 @@ fn markdown(t: &str, st: St, out: &mut Toks) -> St {
     st
 }
 
+// ---------- the widget
+/// A row's height, the letters' size, and the numbers' column (it grows when they have more than four digits), with the gap behind them.
+const ROW: f32 = 21.0;
+const SIZE: f32 = 14.0;
+const GUTTER: f32 = 58.0;
+const GAP: f32 = 22.0;
+const BAR: f32 = 10.0;
+/// Bytes of the lexer's work, and of the hits' count, in one frame; the next frame goes on.
+const LEX_BUDGET: usize = 256 << 10;
+const COUNT_BUDGET: usize = 512 << 10;
+const MAX_HITS: usize = 10_000;
+const NUMBER: Color32 = Color32::from_rgb(0x4d, 0x54, 0x68);
+const SELECTED: Color32 = Color32::from_rgb(0x26, 0x4f, 0x78);
+/// The same while the keyboard is somewhere else.
+const SELECTED_OFF: Color32 = Color32::from_rgb(0x32, 0x3a, 0x4c);
+
+/// What the user did in this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Out {
+    /// Ctrl+S.
+    pub save: bool,
+    /// The text is another one than before.
+    pub edited: bool,
+    /// Scrolled, clicked or used a key: the user looks around on their own.
+    pub touched: bool,
+}
+
+/// The find bar. `hits` are where the matches start, of the last text that was counted to its end; `fresh` those counted so far.
+#[derive(Default)]
+struct Find { open: bool, q: String, case: bool, from: Pos, /** Give the box the keyboard. */ grab: bool, hits: Vec<Pos>, fresh: Vec<Pos>, line: usize, of: Option<(u64, String, bool)> }
+
+/// A file open in the Code tab: its text and how it is looked at.
+pub struct Editor {
+    pub text: Text,
+    /// Pixels scrolled: right, down (f64: an f32 jumps in big files).
+    pub scroll: [f64; 2],
+    find: Find,
+    /// What an IME is writing, not in the text yet.
+    preedit: String,
+    /// The press: how many in a row (1 = by letters, 2 = words, 3 = lines), when and where, what it took; `drag` while the button is down.
+    taps: (u8, f64, Pos2), took: (Pos, Pos), drag: Option<Pos2>,
+    /// Bring the cursor on screen (true: to the middle if it isn't there).
+    reveal: Option<bool>,
+    /// When the cursor last moved: it doesn't blink then.
+    moved: f64,
+    widest: Option<(u64, u32)>,
+    toks: (u64, HashMap<usize, (St, Toks)>),
+    /// What the last frame laid out: rows, bytes of text, and the right end of the longest run.
+    drawn: (usize, usize, f32),
+}
+impl std::fmt::Debug for Editor { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("Editor").field("rows", &self.text.rows()).finish() } }
+
+fn focus_key() -> Id { Id::unique("editor-focused-id") }
+fn line_key() -> Id { Id::unique("editor-copied-line") }
+/// True while an editor has the keyboard: Esc and the app's single-key shortcuts belong to it.
+pub fn focused(ctx: &egui::Context) -> bool { let f = ctx.memory(|m| m.focused()); f.is_some() && f == ctx.data(|d| d.get_temp::<Id>(focus_key())) }
+
+impl Editor {
+    pub fn new(path: &str, disk: Arc<Disk>) -> Editor {
+        Editor { text: Text::new(path, disk), scroll: [0.0; 2], find: Find::default(), preedit: String::new(), taps: (0, -9.0, Pos2::ZERO), took: Default::default(), drag: None, reveal: None, moved: -9.0, widest: None, toks: (0, HashMap::new()), drawn: (0, 0, 0.0) }
+    }
+    /// The file holds something new (`Text::reload`): what is on screen stays where it is.
+    pub fn reload(&mut self, path: &str, disk: Arc<Disk>) {
+        let top = (self.scroll[1] / ROW as f64) as usize;
+        let mut by = 0i64;
+        for s in self.text.reload(path, disk) { if s.at + s.old <= top { by += s.new as i64 - s.old as i64; } else if s.at < top { by -= (top - s.at).saturating_sub(s.new) as i64; } }
+        self.scroll[1] = (self.scroll[1] + by as f64 * ROW as f64).max(0.0);
+    }
+
+    fn widest(&mut self) -> u32 {
+        let v = self.text.version;
+        match self.widest { Some((of, w)) if of == v => w, _ => { let w = self.text.lines.iter().map(|l| l.cols).max().unwrap_or(0); self.widest = Some((v, w)); w } }
+    }
+    fn query(&self) -> Query { Query::new(&self.find.q, self.find.case) }
+    fn open_find(&mut self) {
+        let (a, b) = self.text.sel.span();
+        if a != b && a.line == b.line { self.find.q = self.text.selected(); }
+        self.find.open = true; self.find.grab = true; self.find.from = a;
+    }
+    /// The find bar, open on `q` and at its first hit.
+    pub fn find_now(&mut self, q: &str) { self.open_find(); self.find.q = q.into(); self.next(false, Some(self.find.from)); }
+    /// To the next hit (`back`: the one before); `from` = where to look from, else the selection.
+    fn next(&mut self, back: bool, from: Option<Pos>) {
+        let (a, b) = self.text.sel.span();
+        if let Some((a, b)) = self.text.find(&self.query(), from.unwrap_or(if back { a } else { b }), back) { self.text.select(a, b); self.reveal = Some(true); }
+    }
+    /// Count the hits, a part each frame. True = there is more to do.
+    fn count(&mut self) -> bool {
+        let (q, f, t) = (self.query(), &mut self.find, &self.text);
+        if !f.of.as_ref().is_some_and(|o| o.0 == t.version && o.1 == f.q && o.2 == f.case) { f.of = Some((t.version, f.q.clone(), f.case)); f.line = 0; f.fresh.clear(); }
+        if f.line == usize::MAX { return false; }
+        let mut used = 0;
+        while f.line < t.rows() && f.fresh.len() < MAX_HITS {
+            if used > COUNT_BUDGET { return true; }
+            let (l, mut at) = (&t.lines[f.line].text, 0);
+            while let Some(r) = q.find(l, at).filter(|_| f.fresh.len() < MAX_HITS) { f.fresh.push(Pos { line: f.line, byte: r.0 }); at = r.1; }
+            used += l.len() + 16; f.line += 1;
+        }
+        f.hits = std::mem::take(&mut f.fresh); f.line = usize::MAX;
+        false
+    }
+
+    /// One key, or what was typed. False = not the editor's.
+    fn event(&mut self, ctx: &egui::Context, ev: &Event, held: egui::Modifiers, ro: bool, page: usize, out: &mut Out) -> bool {
+        let t = &mut self.text;
+        match ev {
+            Event::Copy | Event::Cut => { let (s, line) = t.copy(); ctx.data_mut(|d| d.insert_temp(line_key(), if line { s.clone() } else { String::new() })); ctx.copy_text(s); if *ev == Event::Copy || ro { out.touched = true; return true; } t.cut(); }
+            Event::Paste(s) if !ro => { let s = s.replace("\r\n", "\n"); let line = ctx.data(|d| d.get_temp::<String>(line_key())).is_some_and(|l| !l.is_empty() && l == s); t.paste(&s, line); }
+            // Alt+letter comes as text too; Ctrl+Alt is AltGr.
+            Event::Text(s) if !ro => { if s.is_empty() || (held.alt && !held.ctrl) || s.chars().any(char::is_control) { return true; } t.type_text(s); }
+            Event::Ime(i) if !ro => match i {
+                ImeEvent::Preedit { text, .. } if text != "\n" && text != "\r" => self.preedit = text.clone(),
+                ImeEvent::Commit(s) => { self.preedit.clear(); if s.is_empty() || s == "\n" || s == "\r" { return true; } t.type_text(s); }
+                _ => return true,
+            },
+            // (With Alt it is nobody's, or AltGr, whose letter comes as text.)
+            Event::Key { key, pressed: true, modifiers: m, .. } if !m.alt => {
+                let go = match (key, m.ctrl) {
+                    (Key::ArrowLeft, w) => Some(if w { Go::WordLeft } else { Go::Left }), (Key::ArrowRight, w) => Some(if w { Go::WordRight } else { Go::Right }),
+                    (Key::ArrowUp, false) => Some(Go::Up(1)), (Key::ArrowDown, false) => Some(Go::Down(1)), (Key::PageUp, _) => Some(Go::Up(page)), (Key::PageDown, _) => Some(Go::Down(page)),
+                    (Key::Home, all) => Some(if all { Go::Top } else { Go::Home }), (Key::End, all) => Some(if all { Go::Bottom } else { Go::End }),
+                    _ => None,
+                };
+                match (key, m.ctrl) {
+                    _ if go.is_some() => t.go(go.unwrap(), m.shift),
+                    (Key::ArrowUp, true) => { self.scroll[1] -= ROW as f64; out.touched = true; return true; }
+                    (Key::ArrowDown, true) => { self.scroll[1] += ROW as f64; out.touched = true; return true; }
+                    (Key::A, true) => { t.select_all(); out.touched = true; return true; }
+                    (Key::F, true) => { self.open_find(); out.touched = true; return true; }
+                    (Key::F3, false) => self.next(m.shift, None),
+                    (Key::Escape, false) => { self.find.open = false; return true; }
+                    _ if ro => return false,
+                    (Key::S, true) => { t.seal(); out.save = true; out.touched = true; return true; }
+                    (Key::Z, true) => { if m.shift { t.redo() } else { t.undo() }; }
+                    (Key::Y, true) => { t.redo(); }
+                    (Key::Enter, false) => t.newline(),
+                    (Key::Tab, false) => if m.shift { t.untab() } else { t.tab() },
+                    (Key::Backspace, w) => t.backspace(w),
+                    (Key::Delete, w) => t.delete(w),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        self.reveal = self.reveal.or(Some(false));
+        out.touched = true;
+        true
+    }
+}
+
+/// A scroll bar in `track`: moves `at` (0..=`max`; `page` of it is on screen). Gives back its thumb and how strongly to draw it.
+fn bar(ui: &egui::Ui, id: Id, track: Rect, axis: usize, at: &mut f64, max: f64, page: f64, touched: &mut bool) -> Option<(Rect, f32)> {
+    let len = track.size()[axis];
+    if max <= 0.0 || len < 40.0 { return None; }
+    let r = ui.interact(track, id, Sense::click_and_drag());
+    let long = (len as f64 * page / (page + max)).max(30.0) as f32;
+    let place = |at: f64| track.min[axis] + (at / max) as f32 * (len - long);
+    let held = r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+    if let Some(p) = r.interact_pointer_pos().filter(|_| held) {
+        let off = p[axis] - place(at.clamp(0.0, max));
+        // Where the thumb is held; beside it: its middle comes there.
+        if ui.input(|i| i.pointer.primary_pressed()) { ui.data_mut(|d| d.insert_temp(id, if (0.0..long).contains(&off) { off } else { long / 2.0 })); }
+        let grip = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(long / 2.0);
+        *at = ((p[axis] - grip - track.min[axis]) / (len - long)).clamp(0.0, 1.0) as f64 * max;
+        *touched = true;
+    }
+    let (mut a, mut b) = (track.min, track.max);
+    a[axis] = place(at.clamp(0.0, max)); b[axis] = a[axis] + long;
+    Some((Rect::from_min_max(a, b).shrink(2.0), if held { 0.26 } else if r.hovered() { 0.18 } else { 0.10 }))
+}
+
+/// The editor fills what is left of `ui`. `ro`: to read, select, copy and search only.
+pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
+    let (mut out, area, font) = (Out::default(), ui.available_rect_before_wrap(), FontId::monospace(SIZE));
+    let ctx = ui.ctx().clone();
+    let (cw, rh) = ui.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
+    let gutter = GUTTER.max((e.text.rows().ilog10() + 1) as f32 * cw + GAP + 8.0);
+    if area.width() < gutter + 40.0 || area.height() < 2.0 * ROW { return out; }
+    ui.allocate_rect(area, Sense::hover());
+    let resp = ui.interact(area, id, Sense::click_and_drag());
+    let view = Rect::from_min_max(pos2(area.left() + gutter, area.top()), area.max);
+    let (was, version) = (e.text.sel, e.text.version);
+    let page = [view.width() as f64, view.height() as f64];
+    let limit = |e: &mut Editor| [(e.widest() as f64 * cw as f64 + 60.0 - page[0]).max(0.0), (e.text.rows() as f64 * ROW as f64 + 40.0 - page[1]).max(0.0)];
+    let max = limit(e);
+    let tracks = [Rect::from_min_max(pos2(view.left(), area.bottom() - BAR), pos2(area.right() - BAR, area.bottom())), Rect::from_min_max(pos2(area.right() - BAR, area.top()), area.max)];
+    let mut bars = [None; 2];
+    for a in 0..2 { bars[a] = bar(ui, id.with(("bar", a)), tracks[a], a, &mut e.scroll[a], max[a], page[a], &mut out.touched); }
+    let find_id = id.with("find-text");
+    let find_rect = { let w = (area.width() - 2.0 * BAR).min(400.0); Rect::from_min_size(pos2(area.right() - BAR - 6.0 - w, area.top() + 6.0), vec2(w, 42.0)) };
+    if e.find.open { ui.interact(find_rect, id.with("find"), Sense::click_and_drag()); }
+
+    // The mouse.
+    let (pressed, down, from, pos, shift, now, dt) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.interact_pos(), i.modifiers.shift, i.time, i.stable_dt.min(0.1)));
+    if ui.rect_contains_pointer(area) {
+        let d = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta));
+        if d != egui::Vec2::ZERO { e.scroll[0] -= d.x as f64; e.scroll[1] -= d.y as f64; out.touched = true; }
+    }
+    let place = |e: &Editor, p: Pos2| {
+        let row = (((p.y - area.top()) as f64 + e.scroll[1]) / ROW as f64).floor().max(0.0) as usize;
+        if row >= e.text.rows() { return e.text.last(); }
+        Pos { line: row, byte: e.text.lines[row].byte_near((((p.x - view.left()) as f64 + e.scroll[0]) / cw as f64) as f32) }
+    };
+    let around = |e: &Editor, p: Pos, n: u8| match n { 1 => (p, p), 2 => e.text.word_at(p), _ => (Pos { line: p.line, byte: 0 }, e.text.start(p.line + 1)) };
+    if let Some(p) = from.or(pos).filter(|_| pressed && resp.hovered()) {
+        if !resp.has_focus() { resp.request_focus(); ctx.request_repaint(); }
+        if !e.preedit.is_empty() { e.preedit.clear(); ui.memory_mut(|m| m.interrupt_ime()); }
+        let n = if p.x < view.left() - GAP / 2.0 { 3 } else if now - e.taps.1 < 0.4 && (p - e.taps.2).length() < 4.0 { e.taps.0 % 3 + 1 } else { 1 };
+        e.taps = (n, now, p); e.drag = Some(p); out.touched = true;
+        let at = place(e, p);
+        e.took = if shift { (e.text.sel.anchor, e.text.sel.anchor) } else { around(e, at, n) };
+        if shift { e.text.select(e.took.0, at); } else { e.text.select(e.took.0, e.took.1); }
+    }
+    if let (Some(was), Some(p)) = (e.drag, pos) {
+        // Held outside: the text comes along, faster the farther away.
+        let off = [p.x - p.x.clamp(view.left(), view.right() - BAR), p.y - p.y.clamp(view.top(), view.bottom() - BAR)];
+        let pull = down && p != e.taps.2 && off != [0.0; 2];
+        if pull { for a in 0..2 { e.scroll[a] = (e.scroll[a] + (off[a] * 12.0 * dt) as f64).clamp(0.0, max[a]); } ctx.request_repaint(); }
+        if pull || p != was {
+            e.drag = Some(p); out.touched = true;
+            let at = place(e, p);
+            let (r, took) = (around(e, at, e.taps.0), e.took);
+            if at < took.0 { e.text.select(took.1, r.0); } else { e.text.select(took.0, r.1.max(took.1)); }
+        }
+    }
+    if !down { e.drag = None; }
+
+    // The keys: taken out of the input, so nobody else acts on them.
+    if resp.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
+        ctx.data_mut(|d| d.insert_temp(focus_key(), id));
+        let (keys, held) = ui.input_mut(|i| {
+            let (keys, rest): (Vec<Event>, Vec<Event>) = std::mem::take(&mut i.events).into_iter().partition(|e| matches!(e, Event::Copy | Event::Cut | Event::Paste(_) | Event::Text(_) | Event::Ime(_) | Event::Key { pressed: true, .. }));
+            i.events = rest; (keys, i.modifiers)
+        });
+        let (mut left, mut keys) = (vec![], keys.into_iter());
+        while let Some(k) = keys.next() {
+            if !e.event(&ctx, &k, held, ro, (page[1] / ROW as f64) as usize - 1, &mut out) { left.push(k); }
+            // Ctrl+F: what was typed after it is the find box's.
+            if e.find.grab { left.extend(keys); break; }
+        }
+        ui.input_mut(|i| i.events.extend(left));
+    } else { e.preedit.clear(); }
+    if e.find.open && ctx.memory(|m| m.has_focus(find_id)) {
+        let ctrl = egui::Modifiers::CTRL;
+        let (save, back, next, again) = ui.input_mut(|i| (i.consume_key(ctrl, Key::S), i.consume_key(egui::Modifiers::SHIFT, Key::F3), i.consume_key(egui::Modifiers::NONE, Key::F3), i.consume_key(ctrl, Key::F)));
+        if save && !ro { e.text.seal(); out.save = true; }
+        if back || next { e.next(back, None); }
+        e.find.grab |= again;
+        out.touched |= save || back || next || again;
+    }
+
+    let counting = e.find.open && e.count();
+
+    // Where the text is.
+    let max = limit(e);
+    let head = e.text.sel.head;
+    let col = e.text.lines[head.line].col(head.byte);
+    if let Some(middle) = e.reveal.take() {
+        let (y, x, above) = (head.line as f64 * ROW as f64, col as f64 * cw as f64, if e.find.open { 2.5 * ROW as f64 } else { 0.0 });
+        let below = 2.0 * ROW as f64;
+        let hidden = y < e.scroll[1] + above || y + below > e.scroll[1] + page[1];
+        if hidden && middle { e.scroll[1] = y - page[1] / 2.0; } else if hidden { e.scroll[1] = if y < e.scroll[1] + above { y - above } else { y + below - page[1] }; }
+        let room = (4.0 * cw as f64).min(page[0] / 4.0);
+        if x < e.scroll[0] { e.scroll[0] = x - room; } else if x + room > e.scroll[0] + page[0] { e.scroll[0] = x + room - page[0]; }
+    }
+    for a in 0..2 { e.scroll[a] = e.scroll[a].clamp(0.0, max[a]); }
+    if e.text.sel != was || e.text.version != version { e.moved = now; }
+    out.edited = e.text.version != version;
+
+    let ppp = ctx.pixels_per_point() as f64;
+    let first = (e.scroll[1] / ROW as f64) as usize;
+    let last = (((e.scroll[1] + page[1]) / ROW as f64) as usize).min(e.text.rows() - 1);
+    let top = area.top() - (((e.scroll[1] - first as f64 * ROW as f64) * ppp).round() / ppp) as f32;
+    let y_of = |row: usize| top + (row as i64 - first as i64) as f32 * ROW;
+    let x_of = |col: usize| (view.left() as f64 + col as f64 * cw as f64 - e.scroll[0]) as f32;
+    let cols = ((e.scroll[0] / cw as f64) as usize, ((e.scroll[0] + page[0]) / cw as f64) as usize + 1);
+    if !e.text.lex_to(last, LEX_BUDGET) || counting { ctx.request_repaint(); }
+    if e.toks.0 != e.text.version || e.toks.1.len() > 2000 { e.toks.1.clear(); e.toks.0 = e.text.version; }
+
+    let active = resp.has_focus();
+    let p = ui.painter_at(area);
+    let text = ui.painter_at(Rect::from_min_max(pos2(view.left() - 2.0, view.top()), view.max));
+    let q = (e.find.open && !e.find.q.is_empty()).then(|| e.query());
+    let (a, b) = e.text.sel.span();
+    e.drawn = (0, 0, 0.0);
+    for row in first..=last {
+        let (l, y) = (&e.text.lines[row], y_of(row));
+        let mid = y + ((ROW - rh) / 2.0).round();
+        p.text(pos2(area.left() + gutter - GAP, mid), egui::Align2::RIGHT_TOP, (row + 1).to_string(), font.clone(), NUMBER);
+        e.drawn.0 += 1;
+        let (from, col) = l.cover(cols.0);
+        let to = l.cover(cols.1).0;
+        let to = if to < l.text.len() { next_edge(&l.text, to) } else { to };
+        // Only as far as the screen: a rectangle of a million pixels isn't drawn right.
+        let mark = |x0: usize, x1: usize, more: f32, c: Color32| { let (x0, x1) = (x_of(x0.clamp(cols.0, cols.1)), x_of(x1.clamp(cols.0, cols.1)) + more); if x1 > x0 { text.rect_filled(Rect::from_min_max(pos2(x0, y), pos2(x1, y + ROW)), 0.0, c); } };
+        if let Some(q) = &q {
+            let mut at = floor(&l.text, from.saturating_sub(4 * q.exact.len()));
+            while let Some(r) = q.find(&l.text, at).filter(|r| r.0 < to) { mark(l.col(r.0), l.col(r.1), 0.0, look::white(0.13)); at = r.1; }
+        }
+        if a != b && (a.line..=b.line).contains(&row) { mark(if row == a.line { l.col(a.byte) } else { 0 }, if row == b.line { l.col(b.byte) } else { l.cols as usize }, if row < b.line && l.cols as usize >= cols.0 { cw / 2.0 } else { 0.0 }, if active { SELECTED } else { SELECTED_OFF }); }
+        if from >= l.text.len() { continue; }
+        let known = e.toks.1.entry(row).or_insert_with(|| (l.st, vec![]));
+        if known.1.is_empty() || known.0 != l.st { known.0 = l.st; if let Some(lang) = e.text.lang { lex(lang, &l.text, l.st, &mut known.1); } }
+        line(ui, &text, l, &known.1, (from, col, to), &font, cw, &|c| pos2(x_of(c), mid), &mut e.drawn);
+    }
+
+    // The cursor, and what an IME writes there.
+    let at = pos2(x_of(col), y_of(head.line));
+    let caret = |x: f32| Rect::from_min_size(pos2(x - 1.0, at.y + 1.5), vec2(2.0, ROW - 3.0));
+    if active && view.expand(2.0).contains(at) && (first..=last).contains(&head.line) {
+        let mut x = at.x;
+        if !e.preedit.is_empty() {
+            let g = text.layout_no_wrap(e.preedit.clone(), font.clone(), *TEXT);
+            let r = Rect::from_min_size(at, vec2(g.size().x, ROW));
+            text.rect_filled(r, 0.0, PANEL2);
+            text.galley(pos2(at.x, at.y + ((ROW - rh) / 2.0).round()), g, *TEXT);
+            text.hline(r.x_range(), r.bottom() - 2.0, egui::Stroke::new(1.0, *TEXT));
+            x = r.right();
+        }
+        if ui.input(|i| i.focused) && (look::blink(ui, area) || now - e.moved < 0.5) { text.rect_filled(caret(x), 0.0, Color32::WHITE); }
+    }
+    if !ro && ui.memory(|m| m.owns_ime_events(id)) {
+        let to = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+        ui.output_mut(|o| o.ime = Some(egui::output::IMEOutput { purpose: egui::IMEPurpose::Normal, rect: to * area, cursor_rect: to * caret(at.x), should_interrupt_composition: false }));
+    }
+    for (r, a) in bars.into_iter().flatten() { p.rect_filled(r, 3.0, look::white(a)); }
+    if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Text); }
+    if e.find.open { find_bar(ui, e, id, find_id, find_rect, &mut out); }
+    out
+}
+
+/// The part `from..to` (bytes; `from` is at cell `col`) of a line. What fills its cells exactly goes out in runs; the rest letter by letter, each at its cell.
+fn line(ui: &egui::Ui, p: &egui::Painter, l: &Line, toks: &Toks, (from, mut col, to): (usize, usize, usize), font: &FontId, cw: f32, at: &dyn Fn(usize) -> Pos2, drawn: &mut (usize, usize, f32)) {
+    let t = l.text.as_str();
+    let color = |i: usize| toks.get(toks.partition_point(|k| k.0 <= i)).map_or(Tok::Text, |k| k.1).color();
+    let mut i = from;
+    while i < to {
+        let (start, begin) = (i, col);
+        if l.plain { (i, col) = (to, col + to - i); } else {
+            // One lookup of the font for the letters a run may hold: ASCII always fits.
+            while i < to {
+                let c = t[i..].chars().next().unwrap_or(' ');
+                let fits = (' '..='~').contains(&c) || (!hidden(c) && !joins(c) && (('\u{a1}'..'\u{590}').contains(&c) || ('\u{2010}'..'\u{2c00}').contains(&c)) && cells(c, 0) == 1 && ui.fonts_mut(|f| f.has_glyph(font, c) && (f.glyph_width(font, c) - cw).abs() < 0.01));
+                if !fits || next_edge(t, i) != i + c.len_utf8() { break; }
+                (i, col) = (i + c.len_utf8(), col + 1);
+            }
+        }
+        if i > start {
+            let run = &t[start..i];
+            if run.trim_matches(' ').is_empty() { continue; }
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap = egui::text::TextWrapping::no_max_width();
+            let mut k = start;
+            while k < i {
+                let end = toks.get(toks.partition_point(|x| x.0 <= k)).map_or(i, |x| x.0.min(i));
+                job.append(&t[k..end], 0.0, egui::TextFormat::simple(font.clone(), color(k)));
+                k = end;
+            }
+            let g = ui.fonts_mut(|f| f.layout_job(job));
+            drawn.1 += run.len(); drawn.2 = drawn.2.max(at(begin).x + g.size().x);
+            p.galley(at(begin), g, *TEXT);
+            continue;
+        }
+        let c = t[i..].chars().next().unwrap_or(' ');
+        (i, col) = l.step(i, col);
+        if hidden(c) { p.circle_filled(at(begin) + vec2(cw / 2.0, ROW / 2.0 - 2.0), 3.0, crate::ui::BAD); } else if c != '\t' { p.text(at(begin), egui::Align2::LEFT_TOP, &t[start..i], font.clone(), color(start)); drawn.1 += i - start; }
+    }
+}
+
+fn find_bar(ui: &mut egui::Ui, e: &mut Editor, id: Id, box_id: Id, rect: Rect, out: &mut Out) {
+    let ctx = ui.ctx().clone();
+    ui.painter().rect(rect, 8.0, PANEL2, egui::Stroke::new(1.0, crate::ui::LINE2), egui::StrokeKind::Inside);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    ui.spacing_mut().item_spacing.x = 4.0;
+    if std::mem::take(&mut e.find.grab) {
+        ctx.memory_mut(|m| m.request_focus(box_id));
+        let mut st = egui::text_edit::TextEditState::load(&ctx, box_id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(e.find.q.chars().count()))));
+        st.store(&ctx, box_id);
+        ctx.request_repaint();
+    }
+    let (enter, esc, shift) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape), i.modifiers.shift));
+    let r = ui.add(egui::TextEdit::singleline(&mut e.find.q).id(box_id).font(FontId::monospace(13.0)).hint_text("Find").desired_width((rect.width() - 240.0).max(40.0)));
+    if r.changed() { e.next(false, Some(e.find.from)); }
+    let mut step = (r.lost_focus() && enter).then_some(shift);
+    if step.is_some() { r.request_focus(); }
+    let mut close = r.lost_focus() && esc;
+    let (n, more) = (e.find.hits.len(), if e.find.hits.len() >= MAX_HITS { "+" } else { "" });
+    let nth = e.find.hits.binary_search(&e.text.sel.span().0).ok().filter(|_| !e.text.sel.empty());
+    let say = match nth { _ if e.find.q.is_empty() => String::new(), _ if n == 0 && e.find.line != usize::MAX => "…".into(), _ if n == 0 => "No results".into(), Some(i) => format!("{} of {n}{more}", i + 1), None => format!("{n}{more} found") };
+    ui.add_sized(vec2(92.0, 30.0), egui::Label::new(egui::RichText::new(say).size(12.0).color(crate::ui::DIM)).selectable(false));
+    if look::seg_item(&mut ui, "Aa", e.find.case, None).on_hover_text("Match case").clicked() { e.find.case = !e.find.case; e.next(false, Some(e.find.from)); r.request_focus(); }
+    if look::chevron_button(&mut ui, -1, n > 0).on_hover_text("Previous (Shift+Enter)").clicked() { step = Some(true); }
+    if look::chevron_button(&mut ui, 1, n > 0).on_hover_text("Next (Enter)").clicked() { step = Some(false); }
+    if look::button(&mut ui, "✕", look::Btn::Ghost, true).on_hover_text("Close (Esc)").clicked() { close = true; }
+    if let Some(back) = step { e.next(back, None); }
+    if close { e.find.open = false; ctx.memory_mut(|m| m.request_focus(id)); }
+    // (What it did shows in the next frame.)
+    if r.changed() || step.is_some() || close || e.reveal.is_some() { out.touched = true; ctx.request_repaint(); }
+}
+
+/// An editor in a context of its own, without a window: the tests and the bench.
+struct Rig { ctx: egui::Context, e: Editor, size: egui::Vec2, ro: bool, mods: egui::Modifiers, out: Out, copied: Option<String>, ime: Option<egui::output::IMEOutput>, tess: bool }
+impl Rig {
+    fn new(path: &str, raw: &str) -> Rig {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); }
+        ctx.set_fonts(fonts);
+        let e = Editor::new(path, Arc::new(Disk { hash: 0, raw: raw.into(), enc: crate::backend::files::Enc::Utf8 }));
+        let mut r = Rig { ctx, e, size: vec2(800.0, 600.0), ro: false, mods: egui::Modifiers::NONE, out: Out::default(), copied: None, ime: None, tess: false };
+        r.frame(vec![]); r
+    }
+    fn id() -> Id { Id::unique("editor-rig") }
+    fn frame(&mut self, mut events: Vec<Event>) -> std::time::Duration {
+        events.insert(0, Event::ModifiersChanged(self.mods));
+        let s = std::time::Instant::now();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), events, ..Default::default() };
+        let (e, ro, mut out) = (&mut self.e, self.ro, Out::default());
+        let mut fo = self.ctx.clone().run_ui(input, |ui| { let o = show(ui, e, Rig::id(), ro); out = Out { save: out.save | o.save, edited: out.edited | o.edited, touched: out.touched | o.touched }; });
+        fo.textures_delta.clear();
+        self.out = out; self.ime = fo.platform_output.ime;
+        for c in &fo.platform_output.commands { if let egui::OutputCommand::CopyText(t) = c { self.copied = Some(t.clone()); } }
+        if self.tess { std::hint::black_box(self.ctx.tessellate(fo.shapes, fo.pixels_per_point)); }
+        s.elapsed()
+    }
+    fn button(at: Pos2, pressed: bool) -> Event { Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() } }
+    fn click(&mut self, at: Pos2) { self.frame(vec![Event::PointerMoved(at)]); self.frame(vec![Rig::button(at, true)]); self.frame(vec![Rig::button(at, false)]); }
+    fn key(&mut self, key: Key, m: egui::Modifiers) -> std::time::Duration { self.mods = m; let t = self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: m }]); self.mods = egui::Modifiers::NONE; t }
+    fn wheel(&mut self, d: egui::Vec2) -> std::time::Duration { self.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: d, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]) }
+}
+/// `--bench`: the slowest frame, with tessellation, of a file of 20,000 lines.
+pub fn bench() {
+    let raw: String = (0..20_000).map(|i| match i % 5 { 0 => format!("fn step_{i}(items: &[Item], at: usize) -> Option<Row> {{\n"), 1 => format!("    let key = (items[at].kind, \"name {i}\"); // the {i}th\n"), 2 => "    if at >= items.len() { return None; }\n".into(), 3 => "    Some(Row { id: 1, label: key.1.into(), when: 0.5 })\n".into(), _ => "}\n".into() }).collect();
+    let mut r = Rig::new("a.rs", &raw);
+    (r.size, r.tess) = (vec2(1400.0, 1000.0), true);
+    let (mid, ctrl) = (pos2(700.0, 500.0), egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    r.click(mid);
+    let say = |what: &str, n: usize, f: &mut dyn FnMut(usize) -> std::time::Duration| { let mut t: Vec<_> = (0..n).map(f).collect(); t.sort(); println!("editor, 20,000 lines, {what}: worst frame {:?}, middle {:?}", t[n - 1], t[n / 2]); };
+    say("scroll", 120, &mut |_| r.wheel(vec2(0.0, -300.0)));
+    say("jump to the end", 6, &mut |i| r.key(if i == 0 { Key::End } else { Key::F12 }, ctrl));
+    r.key(Key::Home, ctrl);
+    say("type", 60, &mut |_| r.frame(vec![Event::Text("x".into())]));
+    r.key(Key::F, ctrl); r.frame(vec![Event::Text("items".into())]); r.click(mid);
+    say("type with find open", 60, &mut |_| r.frame(vec![Event::Text("x".into())]));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,5 +1499,87 @@ mod tests {
         let mut t = text("if a {\n}\nif b {\n}"); assert_eq!(t.reload("a.rs", disk("if a {\n}\nif b {\n} // end")), []); t.undo(); assert_eq!(t.raw(), "if a {\n}\nif b {\n}");
         let mut t = text("a\nb"); assert_eq!(t.reload("a.rs", disk("a\nb\nc")), [Shift { at: 2, old: 0, new: 1 }]);
         let mut t = text("a\nb"); assert_eq!(t.reload("a.rs", disk("a\nb\n")), [Shift { at: 2, old: 0, new: 1 }]); assert_eq!(t.raw(), "a\nb\n");
+    }
+    const CTRL: egui::Modifiers = egui::Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
+    const SHIFT: egui::Modifiers = egui::Modifiers { shift: true, ..egui::Modifiers::NONE };
+    const NONE: egui::Modifiers = egui::Modifiers::NONE;
+    /// Where the letter at (line, cell) is, in a view that isn't scrolled.
+    fn spot(r: &Rig, line: usize, cell: f32) -> Pos2 { let cw = r.ctx.fonts_mut(|f| f.glyph_width(&FontId::monospace(SIZE), '0')); pos2(GUTTER + cell * cw, (line as f32 + 0.5) * ROW) }
+    fn typed(r: &mut Rig, s: &str) { r.frame(vec![Event::Text(s.into())]); }
+
+    #[test]
+    fn keys_type_copy_and_save() {
+        let mut r = Rig::new("a.rs", "one\ntwo\n");
+        typed(&mut r, "x"); assert_eq!((r.e.text.raw().as_str(), r.out), ("one\ntwo\n", Out::default()), "no keyboard before the click");
+        let at = spot(&r, 1, 3.0); r.click(at); assert!(focused(&r.ctx)); assert_eq!(r.e.text.sel, Sel::at(p(1, 3)));
+        typed(&mut r, "j/k"); assert_eq!((r.e.text.line(1), r.out), ("twoj/k", Out { save: false, edited: true, touched: true }));
+        r.mods = egui::Modifiers::ALT; typed(&mut r, "q"); r.mods = NONE; assert_eq!(r.e.text.line(1), "twoj/k", "Alt+q is no q");
+        r.key(Key::S, egui::Modifiers { alt: true, ..CTRL }); assert!(!r.out.save, "AltGr+S is a letter"); r.key(Key::S, CTRL); assert!(r.out.save && !r.out.edited);
+        r.key(Key::Enter, NONE); r.key(Key::Tab, NONE); assert_eq!(r.e.text.line(2), "    "); r.key(Key::Escape, NONE); assert!(focused(&r.ctx), "Tab and Esc keep the keyboard"); r.key(Key::Tab, SHIFT); r.key(Key::Backspace, NONE); assert_eq!(r.e.text.sel.head, p(1, 6));
+        r.key(Key::Z, CTRL); r.key(Key::Y, CTRL); assert_eq!(r.e.text.raw(), "one\ntwoj/k\n");
+        r.key(Key::ArrowUp, NONE); assert_eq!(r.e.text.sel.head, p(0, 3)); r.frame(vec![Event::Copy]); assert_eq!(r.copied.as_deref(), Some("one\n"), "nothing selected: the line");
+        r.frame(vec![Event::Paste("one\r\n".into())]); assert_eq!((r.e.text.raw().as_str(), r.e.text.sel.head), ("one\none\ntwoj/k\n", p(1, 3)), "back above");
+        r.key(Key::Home, SHIFT); r.frame(vec![Event::Cut]); assert_eq!((r.copied.as_deref(), r.e.text.line(1)), (Some("one"), "")); r.frame(vec![Event::Paste("one\n".into())]); assert_eq!(r.e.text.line(1), "one");
+        let was = r.e.text.raw(); r.ro = true;
+        typed(&mut r, "x"); r.key(Key::Delete, NONE); r.key(Key::Z, CTRL); r.key(Key::S, CTRL); assert!(!r.out.save); r.key(Key::A, CTRL); r.frame(vec![Event::Cut]); assert_eq!((r.e.text.raw(), r.copied.clone()), (was.clone(), Some(was)), "to read only");
+    }
+    #[test]
+    fn the_mouse_selects_letters_words_and_lines() {
+        let mut r = Rig::new("a.rs", &"one two three\n".repeat(100));
+        let (a, b) = (spot(&r, 1, 4.0), spot(&r, 2, 7.0));
+        r.click(a); r.frame(vec![Rig::button(a, true)]); r.frame(vec![Rig::button(a, false)]); assert_eq!(r.e.text.selected(), "two");
+        r.frame(vec![Rig::button(a, true)]); assert_eq!(r.e.text.selected(), "one two three\n"); r.frame(vec![Rig::button(a, false)]);
+        r.click(pos2(20.0, a.y)); assert_eq!(r.e.text.selected(), "one two three\n", "a click on the number");
+        r.click(pos2(400.0, 300.0)); r.frame(vec![Event::PointerMoved(a)]); r.frame(vec![Rig::button(a, true)]); r.frame(vec![Event::PointerMoved(b)]); assert_eq!(r.e.text.sel, Sel { anchor: p(1, 4), head: p(2, 7) }); assert!(r.out.touched);
+        for _ in 0..20 { r.frame(vec![Event::PointerMoved(pos2(200.0, 900.0))]); }
+        assert!(r.e.scroll[1] > 100.0 && r.e.text.sel.head.line > 30, "held below the text it scrolls: {:?}", r.e.scroll);
+        r.frame(vec![Rig::button(pos2(200.0, 900.0), false)]); let y = r.e.scroll[1]; r.frame(vec![Event::PointerMoved(pos2(200.0, 950.0))]); assert_eq!(r.e.scroll[1], y);
+    }
+    #[test]
+    fn only_what_is_on_screen_is_laid_out() {
+        let mut r = Rig::new("a.rs", &format!("{}\n", "let a = 1; ".repeat(4)).repeat(20_000));
+        let rows = (r.size.y / ROW) as usize + 2;
+        r.click(pos2(300.0, 300.0)); assert!((20..=rows).contains(&r.e.drawn.0) && r.e.drawn.1 < rows * 44, "{:?}", r.e.drawn);
+        r.wheel(vec2(0.0, -500.0)); assert!(r.out.touched); for _ in 0..30 { r.frame(vec![]); } assert!((r.e.scroll[1] - 500.0).abs() < 1.0, "{:?}", r.e.scroll); assert!(!r.out.touched, "nothing moves any more");
+        r.key(Key::End, CTRL); assert!(r.e.scroll[1] > 419_000.0 && r.e.drawn.0 <= rows, "{:?}", r.e.scroll);
+        // One line of 1 MB, plain and not.
+        for raw in ["abc de ".repeat(150_000), "é日 a\t".repeat(130_000)] {
+            let mut r = Rig::new("a.rs", &raw); let cells = 800.0 / 8.0;
+            r.click(pos2(300.0, 10.0)); assert!(r.e.drawn.1 as f32 <= cells * 3.0, "{:?}", r.e.drawn);
+            r.key(Key::End, NONE); typed(&mut r, "x"); assert!(r.e.scroll[0] > 1e6 && r.e.drawn.1 > 10 && r.e.drawn.1 as f32 <= cells * 3.0, "{:?} {:?}", r.e.scroll, r.e.drawn); assert!(r.e.text.line(0).ends_with('x'));
+        }
+    }
+    #[test]
+    fn letters_sit_on_the_grid() {
+        let mut r = Rig::new("a.rs", &"let x = 12; ".repeat(17)[..200]);
+        r.size.x = 2400.0; r.frame(vec![]);
+        let end = spot(&r, 0, 200.0).x; assert!((r.e.drawn.2 - end).abs() < 1.0, "{} is not {end}", r.e.drawn.2);
+        let mut r = Rig::new("a.rs", "日本\tx\u{200b}y"); let at = spot(&r, 0, 8.0); r.click(at); assert_eq!(r.e.text.sel.head, p(0, 7), "after two wide letters and a tab"); assert_eq!(r.e.drawn.1, 8, "a hidden letter is a dot");
+    }
+    #[test]
+    fn an_ime_writes_at_the_cursor() {
+        let mut r = Rig::new("a.rs", "ab"); let at = spot(&r, 0, 1.0); r.click(at); r.frame(vec![]);
+        let x = r.ime.expect("the IME is on").cursor_rect.center().x; assert!((x - at.x).abs() < 1.0, "{x}");
+        let pre = |s: &str| Event::Ime(ImeEvent::Preedit { text: s.into(), active_range_chars: None });
+        r.frame(vec![pre("に")]); assert_eq!((r.e.preedit.as_str(), r.e.text.raw().as_str(), r.out.edited), ("に", "ab", false));
+        r.frame(vec![pre(""), Event::Ime(ImeEvent::Commit("日".into()))]); assert_eq!((r.e.preedit.as_str(), r.e.text.raw().as_str()), ("", "a日b"));
+        r.ro = true; r.frame(vec![]); assert!(r.ime.is_none(), "nothing to type in");
+    }
+    #[test]
+    fn find_by_keys() {
+        let mut r = Rig::new("a.rs", &"one two\n".repeat(300)); r.click(pos2(300.0, 5.0)); r.key(Key::Home, NONE);
+        r.key(Key::F, CTRL); assert!(!focused(&r.ctx) && r.ctx.text_edit_focused()); typed(&mut r, "TWO"); r.frame(vec![]);
+        assert_eq!((r.e.text.sel, r.e.find.hits.len(), r.e.text.dirty()), (Sel { anchor: p(0, 4), head: p(0, 7) }, 300, false));
+        r.key(Key::Enter, NONE); r.key(Key::Enter, NONE); assert_eq!(r.e.text.sel.head, p(2, 7)); r.key(Key::Enter, SHIFT); assert_eq!(r.e.text.sel.head, p(1, 7)); assert!(r.ctx.text_edit_focused(), "Enter stays in the box");
+        for _ in 0..3 { r.key(Key::F3, SHIFT); } r.frame(vec![]); assert_eq!(r.e.text.sel.head, p(298, 7), "round the start"); assert!(r.e.scroll[1] > 5000.0);
+        r.key(Key::S, CTRL); assert!(r.out.save); r.key(Key::Escape, NONE); r.frame(vec![]); assert!(!r.e.find.open && focused(&r.ctx), "Esc: back in the text");
+        // Ctrl+F and the first letters in one frame.
+        r.mods = CTRL; r.frame(vec![Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: CTRL }, Event::Text("one".into())]); r.mods = NONE; r.frame(vec![]); assert_eq!((r.e.find.q.as_str(), r.e.text.dirty()), ("one", false));
+    }
+    #[test]
+    fn a_reload_keeps_what_is_on_screen() {
+        let raw: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let mut r = Rig::new("a.rs", &raw); r.e.scroll[1] = 100.0 * ROW as f64 + 5.0; r.frame(vec![]);
+        r.e.reload("a.rs", disk(&raw.replace("line 3\n", "line 3\nnew\nnew\n").replace("line 150\n", ""))); assert_eq!(r.e.scroll[1], 102.0 * ROW as f64 + 5.0);
     }
 }

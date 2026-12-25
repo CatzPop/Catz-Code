@@ -236,6 +236,7 @@ impl Backend {
         // CATZ_BENCH_N: runs per measure (default 5); a few hundred shows whether private bytes climb with the ticks.
         let n: u32 = std::env::var("CATZ_BENCH_N").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(5);
         let t = |name: &str, f: &dyn Fn()| { let s = Instant::now(); for _ in 0..n { f(); } println!("{name}: {:?} avg", s.elapsed() / n); };
+        crate::ui::editor::bench();
         t("usage.scan", &|| self.usage.lock().unwrap().scan());
         { let s = Instant::now(); let f = crate::usage::file(); let mut u = UsageScanner::load(&f); let l = s.elapsed(); u.scan(); println!("usage.load (saved {}) {:?} + scan {:?}", f.exists(), l, s.elapsed() - l); }
         t("usage.summary", &|| { self.usage.lock().unwrap().summary(); });
