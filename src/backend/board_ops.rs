@@ -452,7 +452,7 @@ pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut
     let mut shell = vec![];
     crate::changes::add_shell_paths(&mut shell, &p.touched, dir);
     // (git gave no answer, and there may be a commit: checking once more is cheaper than ticking off work nobody checked.)
-    here(&shell) || (commits && p.waits())
+    here(&shell) || (commits && p.open())
 }
 
 /// When a chat started (ms): `started_at` is set anew each time its process starts again, so the first time in its transcript counts when that is earlier.

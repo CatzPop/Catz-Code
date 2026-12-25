@@ -1462,7 +1462,7 @@ mod tests {
         assert!(p.waits() && !p.due(&mut repos) && repos.fails.is_empty(), "no try is used up");
         let mut both = crate::code::Parser::default();
         r.run(&mut both, "both", &format!("git commit -qam 'fix: a' && cd '{one}' && git commit -qam 'fix: tree'"), 25, 27);
-        assert!(both.look("me", &mut repos, LONG) && !both.waits() && !both.due(&mut repos));
+        assert!(both.look("me", &mut repos, LONG) && !both.waits() && both.open() && !both.due(&mut repos));
         assert_eq!(r.of(&both, "both"), [".worktrees/one/a.rs"]);
         std::fs::remove_dir_all(r.dir.join("got")).unwrap();
         for q in [&mut p, &mut both] { repos.projects([r.root.clone()]); assert!(q.due(&mut repos) && q.look("me", &mut repos, LONG) && !q.waits() && !q.due(&mut repos)); }

@@ -206,6 +206,8 @@ impl Parser {
 
     /// Are there commands `look` has no answer on yet? (Not one that only waits for the user's yes to one more folder it went into.)
     pub fn waits(&self) -> bool { self.runs.iter().any(|r| !r.answered()) }
+    /// Is there one that isn't answered for all it went into, also where git is off?
+    pub fn open(&self) -> bool { !self.runs.is_empty() }
     /// Are there some that don't wait for the user's yes to their folder (`Repos::holds`)?
     pub fn due(&self, repos: &mut crate::changes::Repos) -> bool { self.runs.iter().any(|r| !repos.holds(r)) }
 

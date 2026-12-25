@@ -217,7 +217,8 @@ fn root_git_takes(dir: &Path, root: PathBuf) -> Result<Top, String> {
 /// The folder git works in, its git dir, and that one again when a git started in `root` has to be told it.
 struct Top { root: PathBuf, own: Option<PathBuf>, named: Option<PathBuf> }
 /// `git_led` in `root`, with the git dir `named` when it has to be told.
-fn git_in(root: &Path, named: Option<&Path>) -> Git { let mut c = git_led(root); if let Some(g) = named { c.arg(format!("--git-dir={}", g.display())).arg(format!("--work-tree={}", root.display())); } c }
+fn git_in(root: &Path, named: Option<&Path>) -> Git { told(git_led(root), root, named) }
+fn told(mut c: Git, root: &Path, named: Option<&Path>) -> Git { if let Some(g) = named { c.arg(format!("--git-dir={}", g.display())).arg(format!("--work-tree={}", root.display())); } c }
 /// (Also for the user's own submodules in there, which have a `.git` of their own.)
 fn links_in(dir: &Path) -> Result<Links, String> {
     let Some(root) = top_of(dir)? else { return Ok(Links::default()) };
@@ -545,7 +546,8 @@ fn settings_away(file: &Path, root: &Path, own: &Path, done: &mut std::collectio
     if done.len() > 40 { return Some((file.into(), String::new())); }
     if !["include", "worktree", "refstorage"].iter().any(|k| low.contains(k)) { return None; }
     let dir = file.parent()?;
-    let mut c = git_led(root); c.args(["config", "--file"]).arg(file).args(["--no-includes", "-z", "--get-regexp", r"^(include\.path|includeif\..*\.path|core\.worktree|extensions\.refstorage)$"]);
+    let own_abs = std::path::absolute(own).ok()?;
+    let mut c = git_in(root, Some(&own_abs)); c.args(["config", "--file"]).arg(file).args(["--no-includes", "-z", "--get-regexp", r"^(include\.path|includeif\..*\.path|core\.worktree|extensions\.refstorage)$"]);
     // (One that git can't read stops git too, once it has opened what stands before the fault.)
     let out = match run(c, 10) { Err(e) if no_word(&e) => return Some((PathBuf::new(), e)), Err(e) if !e.is_empty() => return Some((file.into(), String::new())), r => r.unwrap_or_default() };
     for (k, v) in out.split('\0').filter_map(|r| r.split_once('\n')) {
@@ -712,7 +714,7 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
     else {
         // `add -u` would look in every repo inside this one: the changed files by name.
         let names: String = changes_now(dir)?.iter().filter(|c| !matches!(c.y, '.' | '?')).flat_map(|c| [Some(&c.path), c.from.as_ref().filter(|_| c.y == 'R')]).flatten().map(|p| format!("{p}\0")).collect();
-        let mut a = git_led_loud(&l.root); a.args(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]);
+        let mut a = told(git_led_loud(&l.root), &l.root, l.named.as_deref()); a.args(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]);
         run_in(a, Some(names), 60)?;
     }
     // (One that is gone by now is skipped.)
@@ -1698,6 +1700,11 @@ mod tests {
         put(&q, "in/.git", &format!("gitdir: {to}\n")); assert!(far(&q).is_ok(), "git doesn't go there"); put(&other, "in/.git", &format!("gitdir: {to}\n")); assert!(far(&q).unwrap_err().file.ends_with("other\\in\\.git")); std::fs::remove_dir_all(other.join("in")).unwrap();
         put(&other, "lib/f", "1\n"); by_hand(&other.join("lib"), &["init", "-q"]); by_hand(&other.join("lib"), &["add", "."]); by_hand(&other.join("lib"), &["commit", "-qm", "n"]); by_hand(&q, &["add", "-A"]);
         let l2 = links(&q).unwrap(); assert!(same(&l2.root, &other) && l2.closed == ["lib"] && l2.strangers == ["lib"], "{l2:?}");
+        // A commit of all changes there, past that repo; the settings in it are read without the one further up, which can't be.
+        put(&other, "f", "3\n"); put(&other, "lib/.git/more", "[a]\n\tb = 1\n"); by_hand(&other.join("lib"), &["config", "include.path", "more"]);
+        let up = base.join("up/.git/config"); let was = std::fs::read(&up).unwrap(); std::fs::write(&up, "[[ not a config\n").unwrap(); assert!(far(&q).is_ok(), "{:?}", far(&q)); std::fs::write(&up, was).unwrap();
+        by_hand(&q, &["commit", "-qm", "lib"]); put(&other, "f", "4\n"); commit_tracked(&slash(&q), "all", &[], &[]).unwrap();
+        let o = Command::new("git").arg("-C").arg(&q).args(["show", "HEAD:f"]).output().unwrap(); assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "4"); assert!(!base.join("up/.git/index").exists());
         fine("removed");
         // Git gave no answer: that isn't a yes, and no file is named.
         let s = nested("got"); by_hand(&s, &["config", "include.path", "more"]); PROGRAM.set(Some("no-such-git".into())); let f = far(&dir); PROGRAM.set(None); assert!(f.is_err_and(|f| f.file.is_empty() && f.why == NO_ANSWER)); gone("got");

@@ -37,8 +37,8 @@ static WATCHED: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> = std::sync
 /** The branch menu's branches per project (status sig, read time) and the merge card's previews ((project, from, into) -> sig, preview or error). */
 static BRANCHES: std::sync::LazyLock<Mutex<HashMap<String, Slot<(u64, Instant, Arc<Vec<git::Branch>>)>>>> = std::sync::LazyLock::new(Default::default);
 static PREVIEWS: std::sync::LazyLock<Mutex<HashMap<(String, String, String), Slot<(u64, Instant, Arc<Result<git::MergePreview, String>>)>>>> = std::sync::LazyLock::new(Default::default);
-/// Does a file in a board's folder keep git off (`git::far`)? The last answer per folder and when, and whether a thread is at it (`git_far`).
-static FAR: std::sync::LazyLock<Mutex<(bool, HashMap<String, (bool, Instant)>)>> = std::sync::LazyLock::new(Default::default);
+/// Does a file in a board's folder keep git off (`git::far`)? The last answer per folder and when, and the folders a thread is at (`git_far`).
+static FAR: std::sync::LazyLock<Mutex<(HashSet<String>, HashMap<String, (bool, Instant)>)>> = std::sync::LazyLock::new(Default::default);
 /// How old such an answer may be before the folder is looked at again.
 const FAR_EVERY: Duration = Duration::from_secs(5);
 const WATCH_EVERY: Duration = Duration::from_secs(3);
@@ -106,17 +106,17 @@ impl Backend {
     }
 
     /// The boards' folders (those the user trusts) where a file keeps git off, and those nobody has looked at yet. By the last look: the look itself walks
-    /// folders and runs git, so one thread does that for all of them, one after the other, and wakes the state thread when it changes something.
+    /// folders and runs git, so a thread does that, one for each folder (a slow disk holds up its own board only), and wakes the state thread when it changes something.
     pub(super) fn git_far<'a>(&self, boards: &[&'a String]) -> (HashSet<&'a String>, HashSet<&'a String>) {
         let mut g = FAR.lock().unwrap();
-        let due: Vec<String> = boards.iter().filter(|p| g.1.get(**p).is_none_or(|a| a.1.elapsed() >= FAR_EVERY)).map(|p| p.to_string()).collect();
+        let due: Vec<String> = boards.iter().filter(|p| !g.0.contains(**p) && g.1.get(**p).is_none_or(|a| a.1.elapsed() >= FAR_EVERY)).map(|p| p.to_string()).collect();
         let far = boards.iter().filter(|p| g.1.get(**p).is_some_and(|a| a.0)).copied().collect();
         let unlooked = boards.iter().filter(|p| !g.1.contains_key(**p)).copied().collect();
-        if !due.is_empty() && !g.0 {
-            g.0 = true;
-            struct Over; impl Drop for Over { fn drop(&mut self) { FAR.lock().unwrap_or_else(|e| e.into_inner()).0 = false; } }
-            let me = self.arc();
-            std::thread::spawn(move || { let _over = Over; for p in due { if me.quitting.load(Ordering::Relaxed) { return; } let was = FAR.lock().unwrap().1.get(&p).map(|a| a.0); if was != Some(git_far_now(&p)) { me.poke(); } } });
+        struct Over(String); impl Drop for Over { fn drop(&mut self) { FAR.lock().unwrap_or_else(|e| e.into_inner()).0.remove(&self.0); } }
+        for p in due {
+            g.0.insert(p.clone());
+            let (me, was) = (self.arc(), g.1.get(&p).map(|a| a.0));
+            std::thread::spawn(move || { let p = Over(p); if was != Some(git_far_now(&p.0)) { me.poke(); } });
         }
         (far, unlooked)
     }
