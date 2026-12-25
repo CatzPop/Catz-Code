@@ -226,7 +226,8 @@ impl Desk {
         let Some(d) = self.docs.get_mut(k) else { return };
         // It waited: something was typed that nobody gave up, or the file holds another text by now than the one that was picked. Then the choice stays.
         if !clicked && d.unsaved() { return; }
-        if !d.clash.as_ref().is_some_and(|c| match (&c.disk, &seen) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => !d.unsaved(), _ => false }) { return; }
+        // (The same bytes read once more are the same text. A deleted file is none: its hash is 0.)
+        if !d.clash.as_ref().is_some_and(|c| c.disk == seen && (seen.is_some() || !d.unsaved())) { return; }
         let Some(c) = d.clash.take() else { return };
         d.err = None;
         match (c.disk, &mut d.ed) { (Some(disk), Some(e)) => { renewed(&mut d.ready, e, &d.path, disk); d.there = c.there; } _ => (d.ed, d.say) = (None, Some(c.say)) }
@@ -804,6 +805,8 @@ mod tests {
         assert!(d.docs["a"].clash.is_some()); d.theirs("a", false); typed(&mut d, "new "); let now = raw(&d); settled(&mut d); assert_eq!(raw(&d), now); assert!(d.docs["a"].clash.is_some());
         // Picked while newer news waits: that one was never on screen, so nothing is taken, and nothing is lost.
         for (r, text) in [(disk("six\n"), Some("six\n")), (Read::No("Too big".into()), None)] { d.read("a", disk("five\n")); d.read("a", r); d.theirs("a", true); settled(&mut d); assert_eq!(raw(&d), now); assert_eq!(d.docs["a"].clash.as_ref().map(|c| c.disk.as_ref().map(|d| d.raw.as_str())), Some(text)); }
+        // The same text read once more meanwhile: it is what was picked.
+        d.read("a", disk("five\n")); settled(&mut d); d.read("a", disk("five\n")); assert!(d.docs["a"].working); d.theirs("a", true); settled(&mut d); assert_eq!((raw(&d).as_str(), d.docs["a"].clash.is_none()), ("five\n", true));
         while raw(&d) != "mine xone\n" { assert!(d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo()); }
         // Keep mine drops it.
         d.read("a", disk("three\n")); settled(&mut d); d.theirs("a", true); d.keep("a"); settled(&mut d); assert_eq!(raw(&d), "mine xone\n"); assert!(d.docs["a"].clash.is_none());
