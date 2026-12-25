@@ -37,6 +37,8 @@ struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, no
     /// What the file holds now, while nobody can tell yet which of the calls are in it (`which`): it waits for their results, and the text stays as it
     /// was.
     aside: Option<Arc<Disk>>,
+    /// One of the calls is `held` since just now: what was put aside is looked at again.
+    look: bool,
     /// The text on its way to the disk, and whether Ctrl+S came again meanwhile.
     saving: Option<Arc<Disk>>, again: bool, err: Option<String>, /** Like `err`, but it stays until it is clicked away. */ told: Option<String>, seen: Option<Instant>,
     /// What is still to be done with the file, in order. The first one waits while a thread is `working` on what it needs; `ready` = what came back.
@@ -45,7 +47,7 @@ struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, no
 #[derive(Debug)]
 struct Live { id: String, /** Its place in the text (`Text::mark`). */ key: u32, whole: bool, /** The line end `old` closes with stays below Claude's line, or the next line would hang on it. */ end: bool, old: String, new: String, put: usize,
     /// Claude wrote it to its end: only then the file may have it.
-    done: bool, /** Its result came and was good. */ ok: bool, /** And the file was asked for once more (`Desk::anew`). */ asked: bool,
+    done: bool, /** It can't have run yet, so the file hasn't got it (`FileCall::held`). */ held: bool, /** Its result came and was good. */ ok: bool, /** And the file was asked for once more (`Desk::anew`). */ asked: bool,
     /// And what is read from now on is newer than that: it has the call.
     sure: bool, /** The text that was looked at last was read then. */ read: bool, /** Since when it isn't open any more. */ shut: Option<Instant> }
 impl Live {
@@ -144,7 +146,7 @@ impl Doc {
             };
             let Some((a, b)) = at else { return };
             let key = e.begin(a, b);
-            self.live.push(Live { id: id.into(), key, whole, end: !whole && full.0.ends_with('\n'), old: full.0.clone(), new: String::new(), put: 0, done, ok: false, asked: false, sure: false, read: false, shut: None });
+            self.live.push(Live { id: id.into(), key, whole, end: !whole && full.0.ends_with('\n'), old: full.0.clone(), new: String::new(), put: 0, done, held: false, ok: false, asked: false, sure: false, read: false, shut: None });
         }
         let (Some(l), Some(e)) = (self.live.iter_mut().find(|l| l.id == id), &mut self.ed) else { return };
         if !l.done || done { l.new.clone_from(&full.1); }
@@ -153,14 +155,15 @@ impl Doc {
         l.put_to(e, to);
     }
     /// How the calls stand now that the file holds `disk`: one with a good result is in it (it was read after that), one that isn't written to its end isn't.
-    /// The text itself says it of those without a result only if it is, to the letter, the base with some of them, or if a call's place is as it was. None = nobody can
-    /// tell before the next result: a formatter had the call, or it waits for the user's OK and somebody changed its place. Don't guess then: a call that
-    /// counts as landed too early is lost from the text, and a Ctrl+S that waits for it goes out.
+    /// The text itself says it of those without a result only if it is, to the letter, the base with some of them, or if a call's place is as it was. One that
+    /// hasn't run (`Live::held`) isn't in it, whatever it looks like. None = nobody can tell before the next result: a formatter had the call, or its place is
+    /// gone from the file while it is still to come. Don't guess then: a call that counts as landed too early is lost from the text, and a Ctrl+S that waits
+    /// for it goes out.
     fn which(&self, disk: &Disk) -> Option<Vec<End>> {
         let (base, now) = (self.ed.as_ref().map(|e| lf(&e.text.base().raw)).unwrap_or_default(), lf(&disk.raw));
         let n = self.live.len().min(63);
         let mask = |f: &dyn Fn(&Live) -> bool| self.live.iter().take(n).enumerate().filter(|(_, l)| f(l)).fold(0u64, |m, (i, _)| m | 1 << i);
-        let (may, must) = (mask(&|l| l.done), mask(&|l| l.read));
+        let (may, must) = (mask(&|l| l.done && !l.held), mask(&|l| l.read));
         // Which of them make this very text of the base. (Many calls: only the first so many, as they land one after the other.)
         let sets = if n <= 6 { (0..1u64 << n).collect::<Vec<_>>() } else { (0..=n).map(|k| (1u64 << k) - 1).collect() };
         let some = |m: u64| self.live.iter().take(n).enumerate().filter(move |(i, _)| m >> i & 1 == 1).map(|(_, l)| l);
@@ -174,17 +177,21 @@ impl Doc {
             if l.read { return Some(End::In); }
             // (Its result was good, so a text that has it for sure is on its way: no guess by this one.)
             if l.ok { return None; }
-            if l.done && !l.whole && was.find(&l.old).is_some_and(|i| !editor::as_it_was(&was, &now, i, &l.old, &l.new)) { return None; }
+            if l.done && !l.held && !l.whole && was.find(&l.old).is_some_and(|i| !editor::as_it_was(&was, &now, i, &l.old, &l.new)) { return None; }
             if self.ed.as_ref().is_some_and(|e| e.text.lost(l.key)) { return Some(End::Stay); }
             match l.put_in(&then, l.put).filter(|_| !mixed) { Some(t) => then = t, None => if l.done { return None; } }
             Some(End::Stay)
         }).collect()
     }
-    /// Which calls are written to their end by now: only those the file can have.
+    /// Which calls are written to their end by now, and which of them haven't run for sure: what is left are those the file can have.
+    /// (`calls` may be a moment older than the text that is judged next. Then a call counts as held that was let through just now: it shows twice until its
+    /// result.)
     fn written(&mut self, calls: &[FileCall], newest: &dyn Fn(&str) -> bool) {
         let Some(e) = &mut self.ed else { return };
         for l in &mut self.live {
-            let Some(f) = calls.iter().find(|c| c.id == l.id).and_then(|c| c.view.as_ref()).and_then(|v| v.full.as_ref()) else { continue };
+            let c = calls.iter().find(|c| c.id == l.id);
+            let held = c.is_some_and(|c| c.held); self.look |= held && !l.held; l.held = held;
+            let Some(f) = c.and_then(|c| c.view.as_ref()).and_then(|v| v.full.as_ref()) else { continue };
             if !l.done { l.new.clone_from(&f.1); l.done = true; }
             if !newest(&l.id) { let to = l.all(); l.put_to(e, to); }
         }
@@ -208,6 +215,7 @@ impl Doc {
             if l.shut.get_or_insert_with(Instant::now).elapsed() > LAND && !(aside && l.read) { End::Out } else { End::Stay }
         }).collect();
         if ends.iter().any(|e| *e != End::Stay) { self.settle(None, ends); }
+        if std::mem::take(&mut self.look) { self.look_again(); }
     }
     /// The text that was put aside is looked at once more (`Desk::step` does it), if nothing newer waits.
     fn look_again(&mut self) {
@@ -264,7 +272,7 @@ impl Doc {
                 if disk.is_some() { self.there = true; }
                 for l in stay(live) {
                     self.write(&l.id, l.whole, &(l.old, l.new.clone()), l.new[..l.put].chars().count(), l.done);
-                    if let Some(n) = self.live.last_mut().filter(|n| n.id == l.id) { (n.ok, n.asked, n.sure, n.read, n.shut) = (l.ok, l.asked, l.sure, l.read, l.shut); }
+                    if let Some(n) = self.live.last_mut().filter(|n| n.id == l.id) { (n.held, n.ok, n.asked, n.sure, n.read, n.shut) = (l.held, l.ok, l.asked, l.sure, l.read, l.shut); }
                 }
             }
         }
@@ -1071,7 +1079,7 @@ mod tests {
     fn part(d: &mut Desk, id: &str, old: &str, new: &str) { d.docs.get_mut("a").unwrap().write(id, old.is_empty(), &(old.into(), new.into()), 999, false); }
     /// What the chats say of the calls, and the file is read once more after a good result: it holds what was read last.
     fn results(d: &mut Desk, all: &[(&str, CallState)]) {
-        let c: Vec<_> = all.iter().map(|(id, state)| FileCall { id: id.to_string(), state: *state, view: None }).collect();
+        let c: Vec<_> = all.iter().map(|(id, state)| FileCall { id: id.to_string(), state: *state, view: None, held: false }).collect();
         d.heard(&c, &|_| false);
         let now = { let d = &d.docs["a"]; d.aside.clone().or_else(|| d.ed.as_ref().map(|e| e.text.base().clone())) }; if let Some(t) = now { answer(d, &t.raw); }
     }
@@ -1168,7 +1176,7 @@ mod tests {
         }
         // Yes: the file has both.
         let mut d = open("a\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "foo\nbar\n", 99); put(&mut d, "a", "my "); assert!(d.save("a").is_none()); d.read("a", disk("a\nfoo\nother\nz\n"));
-        d.heard(&[FileCall { id: "1".into(), state: CallState::Done, view: None }], &|_| false); assert_eq!(raw(&d), "my a\nfoo\nbar\nz\n", "the file may not have been read since");
+        d.heard(&[FileCall { id: "1".into(), state: CallState::Done, view: None, held: false }], &|_| false); assert_eq!(raw(&d), "my a\nfoo\nbar\nz\n", "the file may not have been read since");
         answer(&mut d, "a\nfoo\nbar\nother\nz\n"); assert_eq!(state(&d), is("my a\nfoo\nbar\nother\nz\n", true, false)); assert!(d.docs["a"].live.is_empty() && d.save("a").is_some());
         // The file can't be shown any more, or the last run's text comes: what was put aside doesn't come back over it, and isn't lost.
         let start = || { let mut d = open("a\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "foo\nbar\n", 99); d.read("a", disk("a\nfoo\nother\nz\n")); assert!(d.docs["a"].aside.is_some()); d };
@@ -1181,7 +1189,7 @@ mod tests {
     #[test]
     fn a_text_counts_for_a_result_only_if_it_was_read_after_it() {
         // Written to its end, landed and read between two frames.
-        let call = |state, new: &str| FileCall { id: "1".into(), state, view: Some(Arc::new(crate::chat::LiveView { full: Some(Arc::new(("foo\n".into(), new.into()))), ..Default::default() })) };
+        let call = |state, new: &str| FileCall { id: "1".into(), state, view: Some(Arc::new(crate::chat::LiveView { full: Some(Arc::new(("foo\n".into(), new.into()))), ..Default::default() })), held: false };
         for how in [CallState::Open, CallState::Done] {
             let mut d = open("a\nfoo\nz\n"); part(&mut d, "1", "foo\n", "foo\nba"); d.news(vec![Got::Read("a".into(), disk("a\nfoo\nbar\nz\n"))], &[call(how, "foo\nbar\n")], &|_| false);
             assert_eq!(state(&d), is("a\nfoo\nbar\nz\n", false, false)); assert!(d.docs["a"].live.is_empty());
@@ -1201,7 +1209,7 @@ mod tests {
     /// What the review of that found: from its good result on Claude's code stays in the text until a text read after it is there, and a Ctrl+S waits.
     #[test]
     fn an_older_text_is_not_judged_by_a_later_result() {
-        let done = [FileCall { id: "1".into(), state: CallState::Done, view: None }];
+        let done = [FileCall { id: "1".into(), state: CallState::Done, view: None, held: false }];
         // A thread has the older text, and the newer one waits behind it.
         let mut d = slow("a\nfoo\nz\ny\n"); writes(&mut d, "1", "foo\n", "foo\nbar\n", 99); d.read("a", disk("a\nfoo\nz\nY\n")); assert!(d.docs["a"].working);
         d.heard(&done, &|_| false); answer(&mut d, "a\nfoo\nbar\nz\nY\n"); assert_eq!(d.docs["a"].todo.len(), 2);
@@ -1219,7 +1227,7 @@ mod tests {
     #[test]
     fn a_landed_call_waits_for_another_one() {
         let mut d = open("a\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "foo\n'bar'\n", 99); writes(&mut d, "2", "z\n", "y\nz\n", 99);
-        let c = |s| [("1", CallState::Done), ("2", s)].map(|(id, state)| FileCall { id: id.into(), state, view: None }); let now = "a\nfoo\n\"bar\"\nother\nz\n";
+        let c = |s| [("1", CallState::Done), ("2", s)].map(|(id, state)| FileCall { id: id.into(), state, view: None, held: false }); let now = "a\nfoo\n\"bar\"\nother\nz\n";
         d.heard(&c(CallState::Open), &|_| false); answer(&mut d, now); assert!(d.docs["a"].aside.is_some()); let was = raw(&d);
         for _ in 0..3 { later(&mut d, 20); d.heard(&c(CallState::Open), &|_| false); assert_eq!(raw(&d), was); }
         d.heard(&c(CallState::Failed), &|_| false); assert_eq!(state(&d), is(now, false, false)); assert!(d.docs["a"].live.is_empty() && d.docs["a"].aside.is_none());
@@ -1238,35 +1246,71 @@ mod tests {
             assert_eq!(raw(&d), format!("a\n}} else {{\nfoo\nif bar {{\n    return;\n}} else {{\n}}\n\nz\ny\n{far}")); assert_eq!(d.docs["a"].live.len(), 1);
         }
     }
+    /// The chats say of these open calls whether they wait for the user's OK.
+    fn asks(d: &mut Desk, all: &[(&str, bool)]) { let c: Vec<_> = all.iter().map(|(id, held)| FileCall { id: id.to_string(), state: CallState::Open, view: None, held: *held }).collect(); d.heard(&c, &|_| false); }
+    /// A call that waits for the user's OK isn't in the file: nothing is guessed then, and what somebody else writes shows at once, however much it looks
+    /// like Claude's.
+    #[test]
+    fn a_call_that_waits_for_the_ok_holds_nobody_elses_change_back() {
+        let (new, far) = ("foo\nconsole.log(\"starting server\")\nrun();\n", "a\nfoo\nz\ny\nconsole.log(\"starting server\")\n");
+        let start = || { let mut d = open("a\nfoo\nz\ny\n"); writes(&mut d, "1", "foo\n", new, 99); d };
+        let both = |now: &str| now.replacen("foo\n", new, 1);
+        let mut bad = vec![];
+        // Far away one of Claude's lines, all of them, or at Claude's place something else.
+        for now in [far, "a\nfoo\nz\ny\nconsole.log('starting server')\nrun();\n", "a\nfoo\nother\nz\ny\n"] {
+            let mut d = start(); asks(&mut d, &[("1", true)]); d.read("a", disk(now)); if raw(&d) != both(now) { bad.push(format!("held {now:?}")); }
+            // It was read, and put aside, before the question came.
+            let mut d = start(); asks(&mut d, &[("1", false)]); d.read("a", disk(now)); assert!(d.docs["a"].aside.is_some() && raw(&d) == both("a\nfoo\nz\ny\n"), "a call that runs may have written it");
+            asks(&mut d, &[("1", true)]); if raw(&d) != both(now) || d.docs["a"].aside.is_some() { bad.push(format!("asked later {now:?}")); }
+        }
+        // A second call that comes after the one that waits.
+        let mut d = open("a\nfoo\nz\ny\n"); writes(&mut d, "1", "a\n", "b\n", 99); writes(&mut d, "2", "foo\n", new, 99); asks(&mut d, &[("1", true), ("2", true)]); d.read("a", disk(far)); if raw(&d) != both(far).replacen("a\n", "b\n", 1) { bad.push("behind".into()); }
+        // Somebody wrote the very same: Claude's is still to come.
+        let mut d = start(); asks(&mut d, &[("1", true)]); d.read("a", disk(&both("a\nfoo\nz\ny\n"))); if d.docs["a"].live.len() != 1 { bad.push("the same".into()); }
+        assert!(bad.is_empty(), "{bad:#?}");
+        // The user's own text with it: Ctrl+S waits. Then a no, or a yes.
+        for yes in [false, true] {
+            let mut d = start(); put(&mut d, "a", "my "); assert!(d.save("a").is_none()); asks(&mut d, &[("1", true)]); d.read("a", disk(far)); assert_eq!(state(&d), is(&format!("my {}", both(far)), true, false)); assert!(d.docs["a"].again && d.save("a").is_none());
+            asks(&mut d, &[("1", false)]); let now = if yes { both(far) } else { far.to_string() }; if yes { d.read("a", disk(&now)); }
+            results(&mut d, &[("1", if yes { CallState::Done } else { CallState::Failed })]); assert_eq!(state(&d), is(&format!("my {now}"), true, false)); assert!(d.docs["a"].live.is_empty() && d.save("a").is_some());
+        }
+        // Its place is gone: the two can't be shown together, and Claude's code is what the user is asked about. It stays until the answer.
+        let mut d = start(); let was = raw(&d); asks(&mut d, &[("1", true)]); d.read("a", disk("a\nbar\nz\ny\n")); assert_eq!(raw(&d), was); assert!(d.docs["a"].aside.is_some()); results(&mut d, &[("1", CallState::Failed)]); assert_eq!(state(&d), is("a\nbar\nz\ny\n", false, false));
+    }
     /// Two calls, a formatter and somebody else, in any order, with the file read or not after each: a call that wasn't let through yet is never taken for
     /// landed, none of them shows twice, and at the end the text is the file's.
     #[test]
     fn calls_and_somebody_else_in_any_order_go_by_the_results() {
         let mut seed = 3u64; let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
-        let (mut kept, mut landed) = (0, 0);
-        for _ in 0..1500 {
+        let (mut kept, mut landed, mut shown_at_once) = (0, 0, 0);
+        for round in 0..3000 {
+            // In every other round Claude's calls wait for the user's OK until they are let through.
+            let ask = round % 2 == 1;
             let mut file: String = (0..8).map(|i| format!("l{i}\n")).collect(); let mut d = open(&file);
             let at = rnd(7); let lines = [at, (at + 1 + rnd(6)) % 8];
             let calls: Vec<(String, String)> = (0..2).map(|i| { let (old, new) = (format!("l{}\n", lines[i]), format!("n{i}('x')\n")); let all = [format!("{old}{new}"), format!("{new}{old}"), new][rnd(3)].clone(); (old, all) }).collect();
             for (i, id) in ["1", "2"].into_iter().enumerate() { writes(&mut d, id, &calls[i].0, &calls[i].1, 99); }
-            let mut said = [CallState::Open; 2]; let mut late = false;
+            let mut said = [CallState::Open; 2]; let mut late = false; if ask { asks(&mut d, &[("1", true), ("2", true)]); }
             for _ in 0..10 {
                 let i = rnd(2);
                 match rnd(4) {
                     0 => { let l = rnd(8); file = file.replace(&format!("l{l}\n"), &[format!("l{l}\nother\n"), format!("other {l}\n"), format!("other\nl{l}\n"), String::new()][rnd(4)]); }
                     1 if said[i] == CallState::Open => {
-                        let (before, mut seen) = (file.clone(), false);
+                        let (before, mut seen) = (file.clone(), false); if ask { let c = |k: usize| FileCall { id: ["1", "2"][k].into(), state: said[k], view: None, held: said[k] == CallState::Open && k != i }; d.heard(&[c(0), c(1)], &|_| false); }
                         said[i] = if rnd(4) > 0 && file.contains(&calls[i].0) { CallState::Done } else { CallState::Failed };
                         if said[i] == CallState::Done { let new = if rnd(2) == 0 { calls[i].1.replace('\'', "\"") } else { calls[i].1.clone() }; file = file.replacen(&calls[i].0, &new, 1); seen = rnd(2) == 0; if seen { d.read("a", disk(&file)); } landed += 1; }
                         if said[i] == CallState::Done && rnd(2) == 0 {
-                            d.heard(&[FileCall { id: ["1", "2"][i].into(), state: CallState::Done, view: None }, FileCall { id: ["2", "1"][i].into(), state: said[1 - i], view: None }], &|_| false);
+                            d.heard(&[FileCall { id: ["1", "2"][i].into(), state: CallState::Done, view: None, held: false }, FileCall { id: ["2", "1"][i].into(), state: said[1 - i], view: None, held: false }], &|_| false);
                             // A text from before the landing was still on its way; and the one asked for may take its time.
                             if !seen && rnd(2) == 0 { d.read("a", disk(&before)); } if rnd(3) > 0 { answer(&mut d, &file); late = false; } else { late = true; }
                         } else { late = false; d.read("a", disk(&file)); results(&mut d, &[("1", said[0]), ("2", said[1])]); }
                     }
                     _ => {}
                 }
-                if rnd(2) == 0 { d.read("a", disk(&file)); }
+                if rnd(2) == 0 {
+                    d.read("a", disk(&file));
+                    if ask && said == [CallState::Open; 2] && calls.iter().all(|c| file.contains(&c.0)) { shown_at_once += 1; assert_eq!(raw(&d), calls.iter().fold(file.clone(), |t, c| t.replacen(&c.0, &c.1, 1)), "held back:\n{file}"); }
+                }
                 for i in 0..2 {
                     let shown = raw(&d).matches(&format!("n{i}(")).count(); assert!(shown <= 1 || (late && said[i] == CallState::Done), "twice:\n{}\n{file}", raw(&d));
                     // (From its result on it stays, too: also while only older texts are there.)
@@ -1278,7 +1322,7 @@ mod tests {
             d.read("a", disk(&file)); results(&mut d, &[("1", said[0]), ("2", said[1])]);
             assert_eq!(state(&d), is(&file, false, false)); assert!(d.docs["a"].live.is_empty() && d.docs["a"].aside.is_none() && d.docs["a"].todo.is_empty());
         }
-        assert!(kept > 5000 && landed > 500, "{kept} {landed}");
+        assert!(kept > 10_000 && landed > 1000 && shown_at_once > 1000, "{kept} {landed} {shown_at_once}");
     }
     /// Read before anybody knows how the call ended, and not just as Claude wrote it: its code still doesn't show twice.
     #[test]
@@ -1336,7 +1380,7 @@ mod tests {
     /// What the chats say ends a call, not the clock.
     #[test]
     fn a_call_goes_by_its_result() {
-        let call = |id: &str, state, new: Option<&str>| FileCall { id: id.into(), state, view: new.map(|n| Arc::new(crate::chat::LiveView { full: Some(Arc::new(("two\n".into(), n.into()))), ..Default::default() })) };
+        let call = |id: &str, state, new: Option<&str>| FileCall { id: id.into(), state, view: new.map(|n| Arc::new(crate::chat::LiveView { full: Some(Arc::new(("two\n".into(), n.into()))), ..Default::default() })), held: false };
         let hear = |d: &mut Desk, c: &[FileCall], newest: bool| d.docs.get_mut("a").unwrap().heard(c, &|_| newest);
         let old = |d: &mut Desk, s: u64| for l in &mut d.docs.get_mut("a").unwrap().live { l.shut = Instant::now().checked_sub(Duration::from_secs(s)); };
         let start = || { let mut d = open("one\ntwo\n"); part(&mut d, "1", "two\n", "2"); d };
@@ -1516,7 +1560,7 @@ mod tests {
         let old = |d: &mut Desk| d.docs.get_mut(&k).unwrap().write("1", false, &("two\n".into(), "'2'\n".into()), 9, true); old(&mut d); assert_eq!(d.docs[&k].live.len(), 1);
         let sees = |d: &Desk| d.docs[&k].ed.as_ref().unwrap().text.raw();
         std::fs::write(&f, "// mine\r\nxone\r\n\"2\"\r\n").unwrap(); let held = hold_locked(&f);
-        d.heard(&[FileCall { id: "1".into(), state: CallState::Done, view: None }], &|_| false); for a in d.anew() { io.ask(a); } assert!(d.anew().is_empty(), "asked once");
+        d.heard(&[FileCall { id: "1".into(), state: CallState::Done, view: None, held: false }], &|_| false); for a in d.anew() { io.ask(a); } assert!(d.anew().is_empty(), "asked once");
         for _ in 0..8 { io.ask(Ask::Watch(vec![path.clone()])); std::thread::sleep(Duration::from_millis(100)); for g in io.take() { d.got(g); } assert!(sees(&d).contains("'2'")); }
         drop(held); wait(&mut d, &io, &|d| d.live.is_empty()); assert_eq!(sees(&d), "// mine\r\nxone\r\n\"2\"\r\n"); assert!(!d.docs[&k].unsaved()); let _ = std::fs::remove_dir_all(&dir);
     }

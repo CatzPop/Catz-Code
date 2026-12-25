@@ -51,7 +51,9 @@ pub struct LiveView {
 /// A call that writes a file, from its first letter on: the Code tab keeps it in the text until it is known how it ended. One message may hold several,
 /// and `live_tool` is only the newest.
 #[derive(Clone, Debug)]
-pub struct FileCall { pub id: String, pub state: CallState, /** All of it, once it is written to its end. */ pub view: Option<Arc<LiveView>> }
+pub struct FileCall { pub id: String, pub state: CallState, /** All of it, once it is written to its end. */ pub view: Option<Arc<LiveView>>,
+    /// Not run yet for sure: it waits for the user's OK, or its turn comes after a call that does (`Chat::hold_calls`).
+    pub held: bool }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallState { Open, Done, /** Its result said so, or there was none when the turn went on or ended. */ Failed }
 /// File calls kept per chat (the oldest go).
@@ -215,6 +217,8 @@ pub struct Chat {
     pub live_tool: Option<LiveTool>,
     /// The calls that write a file, oldest first, also those that are over.
     pub file_calls: Vec<FileCall>,
+    /// The ids of all calls of the message under way, in their order.
+    msg_calls: Vec<String>,
     /// Tool run times seen live: (tool_use id, input finished ms, result ms; 0 = still running). Not from replays (wrong clock), capped.
     pub tool_times: Vec<(String, f64, f64)>,
     /// Tokens of the turn under way (kept after it ends until the next one starts).
@@ -518,7 +522,7 @@ impl Chat {
         out: Option<Sender<Out>>, host_id: String, host_pid: u32) -> Chat {
         let window = model.as_deref().and_then(documented_window);
         let window_of = model.clone().unwrap_or_default();
-        Chat { window, window_of, window_next: None, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, file_calls: vec![], tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
+        Chat { window, window_of, window_next: None, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, file_calls: vec![], msg_calls: vec![], tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
             error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0, aside_images: vec![], pics: Default::default() }
     }
 
@@ -556,7 +560,14 @@ impl Chat {
     }
 
     /// No result comes any more for the file calls that have none.
-    fn end_calls(&mut self) { for c in self.file_calls.iter_mut().filter(|c| c.state == CallState::Open) { c.state = CallState::Failed; } }
+    fn end_calls(&mut self) { for c in self.file_calls.iter_mut().filter(|c| c.state == CallState::Open) { (c.state, c.held) = (CallState::Failed, false); } }
+    /// Which file calls can't have run yet. Claude Code runs the calls of a message that change something one after the other, so those behind one that waits
+    /// for an OK wait, too. (A subagent's prompt says nothing of them: its call isn't in the message.)
+    fn hold_calls(&mut self) {
+        let asked = |id: &String| self.pending.iter().any(|p| self.tool_ids.get(&p.request_id) == Some(id));
+        let wait = self.msg_calls.iter().position(asked).map_or(&[][..], |i| &self.msg_calls[i..]);
+        for c in &mut self.file_calls { c.held = c.state == CallState::Open && wait.contains(&c.id); }
+    }
     /// The turn is over: asides not answered yet never will be (a side call still running is ignored when it returns).
     fn drop_asides(&mut self) { self.aside_images.clear(); for a in self.asides.iter_mut().filter(|a| a.state != AsideState::Done) { a.state = AsideState::Done; } }
 
@@ -688,6 +699,7 @@ impl Chat {
         }
         self.pending.remove(idx);
         self.tool_ids.remove(request_id);
+        self.hold_calls();
         Ok(())
     }
 
@@ -764,15 +776,16 @@ impl Chat {
                 let e = &m["event"];
                 match vstr(e, "type") {
                     // Claude also starts turns on its own (background agents/tasks reporting back), not only when you send.
-                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; self.end_calls(); self.turn_tokens.message_start(&e["message"]["usage"]); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); self.window_streamed(md); } }
+                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; self.end_calls(); self.msg_calls.clear(); self.turn_tokens.message_start(&e["message"]["usage"]); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); self.window_streamed(md); } }
                     Some("message_delta") => { if let Some(o) = e["usage"]["output_tokens"].as_u64() { self.turn_tokens.msg_final = Some(o); } }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("text_delta") => { let t = vstr(&e["delta"], "text").unwrap_or(""); self.turn_tokens.msg_chars += t.chars().count() as u64; self.draft.push_str(t); }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("thinking_delta") => { self.turn_tokens.msg_chars += vstr(&e["delta"], "thinking").map_or(0, |t| t.chars().count() as u64); }
                     Some("content_block_start") if vstr(&e["content_block"], "type") == Some("tool_use") => {
                         let b = &e["content_block"];
+                        if let Some(id) = vstr(b, "id") { self.msg_calls.push(id.into()); }
                         if let (Some("Write" | "Edit"), Some(id)) = (vstr(b, "name"), vstr(b, "id")) {
                             if self.file_calls.len() >= FILE_CALLS { self.file_calls.remove(0); }
-                            self.file_calls.push(FileCall { id: id.into(), state: CallState::Open, view: None });
+                            self.file_calls.push(FileCall { id: id.into(), state: CallState::Open, view: None, held: false });
                         }
                         self.live_tool = Some(LiveTool { id: vstr(b, "id").unwrap_or("").into(), name: vstr(b, "name").unwrap_or("").into(), json: String::new(), started: now_ms(), written: None });
                     }
@@ -854,6 +867,7 @@ impl Chat {
             }
             _ => {}
         }
+        self.hold_calls();
         new_id
     }
 }
@@ -1782,6 +1796,30 @@ mod tests {
         c.on_message(&json!({ "type": "result", "is_error": false }), false); assert_eq!(c.file_calls[2].state, Failed, "stopped");
         write(&mut c, "t5", "Write", true); c.on_message(&ev(start), false); assert_eq!(c.file_calls[3].state, Failed, "the message was begun again");
         for i in 0..99 { write(&mut c, &format!("n{i}"), "Edit", true); } assert_eq!((c.file_calls.len(), c.file_calls.last().unwrap().id.as_str()), (FILE_CALLS, "n98"));
+    }
+
+    /// A call the user is asked about hasn't run, nor have those behind it in the message; a subagent's prompt, and one that names no call, says nothing.
+    #[test]
+    fn file_calls_are_held_while_the_user_is_asked() {
+        let ev = |e: Value| json!({ "type": "stream_event", "parent_tool_use_id": null, "event": e });
+        let start = |c: &mut Chat, calls: &[(&str, &str)]| {
+            c.on_message(&ev(json!({ "type": "message_start", "message": {} })), false);
+            for (id, name) in calls { c.on_message(&ev(json!({ "type": "content_block_start", "content_block": { "type": "tool_use", "id": id, "name": name } })), false); c.on_message(&ev(json!({ "type": "content_block_stop" })), false); }
+        };
+        let held = |c: &Chat| c.file_calls.iter().filter(|c| c.held).map(|c| c.id.clone()).collect::<Vec<_>>().join(" ");
+        let mut c = blank(); start(&mut c, &[("e1", "Edit"), ("b", "Bash"), ("e2", "Write"), ("e3", "Edit")]); assert_eq!(held(&c), "");
+        c.on_message(&ask("r0", Some("of-a-subagent")), false); c.on_message(&ask("r1", None), false); assert_eq!(held(&c), "");
+        c.on_message(&ask("r2", Some("e1")), false); assert_eq!(held(&c), "e1 e2 e3");
+        c.on_message(&json!({ "type": "control_cancel_request", "request_id": "r2" }), false); assert_eq!(held(&c), "");
+        // Another tool's prompt: the one before it is through.
+        c.on_message(&ask("r3", Some("b")), false); assert_eq!(held(&c), "e2 e3"); c.on_message(&result_for("b"), false); assert_eq!(held(&c), "");
+        c.on_message(&ask("r4", Some("e2")), false); assert_eq!(held(&c), "e2 e3");
+        // Still being written while the first one is asked about.
+        c.on_message(&ev(json!({ "type": "content_block_start", "content_block": { "type": "tool_use", "id": "e4", "name": "Edit" } })), false); assert_eq!(held(&c), "e2 e3 e4");
+        // The user says yes: from then on it may be in the file.
+        let (tx, _rx) = std::sync::mpsc::channel(); c.out = Some(tx); c.answer("r4", true, false, None).unwrap(); assert_eq!(held(&c), "");
+        c.on_message(&ask("r5", Some("e3")), false); assert_eq!(held(&c), "e3 e4"); c.on_message(&json!({ "type": "result", "is_error": false }), false); assert_eq!(held(&c), "");
+        start(&mut c, &[("e5", "Edit")]); c.on_message(&ask("r6", Some("e5")), false); assert_eq!(held(&c), "e5"); c.ended(false, ""); assert_eq!(held(&c), "");
     }
 
     #[test]
