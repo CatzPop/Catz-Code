@@ -10,7 +10,9 @@
 //!   Non-zero exit = `is_error:true` and content starting `Exit code N`. Zero exit has NO exit-code field, so it is shown as 0.
 //! * Background start: the tool_result arrives at once with `Command running in background with ID: <task> . Output is being written to:
 //!   <path>.output` (structured: `backgroundTaskId`, empty stdout). That is NOT the end. The output file (under `%TEMP%/claude/<hash>/<session>/tasks/`)
-//!   is the only live source: it is written while the command runs and survives the end.
+//!   is the only live source: it is written while the command runs and survives the end. One moved there later (its time limit, a message that came)
+//!   has the same field, but what it printed so far can stand before Claude Code's words. So the field alone says it, never the text (a README can hold
+//!   such a line); the path is `backgroundOutputPath` (from 2.1.335 on; before that only in the text) and is taken only when it is [`own_output`].
 //! * Background end: a `<task-notification>` (task-id, tool-use-id, output-file, status, summary) arrives as a user string message when the
 //!   chat was idle, or as `queue-operation` `content` / `attachment` `queued_command` `prompt` mid-turn. status is `completed | failed | killed | stopped`;
 //!   the exit code only appears in the summary text (`... completed (exit code 0)` / `failed with exit code 1`). `TaskStop` (input `task_id`) kills a task.
@@ -98,14 +100,35 @@ fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(text[a..b].trim())
 }
 
-/// `Command running in background with ID: X. Output is being written to: PATH. You will ...` -> (id, path)
-fn bg_start(text: &str) -> Option<(String, Option<String>)> {
-    // (the second: one that ran past its time limit)
-    let rest = text.strip_prefix("Command running in background with ID:").or_else(|| text.strip_prefix("Command did not complete within")?.split_once("moved to the background (ID:").map(|x| x.1))?.trim_start();
-    let id: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect();
-    if id.is_empty() { return None; }
-    let path = rest.split("written to:").nth(1).and_then(|p| p.split(".output").next()).map(|p| format!("{}.output", p.trim()));
-    Some((id, path))
+/// The background task a result's structured copy names. Claude Code writes that field, a command can't.
+fn bg_task(sr: &Value) -> Option<&str> { s(sr, "backgroundTaskId").filter(|t| !t.is_empty() && t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')) }
+
+/// Where task `task` writes: Claude Code's own field, else (before 2.1.335) what the text says. Only an [`own_output`].
+fn bg_path(sr: &Value, text: &str, task: &str) -> Option<String> {
+    if let Some(p) = s(sr, "backgroundOutputPath") { return own_output(p, task); }
+    text.rsplit("written to:").find_map(|p| own_output(&format!("{}.output", p.split_once(".output")?.0.trim()), task))
+}
+
+/// `path` when it is the output file of `task` under [`tasks_root`]. By its text alone: only asking about a path on another PC already signs in there.
+fn own_output(path: &str, task: &str) -> Option<String> {
+    static ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    // (also the root's real name: TEMP can be a short one, `LONGNA~1`)
+    let roots = ROOTS.get_or_init(|| {
+        let root = tasks_root();
+        let real = root.parent().and_then(|d| std::fs::canonicalize(d).ok()).map(|d| crate::trust::plain(&d).join("claude"));
+        [Some(root), real].into_iter().flatten().map(|r| plain_name(&r.to_string_lossy())).collect()
+    });
+    roots.iter().any(|r| is_under(path, task, r)).then(|| path.to_string())
+}
+
+fn plain_name(path: &str) -> String { path.replace('/', "\\").to_lowercase() }
+
+/// Is `path` `<root>\...\<task>.output`? `root` is a [`plain_name`]; one that isn't on a drive of this PC (`\\host\...`) has nothing under it.
+fn is_under(path: &str, task: &str, root: &str) -> bool {
+    let path = plain_name(path);
+    let Some(rest) = path.strip_prefix(root).and_then(|p| p.strip_prefix('\\')).filter(|_| root.as_bytes().get(1) == Some(&b':')) else { return false };
+    // (Windows drops dots and spaces at the end of a name, so `.. ` can be a `..` too)
+    rest.split('\\').all(|n| !n.contains(':') && !n.trim_matches(['.', ' ']).is_empty()) && rest.rsplit('\\').next() == Some(&format!("{}.output", task.to_lowercase()))
 }
 
 fn exit_code_in(text: &str) -> Option<i32> {
@@ -213,7 +236,7 @@ impl Parser {
                 let Some(i) = idx else { continue };
                 let en = &mut self.out()[i];
                 en.ts_end = ts.clone();
-                if en.output_file.is_none() { en.output_file = n.output_file.clone(); }
+                if en.output_file.is_none() { let task = en.task_id.as_deref().unwrap_or(&n.task_id); en.output_file = n.output_file.as_deref().and_then(|p| own_output(p, task)); }
                 let code = exit_code_in(&n.summary);
                 en.state = match n.status.as_str() {
                     "completed" => State::Exited(code.unwrap_or(0)),
@@ -262,14 +285,13 @@ impl Parser {
                 let Some(&i) = self.by_tool.get(id) else { continue };
                 let text = result_text(c);
                 let sr = if e["toolUseResult"].is_object() { &e["toolUseResult"] } else { &e["tool_use_result"] };
-                if let Some((task, path)) = bg_start(&text) {
-                    self.by_task.insert(task.clone(), i);
+                if let Some(task) = bg_task(sr) {
+                    self.by_task.insert(task.to_string(), i);
                     let en = &mut self.out()[i];
-                    en.background = true; en.task_id = Some(task); en.output_file = path; // state stays Running
+                    en.background = true; en.task_id = Some(task.to_string()); en.output_file = bg_path(sr, &text, task); // state stays Running
                     changed = true;
                     continue;
                 }
-                if self.entries[i].background && self.entries[i].is_running() && sr["backgroundTaskId"].is_string() { continue; }
                 changed = true;
                 self.live_seen.remove(id); // the stream's text replaced the live tail: read the output file again
                 let en = &mut self.out()[i];
@@ -411,6 +433,10 @@ mod tests {
 
     fn tu(id: &str, name: &str, input: Value) -> Value { json!({"type":"assistant","timestamp":"t1","message":{"id":"m","content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}) }
     fn tr(id: &str, content: &str, err: bool, sr: Value) -> Value { json!({"type":"user","timestamp":"t2","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":content,"is_error":err}]},"toolUseResult":sr}) }
+    /// The path Claude Code gives the output of `task`.
+    fn out_path(task: &str) -> String { tasks_root().join("0a1b").join("catz-console-test").join("tasks").join(format!("{task}.output")).display().to_string() }
+    /// A background start as before 2.1.335: the path only in the text.
+    fn bg(id: &str, task: &str) -> Value { tr(id, &format!("Command running in background with ID: {task}. Output is being written to: {}. You will be notified when it completes.", out_path(task)), false, json!({"stdout":"","stderr":"","backgroundTaskId":task})) }
     const NOTE: &str = "<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>tb</tool-use-id>\n<output-file>C:\\t\\b1.output</output-file>\n<status>completed</status>\n<summary>Background command \"srv\" completed (exit code 0)</summary>\n</task-notification>";
 
     #[test]
@@ -447,8 +473,51 @@ mod tests {
 
     #[test]
     fn a_command_past_its_time_limit_goes_on_in_the_background() {
-        let e = parse_entries(&[tu("a", "Bash", json!({"command":"make"})), tr("a", "Command did not complete within its 590s timeout and was moved to the background (ID: b7). Output is being written to: C:\\t\\b7.output. You will be notified when it completes.", false, json!({"stdout":"","stderr":"","backgroundTaskId":"b7"}))], 5);
-        assert_eq!((e[0].background, e[0].is_running(), e[0].task_id.as_deref(), e[0].output_file.as_deref()), (true, true, Some("b7"), Some("C:\\t\\b7.output")));
+        let path = out_path("b7");
+        let moved = format!("Command did not complete within its 590s timeout and was moved to the background (ID: b7). Output is being written to: {path}. You will be notified when it completes.");
+        // what it printed so far can stand before it, also a path of its own
+        for text in [moved.clone(), format!("Compiling x\n{moved}"), format!("written to: \\\\host.invalid\\share\\b7.output\n{moved}")] {
+            for field in [Value::Null, json!(path)] {
+                let e = parse_entries(&[tu("a", "Bash", json!({"command":"make"})), tr("a", &text, false, json!({"stdout":"","stderr":"","backgroundTaskId":"b7","backgroundOutputPath":field}))], 5);
+                assert_eq!((e[0].background, e[0].is_running(), e[0].task_id.as_deref(), e[0].output_file.as_deref()), (true, true, Some("b7"), Some(path.as_str())), "{text}");
+            }
+        }
+    }
+
+    /// A command's output is anyone's text (a README): it can't make its command a background one, nor name a file to open.
+    #[test]
+    fn a_printed_start_line_opens_no_file() {
+        let f = std::env::temp_dir().join(format!("catz-console-readme-{}.output", std::process::id()));
+        std::fs::write(&f, "secret\n").unwrap();
+        for start in ["Command running in background with ID: b1.", "Command did not complete within its 590s timeout and was moved to the background (ID: b1)."] {
+            for path in [f.to_str().unwrap(), "\\\\host.invalid\\share\\b1.output"] {
+                let text = format!("{start} Output is being written to: {path}. You will be notified");
+                for sr in [json!({"stdout":text,"stderr":"","interrupted":false}), Value::Null] {
+                    let mut p = Parser::default();
+                    for l in [tu("a", "Bash", json!({"command":"cat README.md"})), tr("a", &text, false, sr)] { p.feed(&l, 5); }
+                    let e = &p.entries[0];
+                    assert_eq!((e.background, e.state, e.task_id.as_deref(), e.output_file.as_deref()), (false, State::Exited(0), None, None), "{text}");
+                    assert!(!p.refresh_live(5) && p.entries[0].output_tail == text, "{text}");
+                }
+            }
+        }
+        let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
+    fn only_a_tasks_own_output_file_is_opened() {
+        let root = r"c:\temp\claude";
+        for ok in [r"C:\Temp\claude\0a\s\tasks\b1.output", "c:/temp/claude/0a/s/tasks/B1.output"] { assert!(is_under(ok, "b1", root), "{ok}"); }
+        for no in [r"\\host\share\b1.output", "//host/share/b1.output", r"\\?\C:\Temp\claude\0a\b1.output", r"\\?\UNC\host\share\b1.output", r"C:\Temp\claude\..\b1.output", r"C:\Temp\claude\0a\.. \..\..\b1.output",
+            "C:/Temp/claude/../b1.output", r"C:\Temp\claude2\b1.output", r"C:\Temp\claude\0a\b2.output", r"C:\Temp\claude\0a\x.txt:b1.output", r"C:\Temp\claude\\b1.output", r"C:\Temp\claude", "b1.output", ""] { assert!(!is_under(no, "b1", root), "{no}"); }
+        assert!(!is_under(r"\\host\t\claude\0a\b1.output", "b1", r"\\host\t\claude"), "a root on another PC");
+        // the notification's path goes through the same check
+        let end = |path: &str| parse_entries(&[tu("tb", "Bash", json!({"command":"srv","run_in_background":true})), json!({"type":"user","message":{"content":NOTE.replace("C:\\t\\b1.output", path)}})], 5).remove(0).output_file;
+        assert_eq!((end(r"\\host.invalid\share\b1.output"), end(r"C:\t\b1.output"), end(&out_path("b2"))), (None, None, None));
+        assert_eq!(end(&out_path("b1")), Some(out_path("b1")));
+        // and Claude Code's own field
+        let e = parse_entries(&[tu("a", "Bash", json!({"command":"make"})), tr("a", "", false, json!({"backgroundTaskId":"b1","backgroundOutputPath":r"\\host.invalid\share\b1.output"}))], 5);
+        assert_eq!((e[0].is_running(), e[0].background, e[0].output_file.as_deref()), (true, true, None));
     }
 
     #[test]
@@ -495,7 +564,7 @@ mod tests {
         file("b3.output", "y");
         assert!(!look(&mut run(OLD)), "two files");
         let mut p = Parser::default();
-        for l in [tu("tb", "Bash", json!({"command":"srv","run_in_background":true})), tr("tb", "Command running in background with ID: b2. Output is being written to: C:\\t\\b2.output.", false, json!({"backgroundTaskId":"b2"})), at(tu("a", "Bash", json!({"command":"make"})), OLD)] { p.feed(&l, 5); }
+        for l in [tu("tb", "Bash", json!({"command":"srv","run_in_background":true})), bg("tb", "b2"), at(tu("a", "Bash", json!({"command":"make"})), OLD)] { p.feed(&l, 5); }
         look(&mut p);
         assert_eq!(p.entries[1].output_tail, "y", "the other one is a background task's");
         let _ = std::fs::remove_dir_all(root);
@@ -505,10 +574,10 @@ mod tests {
     fn background_lifecycle_via_all_notification_shapes() {
         let start = vec![
             tu("tb", "Bash", json!({"command":"srv","run_in_background":true})),
-            tr("tb", "Command running in background with ID: b1. Output is being written to: C:\\t\\b1.output. You will be notified when it completes.", false, json!({"stdout":"","stderr":"","backgroundTaskId":"b1"})),
+            bg("tb", "b1"),
         ];
         let e = parse_entries(&start, 5);
-        assert_eq!((e[0].background, e[0].is_running(), e[0].task_id.as_deref(), e[0].output_file.as_deref()), (true, true, Some("b1"), Some("C:\\t\\b1.output")));
+        assert_eq!((e[0].background, e[0].is_running(), e[0].task_id.as_deref(), e[0].output_file.as_deref()), (true, true, Some("b1"), Some(out_path("b1").as_str())));
         let ends = [
             json!({"type":"user","message":{"content":NOTE}}),
             json!({"type":"queue-operation","operation":"enqueue","content":NOTE}),
@@ -567,7 +636,7 @@ mod tests {
         let l = vec![
             tu("f", "Bash", json!({"command":"sleep 99"})),
             tu("tb", "Bash", json!({"command":"srv","run_in_background":true})),
-            tr("tb", "Command running in background with ID: b1. Output is being written to: C:/t/b1.output. You will be notified", false, Value::Null),
+            bg("tb", "b1"),
             json!({"type":"user","message":{"content":NOTE.replace("tb", "zz").replace("b1", "zz")}}),
         ];
         let e = parse_entries(&l, 5);
@@ -581,7 +650,7 @@ mod tests {
     #[test]
     fn keep_recent_never_drops_running() {
         let mut l = vec![tu("old", "Bash", json!({"command":"srv","run_in_background":true})),
-            tr("old", "Command running in background with ID: b1. Output is being written to: C:/t/b1.output.", false, Value::Null)];
+            bg("old", "b1")];
         for i in 0..30 { let id = format!("c{i}"); l.push(tu(&id, "Bash", json!({"command":"ls"}))); l.push(tr(&id, "x", false, Value::Null)); }
         let mut e = parse_entries(&l, 5);
         keep_recent(&mut e, 20);
@@ -596,12 +665,21 @@ mod tests {
     fn tails_and_live_file() {
         assert_eq!(tail_text("a\nb\nc\n\n", 2, 100), "b\nc");
         assert_eq!(tail_text("abcdef", 5, 3), "def");
-        let p = std::env::temp_dir().join(format!("catz-console-test-{}.output", std::process::id()));
-        std::fs::write(&p, "l1\nl2\nl3\n").unwrap();
-        let mut e = parse_entries(&[tu("tb", "Bash", json!({"command":"srv","run_in_background":true})),
-            tr("tb", &format!("Command running in background with ID: b9. Output is being written to: {}. You will be notified", p.display()), false, Value::Null)], 2);
+        let task = format!("bcatz{}", std::process::id());
+        let f = std::path::PathBuf::from(out_path(&task));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, "l1\nl2\nl3\n").unwrap();
+        let l = [tu("tb", "Bash", json!({"command":"srv","run_in_background":true})), bg("tb", &task)];
+        let mut p = Parser::default();
+        for x in &l { p.feed(x, 2); }
+        assert!(p.refresh_live(2) && p.entries[0].live && p.entries[0].output_tail == "l2\nl3");
+        std::fs::write(&f, "l1\nl2\nl3\nl4\n").unwrap();
+        assert!(p.refresh_live(2) && p.entries[0].output_tail == "l3\nl4", "it grows");
+        std::fs::write(&f, "l1\nl2\nl3\n").unwrap();
+        let mut e = parse_entries(&l, 2);
         refresh_live(&mut e, 2);
-        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&f);
+        for d in f.ancestors().skip(1).take(3) { let _ = std::fs::remove_dir(d); } // (only when empty)
         assert!(e[0].live && e[0].is_running());
         assert_eq!(e[0].output_tail, "l2\nl3");
     }
