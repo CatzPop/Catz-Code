@@ -175,7 +175,7 @@ pub(super) fn judge_on() -> bool { !PASSIVE.load(Ordering::Relaxed) && cached(&J
 pub(super) fn reviewer_on_that_sends_nothing(home: &std::path::Path) {
     assert!(crate::util::home() == home && home.starts_with(std::env::temp_dir()) && !crate::anthropic::has_key());
     crate::anthropic::set_cap(0.0).unwrap();
-    crate::anthropic::save_key("sk-ant-made-up-key-for-a-test-0000").unwrap();
+    crate::anthropic::save_key("made-up-for-a-test").unwrap();
     assert!(crate::anthropic::cap_reached());
 }
 /// The switches are small files read on every state pass: one read every few seconds is enough.

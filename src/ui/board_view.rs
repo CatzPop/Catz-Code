@@ -240,8 +240,7 @@ impl Ui {
                 if writable && auto_on {
                     // Stuck while running by itself (a restart, a check paused): ready steps nobody started, checks that wait for you.
                     let stuck: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| state(*id) == T::Ready && !held.contains(id)).collect();
-                    let mut paused: Vec<u32> = auto.checks.get(&p.path).map(|m| m.iter().filter(|(_, c)| matches!(c.phase, crate::board::CheckPhase::Paused(_))).map(|(id, _)| *id).filter(|id| !merge(*id)).collect()).unwrap_or_default();
-                    paused.sort();
+                    let paused = paused_checks(snap, p);
                     if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: a step starts by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full or Windows is low on memory.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
                     if auto.pause.is_none() && auto.low_mem.is_none() && (!stuck.is_empty() || !paused.is_empty()) && button(ui, "Resume", Btn::Primary, true).on_hover_text("Starts every ready step that hasn't started now (the board starts them by itself within a minute, but not one whose start didn't take, whose old chat stopped, or that sits in a stage with a failed or to-check step) and runs paused checks again.").clicked() {
                         if !stuck.is_empty() { self.b.board_start_many(&p.path, stuck, mode.clone(), model.clone()); }
@@ -808,6 +807,13 @@ fn chat_to_follow(views: &[Sel], last: usize, cur: &str) -> Option<String> {
 
 /// A slim tinted line with a bar on its left edge in `col`: the board's notices (paused, one chat at a time, BOARD.md problem,
 /// clear / delete confirms) and the check box in a step's card.
+/// The paused checks that "Resume" runs again: not a step that passed and only waits for its merge.
+fn paused_checks(snap: &Snapshot, p: &Project) -> Vec<u32> {
+    let mut out: Vec<u32> = snap.board_auto.checks.get(&p.path).into_iter().flatten().filter(|(id, c)| matches!(c.phase, crate::board::CheckPhase::Paused(_)) && !super::board_kanban::merge_waits(snap, p, **id)).map(|(id, _)| *id).collect();
+    out.sort();
+    out
+}
+
 /// A step whose merge waits (`board::merge_waits`), here and on the phone.
 pub const MERGE_SAYS: &str = "Passed, its merge waits for git";
 /// Why a board's checks don't begin (`BoardAuto::trust_waits`).
@@ -1253,6 +1259,7 @@ mod tests {
             assert_eq!((c["say"].as_str(), c["tone"].as_str(), c["edge"].as_str(), c["sect"].as_str()), (Some(super::MERGE_SAYS), Some("busy"), Some("busy"), Some("now")), "{id}");
         }
         let you = |snap: &crate::backend::Snapshot| super::super::board_nav::end_of(snap, &p.path, &snap.boards[&p.path], &|id| [1002, 2001].contains(&id));
+        assert_eq!(super::paused_checks(&snap, &p), [1006], "Resume leaves them alone");
         assert!(!matches!(you(&snap), super::super::board_nav::End::You(_)));
         // Its `Worktree:` line taken out: a chat may take it over, so it is the user's turn again.
         let mut b = (*snap.boards[&p.path]).clone();
