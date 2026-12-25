@@ -63,7 +63,7 @@ fn parse_line(line: &str) -> Option<(String, f64, Option<String>)> {
     let mut text = String::new();
     if let Some(s) = c.as_str() { text.push_str(s); }
     else if let Some(a) = c.as_array() {
-        for b in a { if vstr(b, "type") == Some("text") { if let Some(s) = vstr(b, "text") { if !text.is_empty() { text.push(' '); } text.push_str(s); } } }
+        for b in a { if vstr(b, "type") == Some("text") { if let Some(s) = vstr(b, "text").filter(|s| !s.starts_with("<system-reminder>")) { if !text.is_empty() { text.push(' '); } text.push_str(s); } } }
     }
     if text.trim().is_empty() { return None; }
     let ts = vstr(&e, "timestamp").and_then(parse_iso).unwrap_or(0.0);

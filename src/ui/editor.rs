@@ -930,6 +930,13 @@ fn swapped(a: &[u32], b: &[u32], mine: &[(Range<usize>, Range<usize>)], at: &Ran
     let to = |x: &(Range<usize>, Range<usize>), y: &(Range<usize>, Range<usize>)| a[x.0.clone()].iter().any(|l| b[y.1.clone()].contains(l));
     mine.iter().filter(|m| m.0.end == at.start).any(|up| mine.iter().filter(|m| m.0.start == at.end).any(|down| to(up, down) || to(down, up)))
 }
+/// `hunks` of two texts whose lines end with `\n` (what is behind the last one counts as a line).
+pub fn line_hunks(a: &str, b: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut ids = HashMap::new();
+    let mut n = |s| { let mut v = vec![]; for l in str::split(s, '\n') { let next = ids.len() as u32; v.push(*ids.entry(l).or_insert(next)); } v };
+    let (x, y) = (n(a), n(b));
+    hunks(&x, &y)
+}
 /// Which lines of `a` became which of `b`: lines that occur once in both hold the rest in place (as `git diff --patience` does it).
 fn hunks(a: &[u32], b: &[u32]) -> Vec<(Range<usize>, Range<usize>)> {
     let (mut out, mut todo) = (vec![], vec![(0..a.len(), 0..b.len())]);

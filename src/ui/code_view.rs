@@ -40,7 +40,7 @@ struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, no
     /// One of the calls is `held` since just now, or no more: what was put aside is looked at again.
     look: bool,
     /// The text on its way to the disk, and whether Ctrl+S came again meanwhile.
-    saving: Option<Arc<Disk>>, again: bool, err: Option<String>, /** Like `err`, but it stays until it is clicked away. */ told: Option<String>, seen: Option<Instant>,
+    saving: Option<Arc<Disk>>, /** What the file held when that was sent off. */ wrote_over: Option<Arc<Disk>>, again: bool, err: Option<String>, /** Like `err`, but it stays until it is clicked away. */ told: Option<String>, seen: Option<Instant>,
     /// What is still to be done with the file, in order. The first one waits while a thread is `working` on what it needs; `ready` = what came back.
     todo: VecDeque<Todo>, working: bool, ready: Vec<Ready>, /** How often a thread was started for the first one. */ tries: u8 }
 /// A call that isn't in the file yet, but in the text: `new` takes the place of `old` (a Write: of the whole file), as far as `put` bytes of it.
@@ -313,6 +313,8 @@ impl Doc {
 struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tree_asked: HashMap<String, Instant>, sent: Vec<String>, asked: Option<Instant>, /** What was written down last, and when it may be again. */ wrote: (Vec<(String, u64, Option<u64>)>, Option<Instant>),
     /// What the threads have done, by file, and whom they wake.
     out: Arc<Mutex<Vec<(String, Vec<Ready>)>>>, wake: Option<egui::Context>,
+    /// Files the user saved: the text before, and the one after (`Backend::user_saved`).
+    saves: Vec<(String, Arc<Disk>, Arc<Disk>)>,
     /// Tests: a thread for the smallest text, too.
     always: bool }
 
@@ -332,7 +334,7 @@ impl Desk {
                 // (Read before the save was done: it says nothing about the file as it is now.)
                 if matches!(s, Saved::Done(_) | Saved::Left(..)) { d.todo.retain(|t| matches!(t, Todo::Late(_))); d.tries = 0; }
                 match s {
-                    Saved::Done(hash) | Saved::Left(hash, _) => if let (Some(s), Some(e)) = (sent, &mut d.ed) { e.text.saved(Arc::new(Disk { hash, ..(*s).clone() })); (d.there, d.clash, d.err) = (true, None, left); },
+                    Saved::Done(hash) | Saved::Left(hash, _) => if let (Some(s), Some(e)) = (sent, &mut d.ed) { let new = Arc::new(Disk { hash, ..(*s).clone() }); self.saves.push((d.path.clone(), std::mem::replace(&mut d.wrote_over, None).unwrap_or_else(|| e.text.base().clone()), new.clone())); e.text.saved(new); (d.there, d.clash, d.err) = (true, None, left); },
                     Saved::Clash(r) => { d.again = false; if let Read::Busy(e) = &r { d.err = Some(format!("Not saved: {e}")); }
                         let news = matches!(r, Read::Text(_));
                         self.read(&k, r);
@@ -495,7 +497,7 @@ impl Desk {
         if d.saving.is_some() || (!d.live.is_empty() && d.unsaved()) { (d.again, d.err) = (true, None); return None; }
         let (base, e) = (d.base(), d.ed.as_ref().filter(|e| e.text.dirty())?);
         let s = Arc::new(Disk { hash: 0, raw: e.text.raw(), enc: e.text.base().enc });
-        (d.saving, d.again, d.err) = (Some(s.clone()), false, None);
+        (d.saving, d.wrote_over, d.again, d.err) = (Some(s.clone()), Some(e.text.base().clone()), false, None);
         Some(Ask::Save { path: d.path.clone(), base, raw: s.raw.clone(), enc: s.enc })
     }
     fn unsaved_sig(&self) -> Vec<(String, u64, Option<u64>)> { let mut v: Vec<_> = self.docs.iter().filter(|(_, d)| d.unsaved()).map(|(k, d)| (k.clone(), d.ed.as_ref().map_or(0, |e| e.text.version), d.kept.as_ref().map_or(d.base(), |k| k.base))).collect(); v.sort(); v }
@@ -632,6 +634,7 @@ impl CodeUi {
             if clean { desk.theirs(&k, false); } // (typed back to what it was: nothing of the user's is left to pick)
             if desk.docs[&k].again && desk.docs[&k].saving.is_none() && desk.docs[&k].live.is_empty() && desk.docs[&k].todo.is_empty() { if let Some(a) = desk.save(&k) { files.ask(a); } else { desk.docs.get_mut(&k).unwrap().again = false; } }
         }
+        for (path, old, new) in std::mem::take(&mut desk.saves) { b.user_saved(path, old, new); }
         for a in desk.anew() { files.ask(a); }
         let mut want: Vec<String> = desk.docs.values().filter(|d| !d.live.is_empty() || d.seen.is_some_and(|t| t.elapsed() < Duration::from_millis(2500))).map(|d| d.path.clone()).collect();
         want.sort();
@@ -1014,6 +1017,9 @@ mod tests {
         d.read("a", disk("two\n")); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("two\n", false), "nothing typed: it follows the disk");
         typed(&mut d, "mine "); d.read("a", disk("claude\n"));
         assert_eq!(raw(&d), "mine two\n"); assert_eq!(d.docs["a"].clash.as_ref().unwrap().ed.text.raw(), "claude\n"); assert!(d.save("a").is_none(), "Ctrl+S waits for the choice");
+        // What Claude's next message says the user changed: against what the file held right before, so none of Claude's lines.
+        { let mut d = open("one\ntwo\nthree\n"); typed(&mut d, "my "); assert!(d.save("a").is_some()); d.read("a", disk("one\ntwo\n3\n")); d.got(Got::Saved("a".into(), Saved::Clash(disk("one\ntwo\n3\n")))); assert!(d.saves.is_empty()); assert!(d.save("a").is_some()); d.got(Got::Saved("a".into(), Saved::Done(5)));
+          let s = d.saves.pop().unwrap(); assert_eq!((s.0.as_str(), s.1.raw.as_str(), s.2.raw.as_str(), s.2.hash, d.saves.len()), ("a", "one\ntwo\n3\n", "my one\ntwo\n3\n", 5, 0)); }
         // Keep mine: saved over what is there now.
         d.keep("a"); let Read::Text(t) = disk("claude\n") else { panic!() };
         assert!(matches!(d.save("a"), Some(Ask::Save { base, raw, .. }) if base == Some(t.hash) && raw == "mine two\n"));

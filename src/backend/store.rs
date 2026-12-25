@@ -488,6 +488,9 @@ impl Backend {
                 for (id, n) in Extras::from_json(v).known { x.known.entry(id).or_insert(n); }
                 set_unread(&notes_file(), false);
             }),
+            (my_edits::my_edits_file(), |b, v| {
+                b.with_my_edits(|m| { m.merge_under(my_edits::MyEdits::from_json(v), &renamed_ids(&b.phone_remap.lock().unwrap())); set_unread(&my_edits::my_edits_file(), false); });
+            }),
             (kept_file(), |b, v| {
                 { let _g = KEPT_SAVE.lock().unwrap(); b.kept.lock().unwrap().merge_under(KeptChats::from_json(v)); set_unread(&kept_file(), false); }
                 b.save_kept();

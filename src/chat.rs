@@ -572,6 +572,9 @@ impl Chat {
     /// The file calls of a chat that said these lines.
     #[cfg(test)]
     pub fn calls_after(lines: &[Value]) -> Vec<FileCall> { let mut c = tests::blank(); for l in lines { c.on_message(l, false); } c.file_calls }
+    /// A chat in the middle of a turn (or idle), with no process behind it.
+    #[cfg(test)]
+    pub fn for_test(id: &str, busy: bool) -> ChatRef { let mut c = tests::blank(); (c.session_id, c.busy) = (id.into(), busy); Arc::new(Mutex::new(c)) }
     /// The turn is over: asides not answered yet never will be (a side call still running is ignored when it returns).
     fn drop_asides(&mut self) { self.aside_images.clear(); for a in self.asides.iter_mut().filter(|a| a.state != AsideState::Done) { a.state = AsideState::Done; } }
 

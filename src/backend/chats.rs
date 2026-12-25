@@ -16,7 +16,7 @@ fn unsent_draft(u: &Unsent) -> (String, Vec<crate::attach::Image>, usize) {
     let (mut texts, mut images, mut lost) = (vec![], vec![], 0);
     for m in u.sending.iter().chain(&u.queue) {
         if let Some(t) = m.as_str() { texts.push(t); }
-        for b in m.as_array().into_iter().flatten() {
+        for b in m.as_array().into_iter().flatten().filter(|b| my_edits::note_of(b).is_none()) {
             match vstr(b, "type") {
                 Some("text") => texts.push(vstr(b, "text").unwrap_or("")),
                 Some("image") => match vstr(&b["source"], "data").and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()).and_then(|d| crate::attach::from_bytes(&d, "image").ok()) { Some(i) => images.push(i), None => lost += 1 },
@@ -795,6 +795,7 @@ impl Backend {
         let (text, images, lost) = unsent_draft(u);
         let name = vstr(&chat_meta(&u.session_id), "name").map(|n| clip(n, 40)).unwrap_or_else(|| if u.session_id == "new" { "New chat" } else { "A chat" }.into());
         if self.quitting.load(Ordering::Relaxed) { return false; }
+        self.give_back(&u.session_id, my_edits::given_back(u.sending.iter().chain(&u.queue)));
         self.failed_sends.lock().unwrap().push((u.session_id.clone(), text, images));
         self.toast(unsent_note(&name, u, lost), true);
         true
@@ -883,6 +884,7 @@ impl Backend {
         { let mut p = self.pics.lock().unwrap(); if let Some(v) = p.remove(old) { p.insert(new.to_string(), v); } }
         let was_selected = { let mut sel = self.selected.lock().unwrap(); let hit = sel.iter().any(|x| x == old); for x in sel.iter_mut() { if x == old { *x = new.to_string(); } } hit };
         if was_selected { self.select_queue.lock().unwrap().push(new.to_string()); }
+        self.with_my_edits(|m| m.rename(old, new));
         self.links.lock().unwrap().rename_chat(old, new);
         { let mut t = self.link_told.lock().unwrap(); *t = t.drain().map(|(a, b)| (if a == old { new.to_string() } else { a }, if b == old { new.to_string() } else { b })).collect(); }
         { let mut p = self.plans.lock().unwrap(); if p.projects.values().flat_map(|m| m.values()).flatten().any(|x| x.chat.as_deref() == Some(old)) { Arc::make_mut(&mut p).rename_chat(old, new); } }
@@ -1015,9 +1017,12 @@ impl Backend {
                 let n = if text.is_empty() { if images.len() > 1 { format!("{} images", images.len()) } else { "Image".into() } } else { clip(text, 48) };
                 g.name = Some(n.clone()); Some(n)
             } else { None };
-            let content = crate::attach::content(&format!("{note}{text}"), images);
+            // What the user changed in this chat's files. (Not with a command, which has to stand alone: the next message takes it.)
+            let mine = if text.starts_with('/') { vec![] } else { self.with_my_edits(|m| m.take(&[session_id.unwrap_or(""), &g.session_id])) };
+            let content = my_edits::with_note(crate::attach::content(&format!("{note}{text}"), images), &mine);
             g.note_pics(&content, images.iter().map(crate::attach::Image::small).collect());
-            let injected = if aside { g.inject(content, text)? } else { g.send(content)?; false };
+            let sent = if aside { g.inject(content, text) } else { g.send(content).map(|_| false) };
+            let injected = match sent { Ok(i) => i, Err(e) => { self.give_back(&g.session_id, mine); return Err(e); } };
             // Queue a new chat for selection under its lock: a remap swaps the id under this lock too,
             // so either we read the new id or on_remap rewrites our queued old one.
             if session_id.is_none() && select { self.select_queue.lock().unwrap().push(g.session_id.clone()); }
@@ -1045,17 +1050,14 @@ impl Backend {
 
     pub fn chat_interrupt(&self, id: &str) {
         if self.demo_chat(id) { return; }
-        if let Some(c) = self.chats.get(id) { c.lock().unwrap().interrupt(); self.toast("Stopping…", false); }
+        if let Some(c) = self.chats.get(id) { self.stop_turn(&c, false); self.toast("Stopping…", false); }
     }
 
     /// `/now`: stop the current turn and send this message next (the interrupted turn's result releases it).
     /// Not busy: same as a normal send.
     pub fn chat_send_now_interrupting(&self, id: &str, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, draft_key: &str) {
         if self.demo_chat(id) { return; }
-        if let Some(c) = self.chats.get(id) {
-            let mut g = c.lock().unwrap();
-            if g.alive && g.busy { g.interrupt(); }
-        }
+        if let Some(c) = self.chats.get(id) { self.stop_turn(&c, true); }
         // Queued, not sent into the turn being stopped: the interrupted turn's result releases it, with no side reply.
         self.chat_queue(id, text, images, cwd, draft_key);
     }
@@ -1066,8 +1068,7 @@ impl Backend {
     pub fn chat_interrupt_all(&self) {
         let mut n = 0;
         for c in self.chats.all() {
-            let mut g = c.lock().unwrap();
-            if g.busy { g.interrupt(); n += 1; }
+            if self.stop_turn(&c, true) { n += 1; }
         }
         self.toast(if n == 0 { "No chat is working".to_string() } else { format!("Pausing {n} chat{}…", if n == 1 { "" } else { "s" }) }, false);
         self.poke();
@@ -1099,6 +1100,7 @@ impl Backend {
             self.chat_stop(id);
         }
         { let mut k = self.kept.lock().unwrap(); for id in &ids { k.kept.remove(*id); k.deleted.insert(id.to_string(), now_ms()); } }
+        self.with_my_edits(|m| m.take(&ids.iter().copied().collect::<Vec<_>>()));
         let peers: Vec<(String, String)> = self.links.lock().unwrap().links.iter().filter(|l| ids.contains(l.a.as_str()) || ids.contains(l.b.as_str())).map(|l| (l.a.clone(), l.b.clone())).collect();
         // File IO (kept list, links) off the UI thread.
         self.job(move |b| { b.save_kept(); for (x, y) in peers { b.link_remove(&x, &y); } });

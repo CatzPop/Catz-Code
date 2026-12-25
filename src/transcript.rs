@@ -1128,6 +1128,21 @@ mod tests {
         assert_eq!(merged_sends(&serde_json::json!({ "uuid": "z", "message": { "content": [say("hi")] } })), None);
     }
 
+    /// The note on what the user changed by hand (`backend/my_edits.rs`) goes in front of a message: no feed, count or prompt list has it.
+    #[test]
+    fn a_note_in_front_of_a_message_is_not_the_users_words() {
+        let f = std::env::temp_dir().join(format!("catz-note-block-{}.jsonl", crate::util::new_uuid()));
+        let note = serde_json::json!({ "type": "text", "text": "<system-reminder>\nThe user changed a.rs\n</system-reminder>" });
+        let line = |c: Vec<Value>| serde_json::json!({ "type": "user", "uuid": "u", "message": { "role": "user", "content": c } }).to_string();
+        fs::write(&f, format!("{}\n{}\n", line(vec![note.clone(), serde_json::json!({ "type": "text", "text": "go on" })]), line(vec![note, serde_json::json!({ "type": "image" }), serde_json::json!({ "type": "text", "text": "look" })]))).unwrap();
+        let s = summarize_file(&f, 400, 6000, 1.0);
+        assert_eq!(s.feed.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["go on", "[image attached]\n\nlook"]);
+        assert_eq!(s.last_user_prompt.as_deref(), Some("look"));
+        let p = Transcripts::default().prompts(&f);
+        assert_eq!((p.count, p.first), (2, vec!["go on".to_string(), "look".to_string()]));
+        let _ = fs::remove_file(&f);
+    }
+
     #[test]
     fn a_turn_that_was_cut_off_is_told_from_a_finished_one() {
         let user = |t: &str| format!(r#"{{"type":"user","message":{{"role":"user","content":"{t}"}}}}"#);

@@ -18,6 +18,7 @@ mod chats;
 pub mod files;
 mod gitops;
 mod misc;
+mod my_edits;
 mod state;
 mod store;
 mod terms;
@@ -635,6 +636,8 @@ pub struct Backend {
     /// Opens, watches and saves the Code tab's files, on threads of its own; and the unsaved texts of the last run, until the tab takes them.
     pub files: Arc<files::Files>,
     pub unsaved_code: Mutex<Option<Value>>,
+    /// What the user changed in the chats' files, until each chat's next message takes it along. Locked after a chat, never before one.
+    my_edits: Mutex<my_edits::MyEdits>,
     /// Runs first when the app ends: the Code tab writes down what was typed last.
     pub at_quit: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Touched files per chat, refreshed by their own thread; (hash of what changed, changes).
@@ -714,6 +717,7 @@ impl Backend {
             feed_lock: Mutex::new(()),
             files: Arc::new(files::Files::start(repaint.clone())),
             unsaved_code: Mutex::new((!passive).then(|| saved(files::unsaved_file())).filter(|_| !is_unread(&files::unsaved_file()))),
+            my_edits: Mutex::new(my_edits::MyEdits::from_json(&saved(my_edits::my_edits_file()))),
             at_quit: Mutex::new(None),
             repaint,
             last_levels: Mutex::new(HashMap::new()),
@@ -1028,7 +1032,7 @@ impl Backend {
 
     /// Stop the current turn from the phone.
     pub fn phone_interrupt(&self, id: &str) -> bool {
-        match self.chats.get(id) { Some(c) => { c.lock().unwrap().interrupt(); self.poke(); true } None => false }
+        match self.chats.get(id) { Some(c) => { self.stop_turn(&c, false); self.poke(); true } None => false }
     }
 
     fn topic_edit(&self, f: impl FnOnce(&mut crate::topics::Topics) -> Result<Option<crate::topics::Remap>, String> + Send + 'static, project: &str) {
