@@ -724,7 +724,8 @@ pub fn fetch(dir: &str, silent: bool) -> Result<(), String> {
     let mut c = git(dir, silent);
     c.args(NO_CLEAN_UP).args(["fetch", "--quiet", "--no-recurse-submodules"]);
     c.env_remove(NO_LAZY_FETCH.0); // it talks to the remote anyway, and in a partial clone it may need an object from there
-    run(c, 90).map(|_| ())
+    // (One that may sign in can open the user's browser.)
+    if silent { run(c, 90) } else { run_by(c, |c| crate::util::run_own(c, None, limit(90))) }.map(|_| ())
 }
 
 /// How closely `entries` (from `Status.files`) name this path, as git prints it: the length of the entry that is it, or of the nearest folder

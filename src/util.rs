@@ -507,39 +507,53 @@ pub fn claude_cmd_with_key(key: Option<&str>) -> std::process::Command {
     c
 }
 
-/// Kill-on-close job object: children we start die with the app instead of lingering.
+/// Kill-on-close job object: children we start die with the app instead of lingering, and so does all they start: nothing can leave it. Not for a
+/// command that may open the user's browser: `run_own`.
 #[cfg(windows)]
 pub fn adopt_child(child: &std::process::Child) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::JobObjects::*;
-    static JOB: OnceLock<usize> = OnceLock::new();
-    let job = *JOB.get_or_init(|| unsafe {
-        let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if j.is_null() { return 0; }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
-        j as usize
-    });
-    if job != 0 { unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _); } }
+    static JOB: OnceLock<Option<Family>> = OnceLock::new();
+    if let Some(job) = JOB.get_or_init(|| { let j = Family::empty()?; j.end_with_app(true); Some(j) }) { job.take_in(child); }
 }
 
 /// A child and all it starts, also what lost its parent by then (`taskkill /T` can't find that). Doesn't end them by itself: `end` does.
 #[cfg(windows)]
 pub struct Family(windows_sys::Win32::Foundation::HANDLE);
+// (A job's handle belongs to no thread.)
+#[cfg(windows)] unsafe impl Send for Family {}
+#[cfg(windows)] unsafe impl Sync for Family {}
 #[cfg(windows)]
 impl Family {
     /// Right after the start (and after `adopt_child`: this job goes inside that one): what it has started before that isn't in it.
-    pub fn of(child: &std::process::Child) -> Option<Self> {
+    pub fn of(child: &std::process::Child) -> Option<Self> { let f = Self::empty()?; f.take_in(child).then_some(f) }
+    fn empty() -> Option<Self> {
+        let j = unsafe { windows_sys::Win32::System::JobObjects::CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        (!j.is_null()).then_some(Family(j))
+    }
+    fn take_in(&self, child: &std::process::Child) -> bool {
         use std::os::windows::io::AsRawHandle;
+        unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.0, child.as_raw_handle() as _) != 0 }
+    }
+    /// Whether Windows ends them all, at once and in no order, when this is dropped or the app is gone, also by a crash. It can be changed while they run.
+    fn end_with_app(&self, on: bool) -> bool {
         use windows_sys::Win32::System::JobObjects::*;
         unsafe {
-            let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if j.is_null() { return None; }
-            let f = Family(j);
-            (AssignProcessToJobObject(j, child.as_raw_handle() as _) != 0).then_some(f)
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            if on { info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; }
+            SetInformationJobObject(self.0, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32) != 0
         }
     }
+    /// The command is over: what it left running goes with the app, but not when the user's browser is there. That one is on its own then, with all else
+    /// that was left: what the user started from it can't be told from what a hook left behind. (By its program alone, not by a window: Edge stays without
+    /// one, and opens the next in the same process.)
+    fn leave(self, web: Option<&Browser>) {
+        if self.alive() == Some(0) || self.let_go(web) { return; }
+        // (Asked again when the app quits: a sign-in that nobody waits for any more can still open it.)
+        let mut left = LEFT.lock().unwrap();
+        left.retain(|f| f.alive() != Some(0));
+        left.push(self);
+    }
+    /// Whether the browser is there (or Windows doesn't say): then none of them ends with the app any more.
+    fn let_go(&self, web: Option<&Browser>) -> bool { self.members(web).is_none_or(|v| v.iter().any(|m| m.web)) && self.end_with_app(false) }
     /// How many of them run. None = Windows doesn't say.
     fn alive(&self) -> Option<u32> {
         use windows_sys::Win32::System::JobObjects::*;
@@ -776,6 +790,10 @@ pub fn wait_at_most(child: &mut std::process::Child, most: std::time::Duration) 
 }
 /// How long a killed process gets to be gone before nobody waits for it any more.
 pub const GONE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+fn users_browser() -> Option<Browser<'static>> {
+    #[cfg(test)] if let Some(exe) = tests_pipe::WEB.get() { return Some(Browser { exe: exe.clone(), shown: &|| None, grace: std::time::Duration::ZERO }); }
+    browser().map(|exe| Browser { exe, shown: &shown, grace: BROWSER_WAIT })
+}
 /// How long a browser gets to open its window (`Browser::grace`). Shorter than `GONE_WAIT`: a stop waits for that.
 const BROWSER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -889,22 +907,67 @@ pub const NOT_STOPPED: &[u8] = b"not stopped";
 
 /// Run a command for as long as it takes, or until `stop` is asked: then it ends with all it started, from the top down
 /// (`Family::end_from_the_top`), but for the user's browser: a sign-in opened it, and by now it can have tabs of the user's. Returns what `run_timeout` does.
-pub fn run_stoppable(mut cmd: std::process::Command, stop: &Stop) -> Option<(bool, Vec<u8>, Vec<u8>)> {
+pub fn run_stoppable(cmd: std::process::Command, stop: &Stop) -> Option<(bool, Vec<u8>, Vec<u8>)> { run_own(cmd, Some(stop), NO_LIMIT) }
+
+/// `run_timeout` for a command that may open the user's browser for a sign-in, one that `stop` can end too: the browser outlives the app.
+/// All it starts is in a job of its own. When the app quits it ends as `stop` ends it (`quit_commands`), and only then, or when it is over, the job lets the browser
+/// go. Until then the job still ends all with the app: after a crash nobody else could, and a hook that writes to an app that is gone is cut off, after which
+/// git pushes unchecked. So a crash during the push of a sign-in takes the browser along, which can bring its tabs back.
+pub fn run_own(mut cmd: std::process::Command, stop: Option<&Stop>, secs: u64) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     use std::os::windows::process::CommandExt;
+    use std::time::{Duration, Instant};
     const CREATE_SUSPENDED: u32 = 4;
+    let mut counted = Some(Counted::new());
+    if quit_by().is_some() { return Some((false, vec![], STOPPED.to_vec())); }
     cmd.stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     piped(&mut cmd);
     let child = cmd.spawn().ok()?;
-    adopt_child(&child);
     // (It stands still until it is in there: the git in the PATH starts the real one at once.)
-    let family = Family::of(&child);
-    if family.is_some() { *stop.0.lock().unwrap() = StopAt::Runs(std::time::Instant::now()); }
+    let mut family = Family::empty().filter(|f| f.end_with_app(true) && f.take_in(&child));
+    if family.is_none() { adopt_child(&child); }
+    if let (Some(s), Some(_)) = (stop, &family) { *s.0.lock().unwrap() = StopAt::Runs(Instant::now()); }
     crate::chathost::resume_process(&child);
-    let web = || browser().map(|exe| Browser { exe, shown: &shown, grace: BROWSER_WAIT });
-    let r = answer(child, || stop.at() == StopAt::Asked, |c| if family.as_ref().is_some_and(|f| f.end_from_the_top(c, GONE_WAIT, web().as_ref())) { STOPPED } else { NOT_STOPPED });
-    let mut at = stop.0.lock().unwrap();
-    if matches!(*at, StopAt::Runs(_)) { *at = StopAt::Over; }
+    let deadline = Instant::now().checked_add(Duration::from_secs(secs)); // (None: `NO_LIMIT`)
+    let web = users_browser();
+    let ended = || stop.is_some_and(|s| s.at() == StopAt::Asked) || quit_by().is_some();
+    let r = answer(child, || ended() || deadline.is_some_and(|d| Instant::now() >= d), |c| {
+        if !ended() { let _ = c.kill(); wait_at_most(c, GONE_WAIT); return b"timed out"; }
+        let Some(f) = family.take() else { return NOT_STOPPED };
+        let all = f.end_from_the_top(c, quit_by().map_or(GONE_WAIT, |by| by.saturating_duration_since(Instant::now())), web.as_ref());
+        // (Now: a browser can hold its output open, and `answer` then waits for that. The app may be waiting for this.)
+        f.leave(web.as_ref());
+        counted = None;
+        if all { STOPPED } else { NOT_STOPPED }
+    });
+    if let Some(f) = family { f.leave(web.as_ref()); }
+    if let Some(s) = stop { let mut at = s.0.lock().unwrap(); if matches!(*at, StopAt::Runs(_)) { *at = StopAt::Over; } }
     r
+}
+/// How many of `run_own`'s commands run, and what the ones that are over left (`Family::leave`).
+static OWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LEFT: Mutex<Vec<Family>> = Mutex::new(vec![]);
+struct Counted;
+impl Counted { fn new() -> Self { OWN.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Counted } }
+impl Drop for Counted { fn drop(&mut self) { OWN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); } }
+
+/// How long `run_own`'s commands get to end when the app quits: more than `BROWSER_WAIT`, and with the other waits of `Backend::shutdown` still under the 20 s a
+/// restarted copy gives this process.
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+static QUIT_BY: OnceLock<std::time::Instant> = OnceLock::new();
+fn quit_by() -> Option<std::time::Instant> { QUIT_BY.get().copied() }
+/// The app quits: `run_own`'s commands end now, and no more of them start. The app has to `wait` for that before it is gone.
+pub fn quit_commands() -> QuitCommands { QuitCommands(*QUIT_BY.get_or_init(|| std::time::Instant::now() + QUIT_WAIT)) }
+#[must_use]
+pub struct QuitCommands(std::time::Instant);
+impl QuitCommands {
+    /// false = some still run (they go with the app).
+    pub fn wait(self) -> bool {
+        let runs = || OWN.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        while runs() && std::time::Instant::now() < self.0 + std::time::Duration::from_millis(500) { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        let web = users_browser();
+        for f in LEFT.lock().unwrap().iter().filter(|f| f.alive() != Some(0)) { f.let_go(web.as_ref()); }
+        !runs()
+    }
 }
 
 /// Drop terminal escape sequences (colors, cursor moves) so CLI output reads as plain text.
@@ -1026,6 +1089,8 @@ pub(crate) mod tests_pipe {
         /// The output of this test's commands can't be read.
         pub static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
+    /// Stands in for the user's browser in `run_own`, in a test's own process. All its processes count as seen.
+    pub static WEB: OnceLock<PathBuf> = OnceLock::new();
     fn cmd(line: &str) -> Command {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd.exe");
@@ -1105,6 +1170,10 @@ pub(crate) mod tests_pipe {
     /// (Windows can hold on to a program's file for a moment after its last process is gone.)
     fn clear(dir: &Path) { for _ in 0..100 { if fs::remove_dir_all(dir).is_ok() { return; } std::thread::sleep(Duration::from_millis(50)); } }
     const PING: &str = "ping -n 600 127.0.0.1 > nul";
+    /// Starts a stand-in for a browser, `web`, and is gone (as `cmd` runs it; a command line with it goes through `with_web`). It gets a hidden console of its
+    /// own: a real one has none. On the console of the command that is stopped it ended with that (0xc0000142) when it was still starting, on a busy PC.
+    fn opens() -> String { format!("\"{}\" --exact util::tests_pipe::opens_a_browser --ignored > nul", std::env::current_exe().unwrap().display()) }
+    fn with_web(line: &str, web: &Path) -> Command { let mut c = cmd(line); c.env("CATZ_WEB", web); c }
     fn runs(m: &Member, exe: &str) -> bool { m.handle.as_ref().and_then(image_of).is_some_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(exe))) }
     /// Wait until `n` of them run `exe`.
     fn until_run(all: &Family, exe: &str, n: usize) {
@@ -1118,7 +1187,7 @@ pub(crate) mod tests_pipe {
     fn a_stopped_command_leaves_the_browser_open() {
         assert!(browser().is_none_or(|b| b.is_absolute()), "{:?}", browser());
         let (dir, web) = stand_ins("browser", &["browser.exe"]);
-        let mut c = cmd(&format!("start /b {0} /c {PING}& start /b {0} /c {PING}& cmd /c start /b {PING}& {PING}", web[0].display())).spawn().unwrap();
+        let mut c = with_web(&format!("{0}& {0}& cmd /c start /b {PING}& {PING}", opens()), &web[0]).spawn().unwrap();
         let all = Family::of(&c).unwrap();
         until_run(&all, "ping.exe", 4);
         let seen = all.members(None).unwrap().iter().find(|m| runs(m, "browser.exe")).unwrap().pid;
@@ -1131,14 +1200,14 @@ pub(crate) mod tests_pipe {
         clear(&dir);
     }
 
-    /// The browser is one that a launcher started which is gone by now. And one that has only just started gets a moment to show its window.
+    /// The browser is one that a launcher started which is gone by now (`opens`). And one that has only just started gets a moment to show its window.
     #[test]
     fn a_stopped_command_leaves_a_launched_browser_open() {
         for (shows, grace, most) in [(true, 100, 120), (false, 3, 120), (false, 100, 10)] {
             let (dir, web) = stand_ins("launched", &["launcher.exe", "58.0.3135.65/opera.exe"]);
-            let mut c = cmd(&format!("{} /c start /b {} /c {PING}& {PING}", web[0].display(), web[1].display())).spawn().unwrap();
+            let mut c = with_web(&format!("{}& {PING}", opens()), &web[1]).spawn().unwrap();
             let all = Family::of(&c).unwrap();
-            until_run(&all, "ping.exe", 2); until_run(&all, "launcher.exe", 0);
+            until_run(&all, "ping.exe", 2);
             let web_pid = all.members(None).unwrap().iter().find(|m| runs(m, "opera.exe")).unwrap().pid;
             let looks = std::cell::Cell::new(0);
             // (Its window comes late, or never.)
@@ -1172,8 +1241,8 @@ pub(crate) mod tests_pipe {
         };
         for (web_there, barred, goes) in [(true, "barred.exe", true), (true, "ping.exe", false), (false, "ping.exe", true)] {
             let (dir, web) = stand_ins("barred", &["browser.exe", "barred.exe"]);
-            let first = if web_there { format!("start /b {} /c {PING}& ", web[0].display()) } else { String::new() };
-            let mut c = cmd(&format!("{first}start /b {} /c {PING}& {PING}", web[1].display())).spawn().unwrap();
+            let first = if web_there { format!("{}& ", opens()) } else { String::new() };
+            let mut c = with_web(&format!("{first}start /b {} /c {PING}& {PING}", web[1].display()), &web[0]).spawn().unwrap();
             let all = Family::of(&c).unwrap();
             until_run(&all, "ping.exe", 2 + web_there as usize);
             let now = all.members(None).unwrap();
@@ -1191,6 +1260,74 @@ pub(crate) mod tests_pipe {
             assert!(all.end(Duration::from_secs(120)));
             clear(&dir);
         }
+    }
+
+    /// A push or a fetch opens a browser, and the app ends: by quitting, by a crash, or once the push is over. Whose processes live on then. The app and the
+    /// browser are stand-ins, git and its hook are real.
+    #[test]
+    fn a_sign_ins_browser_outlives_the_app() {
+        use std::os::windows::process::CommandExt;
+        let web = &["browser.exe", "ping.exe"][..];
+        // (A crash during the push takes the browser along: `run_own` says why. "left": the hook leaves something else running.)
+        let one = |how: &str, lives: &[&str]| {
+            let (home, exe) = stand_ins(&format!("quit-{how}"), &["browser.exe"]);
+            let me = std::env::current_exe().unwrap();
+            // (The git in the PATH as the app gets it.)
+            let git = crate::git::through_wrapper(crate::git::program);
+            let path = std::env::join_paths(git.parent().map(Path::to_path_buf).into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+            // (Into a file: the browser holds it open.)
+            let log = fs::File::create(home.join("log")).unwrap();
+            let mut app = Command::new(&me).args(["--exact", "util::tests_pipe::an_app_that_ends", "--ignored", "--nocapture"]).env("PATH", path)
+                .env("CATZ_TEST_HOME", &home).env("USERPROFILE", &home).env_remove("CATZ_TEST_COPY").env("CLAUDE_BIN", home.join("no-claude.exe")).env("CATZ_END", how).env("CATZ_ME", &me).env("CATZ_WEB", &exe[0])
+                .stdin(std::process::Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+            let all = Family::of(&app).unwrap();
+            let ended = wait_at_most(&mut app, Duration::from_secs(300));
+            let said = fs::read_to_string(home.join("log")).unwrap();
+            let live = || { let mut v: Vec<String> = all.members(None).unwrap().iter().filter_map(|m| Some(image_of(m.handle.as_ref()?)?.file_name()?.to_string_lossy().to_lowercase())).filter(|n| n != "conhost.exe").collect(); v.sort(); v };
+            let t = Instant::now();
+            while ended && live() != lives && t.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(50)); }
+            std::thread::sleep(Duration::from_secs(1));
+            let left = live();
+            let base = fs::read_to_string(home.join("base")).map(PathBuf::from);
+            if ended && ["quit", "crash"].contains(&how) { let base = base.as_ref().unwrap(); crate::git::tests::never_went_out(base, &base.join("one")); }
+            assert!(all.end(Duration::from_secs(120)));
+            if let Ok(b) = base { clear(&b); }
+            clear(&home);
+            assert!(ended && said.contains("the app ends"), "{how}: {said}");
+            assert_eq!(left, lives, "{how}: {said}");
+        };
+        std::thread::scope(|s| for (how, lives) in [("quit", web), ("fetch", web), ("over", web), ("crash", &[]), ("left", &[])] { s.spawn(move || one(how, lives)); });
+    }
+    #[test]
+    #[ignore = "started by a_sign_ins_browser_outlives_the_app, with a home of its own"]
+    fn an_app_that_ends() {
+        use crate::backend::{Backend, GitOp};
+        let (Some(home), Ok(how)) = (crate::ui::own_home(), std::env::var("CATZ_END")) else { return };
+        WEB.set(std::env::var_os("CATZ_WEB").unwrap().into()).unwrap();
+        let b = Backend::new(std::sync::Arc::new(|| {}));
+        let (base, dir, d) = crate::git::tests::slow_push_repo(&format!("end-{how}"));
+        fs::write(home.join("base"), base.to_string_lossy().as_bytes()).unwrap();
+        let (hook, opens) = (dir.join(".git/hooks/pre-push"), "\"$CATZ_ME\" --exact util::tests_pipe::opens_a_browser --ignored");
+        let slow = fs::read_to_string(&hook).unwrap();
+        fs::write(&hook, match how.as_str() { "over" => format!("#!/bin/sh\n{opens}\nexit 0\n"), "left" => "#!/bin/sh\nping -n 600 127.0.0.1 > /dev/null 2>&1 &\nexit 0\n".into(), _ => slow.replacen('\n', &format!("\n{opens}\n"), 1) }).unwrap();
+        if how == "fetch" {
+            let ssh = format!("{opens}; echo x > '{}'; sleep 60; false", dir.join(".git/looking").to_string_lossy().replace('\\', "/"));
+            for (k, v) in [("remote.origin.url", "ssh://example.invalid/x"), ("core.sshCommand", &ssh)] { assert!(Command::new("git").args(["-C", &d, "config", k, v]).status().unwrap().success()); }
+        }
+        b.git_run(&d, if how == "fetch" { GitOp::Fetch } else { GitOp::Push });
+        if ["over", "left"].contains(&how.as_str()) { while b.git_busy(&d).is_some() { std::thread::sleep(Duration::from_millis(20)); } } else { crate::git::tests::in_the_hook(&dir); }
+        println!("{:?}", b.toasts.lock().unwrap().iter().map(|t| t.text.clone()).collect::<Vec<_>>());
+        if ["quit", "fetch"].contains(&how.as_str()) { let t = Instant::now(); b.shutdown(false); println!("shut down in {:?}", t.elapsed()); }
+        println!("the app ends");
+        std::process::exit(0);
+    }
+    /// See `opens`.
+    #[test]
+    #[ignore = "started by the commands of other tests"]
+    fn opens_a_browser() {
+        use std::os::windows::process::CommandExt;
+        let Some(web) = std::env::var_os("CATZ_WEB") else { return };
+        Command::new(web).raw_arg(format!("/c {PING}")).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
     }
 
     /// What is spared, told from numbers, times and windows alone.

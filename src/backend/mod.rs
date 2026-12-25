@@ -1119,6 +1119,7 @@ impl Backend {
         self.quitting.store(true, Ordering::Relaxed);
         if let Some(f) = &*self.at_quit.lock().unwrap() { f(); }
         let index = crate::search::quit(); // the search thread saves its index while the rest here goes on
+        let commands = crate::util::quit_commands(); // the same for a push: its git and hook end, a browser its sign-in opened stays
         // First: a message you sent just before may still wait behind another job, and what it saves is flushed below.
         if !flush_jobs(&self.jobs, JOBS_WAIT) {
             let left = self.outbox.rest();
@@ -1130,6 +1131,7 @@ impl Backend {
         if !self.chats.flush(Duration::from_secs(1)) { eprintln!("quit: a chat's queue was still being saved after 1 s"); }
         if stop_chats { self.chats.stop_all(); if !PASSIVE.load(Ordering::Relaxed) { self.terms_stop_all(); } }
         if index.is_some_and(|i| !i.wait()) { eprintln!("quit: the search index wasn't saved, the next start reads more transcripts again"); }
+        if !commands.wait() { eprintln!("quit: a push or fetch was still ending, the rest of it goes with the app"); }
     }
 }
 
