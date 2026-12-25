@@ -900,8 +900,9 @@ fn ends_alike(x: &str, y: &str) -> (usize, usize) {
     (p, s)
 }
 /// The lines of `a` that `old` (from its byte `i` on) lies in are in `b` as they were, with nothing put right beside them, and the lines `new` brings
-/// aren't all in `b` more often than in `a`: a formatter may have moved them, joined them with the next one and given them other quotes or commas. (So only
-/// letters and digits count, and a line without any says nothing. All of them: one more `return;` somewhere else is somebody else's.)
+/// aren't all in `b` more often than in `a`: a formatter may have moved them, joined them with the next one and given them other quotes. (Blanks don't
+/// count, nor lines without a letter. All of them: one more `return;` somewhere else is somebody else's. But a long one that `a` hasn't got tells by itself:
+/// a formatter may have rewritten the others.)
 pub fn as_it_was(a: &str, b: &str, i: usize, old: &str, new: &str) -> bool {
     let lines = |s: &str| s.matches('\n').count();
     let from = lines(&a[..i]);
@@ -910,15 +911,18 @@ pub fn as_it_was(a: &str, b: &str, i: usize, old: &str, new: &str) -> bool {
     let mut n = |s| pieces(s).into_iter().map(|l| { let next = ids.len() as u32; *ids.entry(l.0).or_insert(next) }).collect::<Vec<u32>>();
     let (x, y) = (n(a), n(b));
     if hunks(&x, &y).iter().any(|h| h.0.start <= at.end && h.0.end >= at.start && (h.1.len() > h.0.len() || (h.0.start < at.end && h.0.end > at.start))) { return false; }
-    let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).map(|c| if matches!(c, '\'' | '`') { '"' } else { c }).collect::<String>();
+    let letters = |l: &str| l.chars().filter(|c| c.is_alphanumeric()).count();
     let mut more: HashMap<String, i64> = HashMap::new();
     for l in [&a[..i], new, &a[i + old.len()..]].concat().split('\n') { *more.entry(bare(l)).or_default() += 1; }
     for l in a.split('\n') { *more.entry(bare(l)).or_default() -= 1; }
     let (x, y) = (bare(a), bare(b));
     // (The longest tell the most: in a long piece it isn't worth looking for each.)
-    let mut more: Vec<String> = more.into_iter().filter(|(l, n)| *n > 0 && !l.is_empty()).map(|m| m.0).collect();
+    let mut more: Vec<String> = more.into_iter().filter(|(l, n)| *n > 0 && letters(l) > 0).map(|m| m.0).collect();
     more.sort_unstable_by(|l, m| m.len().cmp(&l.len()).then_with(|| l.cmp(m)));
-    more.is_empty() || !more.iter().take(20).all(|l| y.matches(l.as_str()).count() > x.matches(l.as_str()).count())
+    more.truncate(20);
+    if more.iter().any(|l| letters(l) >= 12 && y.contains(l.as_str()) && !x.contains(l.as_str())) { return false; }
+    more.is_empty() || !more.iter().all(|l| y.matches(l.as_str()).count() > x.matches(l.as_str()).count())
 }
 /// By `mine` (`hunks` of `a` and `b`) a line went from right above the lines `at` to right below them, or up. It may as well be a copy of `at` that stands
 /// there now, and the real ones were changed: nobody can tell.

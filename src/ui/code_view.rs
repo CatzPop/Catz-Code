@@ -1224,11 +1224,14 @@ mod tests {
         for _ in 0..3 { later(&mut d, 20); d.heard(&c(CallState::Open), &|_| false); assert_eq!(raw(&d), was); }
         d.heard(&c(CallState::Failed), &|_| false); assert_eq!(state(&d), is(now, false, false)); assert!(d.docs["a"].live.is_empty() && d.docs["a"].aside.is_none());
     }
-    /// A formatter moves the lines and gives one of them other quotes.
+    /// A formatter moves the lines and rewrites one of them.
     #[test]
-    fn moved_lines_with_other_quotes_are_claudes() {
-        let mut d = open("a\nm\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "use 'x'\nuse y\nfoo\n", 99); let was = raw(&d);
-        d.read("a", disk("use \"x\"\nuse y\na\nm\nfoo\nz\n")); assert_eq!(raw(&d), was, "twice"); results(&mut d, &[("1", CallState::Done)]); assert_eq!(state(&d), is("use \"x\"\nuse y\na\nm\nfoo\nz\n", false, false));
+    fn moved_and_rewritten_lines_are_claudes() {
+        for (new, now) in [("use 'x'\nuse y\n", "use \"x\"\nuse y\n"), ("use q::{d, c}\nuse y::long_name\n", "use q::{c, d}\nuse y::long_name\n")] {
+            let mut d = open("a\nm\nfoo\nz\n"); writes(&mut d, "1", "foo\n", &format!("{new}foo\n"), 99); let (was, now) = (raw(&d), format!("{now}a\nm\nfoo\nz\n"));
+            d.read("a", disk(&now)); assert_eq!(raw(&d), was, "twice"); results(&mut d, &[("1", CallState::Done)]); assert_eq!(state(&d), is(&now, false, false));
+        }
+        let mut d = open("foo\nm\nz\n"); writes(&mut d, "1", "foo\n", "foo\ni++;\n", 99); d.read("a", disk("foo\nm\nz\nfn width() {}\n")); assert_eq!(raw(&d), "foo\ni++;\nm\nz\nfn width() {}\n", "an `i` is no `i++;`");
         // Somebody else's code far away has some lines like Claude's: it shows at once.
         for far in ["fn b() {\n}\n\n", "} else {\n", "fn b() {\n    return;\n}\n"] {
             let mut d = open("a\n} else {\nfoo\nz\ny\n"); writes(&mut d, "1", "foo\n", "foo\nif bar {\n    return;\n} else {\n}\n\n", 99); d.read("a", disk(&format!("a\n}} else {{\nfoo\nz\ny\n{far}")));
