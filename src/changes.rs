@@ -346,7 +346,7 @@ pub struct ShellFile { pub path: String, pub created: bool, pub patch: Value }
 /// A finished shell command. `files` = what Claude Code logged for it (`bashEditDiff`) and the command names; times in ms (0 = unknown).
 /// `background` = it runs on: it comes once more, from [`Shells::ended`], when it is over (`late`).
 #[derive(Clone, Debug)]
-pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the repos of listed projects (real paths) it went into where git is off until the user trusts them (`trust`) or takes a file away that leads to another PC (`git::far`): this waits for that */ asks: Vec<PathBuf>, /** what it did elsewhere is answered: only `asks` is left */ part: bool, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
+pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the repos of listed projects (real paths) it went into where git is off until the user trusts them (`trust`) or takes a file away that leads to another PC (`git::far`): this waits for that */ asks: Vec<PathBuf>, /** what it did elsewhere is answered: only `asks` is left */ part: bool, /** it worked: its result is no error */ ok: bool, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
 
 /// Pairs the shell calls of a transcript with their results, line by line.
 #[derive(Clone, Default)]
@@ -359,9 +359,10 @@ impl ShellRun {
     pub fn answered(&self) -> bool { self.part }
     /// Does it bring in commits from elsewhere? Then `Repos::more` needs the lines its log has, to tell which of its files those wrote.
     pub fn brings(&self) -> bool { ["merge", "pull", "rebase"].iter().any(|v| self.cmd.contains(v)) }
-    /// When it ran and what it says, for `Repos::shells`. None = by its text it writes nothing.
+    /// When it ran, what it says and which files the log has for it, for `Repos::shells`. None = by its text it writes nothing, or it failed or never ran
+    /// (the user's no).
     pub fn trace(&self) -> Option<std::sync::Arc<ShellRun>> {
-        may_write(&self.cmd, &self.cwd, self.tool == "PowerShell").then(|| std::sync::Arc::new(ShellRun { id: self.id.clone(), tool: self.tool.clone(), start: self.start, end: self.end, files: vec![], background: self.background, cmd: self.cmd.clone(), cwd: self.cwd.clone(), out: String::new(), late: self.late, asks: vec![], part: false, fails: None }))
+        (self.ok && may_write(&self.cmd, &self.cwd, self.tool == "PowerShell")).then(|| std::sync::Arc::new(ShellRun { id: self.id.clone(), tool: self.tool.clone(), start: self.start, end: self.end, files: self.files.iter().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: Value::Null }).collect(), background: self.background, cmd: self.cmd.clone(), cwd: self.cwd.clone(), out: String::new(), late: self.late, asks: vec![], part: false, ok: true, fails: None }))
     }
 }
 
@@ -396,11 +397,14 @@ impl Shells {
         // (A failed command's result is plain text.)
         let out = ["stdout", "stderr"].iter().filter_map(|k| r[*k].as_str()).chain(r.as_str()).collect::<Vec<_>>().join("\n");
         let background = r["backgroundTaskId"].is_string();
-        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, late: false, asks: vec![], part: false, fails: None };
+        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, late: false, asks: vec![], part: false, ok: c["is_error"].as_bool() != Some(true), fails: None };
         // (What it waits with needs the paths, not the lines.)
         if background { self.running.insert(id.into(), ShellRun { files: run.files.iter().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: Value::Null }).collect(), ..run.clone() }); }
         Some(run)
     }
+
+    /// The log of the background command `id` had `gone` among its files, but its merge wrote them (`Found::brought`): what it writes to them after that is new.
+    pub fn forget(&mut self, id: &str, gone: impl Fn(&str) -> bool) { if let Some(r) = self.running.get_mut(id) { r.files.retain(|f| !gone(&f.path)); } }
 
     #[cfg(test)]
     pub fn running(&self) -> usize { self.running.len() }
@@ -421,7 +425,7 @@ impl Shells {
         for t in texts.into_iter().filter(|t| t.trim_start().starts_with("<task-notification")).flat_map(|t| t.split("<task-notification>")) {
             let tag = |k: &str| t.split_once(&format!("<{k}>")).and_then(|(_, r)| r.split_once(&format!("</{k}>"))).map(|(v, _)| v.trim());
             let (Some(id), Some(status)) = (tag("tool-use-id"), tag("status")) else { continue };
-            if let Some(run) = self.running.remove(id).filter(|_| matches!(status, "completed" | "failed")) { out.push(ShellRun { end: stamp(e), background: false, late: true, ..run }); }
+            if let Some(run) = self.running.remove(id).filter(|_| matches!(status, "completed" | "failed")) { out.push(ShellRun { end: stamp(e), background: false, late: true, ok: status == "completed", ..run }); }
         }
         out
     }
@@ -635,13 +639,13 @@ impl Repos {
     pub fn shells<'a>(&mut self, list: impl IntoIterator<Item = (&'a str, &'a std::sync::Arc<ShellRun>)>) { self.shells = list.into_iter().map(|(c, r)| (c.to_string(), r.clone())).collect(); }
 
     /// Is a file (`paths` = the ways to write its path), written at `t` while the background command `run` ran, more likely the work of another chat's shell
-    /// command? That one ran then too and writes the file by itself (`sed -i a.rs`), or is a script that is given the file and ran in front: such a one is
-    /// short, and it is no chance that the file was written just then. Two background scripts that are given one file can't be told apart: it counts for
-    /// both, and so does what a command wrote that still runs or was stopped.
+    /// command? That one ran then too and writes the file by itself (`sed -i a.rs`), or is a script that is given the file and ran in front. Of one in front
+    /// the log must have the file as well: its time from call to result can be mostly the wait for the user's yes. Two background scripts that are given
+    /// one file can't be told apart: it counts for both, and so does what a command wrote that failed, was stopped or still runs, or whose log says nothing.
     fn by_other_shell(&self, chat: &str, run: &ShellRun, named: &Named, paths: &[String], t: f64) -> bool {
         run.late && !paths.iter().any(|p| named.writes(p)) && self.shells.iter().filter(|(c, s)| c != chat && t >= s.start && t <= s.end).any(|(_, s)| {
             let n = Named::new(&s.cmd, &s.cwd, s.tool == "PowerShell");
-            paths.iter().any(|p| n.writes(p) || !s.late && n.walk.script && n.has(p))
+            paths.iter().any(|p| if s.late { n.writes(p) } else { (n.writes(p) || n.walk.script && n.has(p)) && s.files.iter().any(|f| paths.iter().any(|p| same(&f.path, p))) })
         })
     }
 
@@ -740,7 +744,7 @@ impl Repos {
                     m.1 = self.made[r].made.iter().filter(|m| made_here(m) && meanwhile(run, m.at)).flat_map(|m| m.files.clone()).collect();
                     if m.0.is_empty() || !named.walk.git.iter().any(|v| v == "commit") { continue; }
                     let Some(own) = self.merged(run, r, &roots, &m.0) else { failed = true; continue };
-                    if gone.is_empty() { m.1.extend(own.into_iter().flat_map(|c| c.files)); } else { failed |= self.show(run, r, &gone, own, &known, &mut out).is_none(); }
+                    if gone.len() != 1 { m.1.extend(own.into_iter().flat_map(|c| c.files)); } else { failed |= self.show(run, r, &gone, own, &known, &mut out).is_none(); }
                 }
             }
             failed |= read.contains(&false);
@@ -863,7 +867,7 @@ impl Repos {
 
     /// The commits `run` made itself (with the message in the command) that are only known from its own `moves` in `root`: made in a worktree that it then
     /// removed, whose reflog is gone with it. Not those a rebase wrote again: their first form is in the log of one of `roots`. When the folder can't be known
-    /// (`cd $W`), nor whether the chat's Edits already show there, they aren't listed as commits, and the files they changed count when the command names them.
+    /// (`cd $W`, or several are gone), nor whether the chat's Edits already show there, they aren't listed as commits, and the files they changed count when the command names them.
     fn merged(&mut self, run: &ShellRun, root: &str, roots: &[String], moves: &[Move]) -> Option<Vec<Made>> {
         let there: HashSet<String> = roots.iter().filter_map(|r| self.made.get(r)).flat_map(|l| &l.made).filter(|m| made_here(m) && meanwhile(run, m.at)).map(|m| m.subject.clone()).collect();
         let mut out: Vec<Made> = vec![];
@@ -882,14 +886,16 @@ impl Repos {
     }
 
     /// Which of the files `ask` (path in the repo, the lines the log has, was it last written while the command ran) did the merges `moves` write, and nothing
-    /// in the command after them? By the log's lines, when all of them are the merge's; else by the file, when it is still as the merge left it. What can't be told
-    /// is not in it, nor what is past the first `COMMIT_FILES`. None = git didn't answer.
+    /// in the command after them? By the file, when it is still as the merge left it; when it was written since the command, by the log's lines: just those of the
+    /// merge. What can't be told is not in it, nor what is past the first `COMMIT_FILES`. None = git didn't answer.
     fn brought(&mut self, root: &str, moves: &[Move], ask: &[(String, Value, bool)]) -> Option<HashSet<String>> {
         let ask = &ask[..ask.len().min(COMMIT_FILES)];
         let spec = |p: &str| format!(":(top,literal){p}");
         let specs: Vec<String> = ask.iter().map(|a| spec(&a.0)).collect();
-        let (mut out, mut lines) = (HashSet::new(), HashMap::<String, HashSet<String>>::new());
+        let sorted = |patch: &Value| { let mut v: Vec<String> = changed_lines(patch).map(String::from).collect(); v.sort(); v };
+        let mut out = HashSet::new();
         for m in moves {
+            let mut lines: HashMap<String, Vec<String>> = HashMap::new();
             let mut wrote: HashSet<String> = HashSet::new();
             for (a, b) in [(&m.from, &m.first), (&m.first, &m.last)] {
                 if a == b { continue; }
@@ -900,7 +906,9 @@ impl Repos {
                 wrote.extend(diff.lines().take_while(|l| !l.starts_with("diff --git ")).filter_map(|l| Some(l.strip_prefix(':')?.split_once('\t')?.1.to_string())));
                 for (f, (_, patch)) in patches(&diff) { lines.entry(f).or_default().extend(changed_lines(&patch).map(String::from)); }
             }
-            let look: Vec<&String> = ask.iter().filter(|a| a.2 && changed_lines(&a.1).next().is_none() && wrote.contains(&a.0)).map(|a| &a.0).collect();
+            for v in lines.values_mut() { v.sort(); }
+            out.extend(ask.iter().filter(|a| !a.2 && lines.get(&a.0).is_some_and(|l| !l.is_empty() && *l == sorted(&a.1))).map(|a| a.0.clone()));
+            let look: Vec<&String> = ask.iter().filter(|a| a.2 && wrote.contains(&a.0)).map(|a| &a.0).collect();
             if look.is_empty() { continue; }
             let specs: Vec<String> = look.iter().map(|p| spec(p)).collect();
             let mut args = vec!["diff", "--name-only", "-z", PATCH[0], PATCH[1], NESTED, "--no-renames", m.last.as_str(), "--"];
@@ -908,7 +916,6 @@ impl Repos {
             let since = self.git(root, &args)?;
             out.extend(look.into_iter().filter(|p| !since.split('\0').any(|s| s == p.as_str())).cloned());
         }
-        out.extend(ask.iter().filter(|a| changed_lines(&a.1).next().is_some() && lines.get(&a.0).is_some_and(|l| changed_lines(&a.1).all(|x| l.contains(x)))).map(|a| a.0.clone()));
         Some(out)
     }
 
@@ -1590,17 +1597,37 @@ mod tests {
         r.git(&["merge", "-q", "side"], 5);
         for f in ["a.rs", "d.rs", "e.rs"] { r.put(f, "side\n", 5); }
         r.put("b.rs", "mine\n", 6); r.put("c.rs", "mine\n", 6);
+        // d.rs and e.rs were written again since: only the log's lines can tell.
+        for f in ["d.rs", "e.rs"] { r.put(f, "later\n", 9); }
         let path = |f: &str| format!("{}\\{f}", r.root);
         let cmd = "git merge side && fix a.rs b.rs c.rs d.rs e.rs";
         let mut p = crate::code::Parser::default();
         r.run(&mut p, "disk", cmd, 4, 7);
-        // As the log has them: d.rs with the merge's lines, e.rs with others, though both are as the merge left them by now; a.rs without any.
-        for e in bash("log", &r.root, cmd, [&Repo::at(4), &Repo::at(7)], "", json!({"files":[{"filePath":path("d.rs"),"hunks":hunk("one", "side")},{"filePath":path("e.rs"),"hunks":hunk("one", "mine")}],"changedFiles":[path("a.rs"),path("b.rs")]})) { p.feed(&e); }
+        // As the log has them: d.rs with the merge's lines, e.rs with only some of those (the command took the rest away); a.rs and b.rs without any.
+        for e in bash("log", &r.root, cmd, [&Repo::at(4), &Repo::at(7)], "", json!({"files":[{"filePath":path("d.rs"),"hunks":hunk("one", "side")},{"filePath":path("e.rs"),"hunks":[{"oldStart":1,"newStart":1,"lines":["-one"]}]}],"changedFiles":[path("a.rs"),path("b.rs")]})) { p.feed(&e); }
         assert_eq!(r.of(&p, "log").len(), 4);
         assert!(p.look("me", &mut asks(&r.root), LONG));
         assert_eq!((r.of(&p, "disk"), r.of(&p, "log")), (vec!["b.rs".to_string(), "c.rs".into()], vec!["b.rs".to_string(), "c.rs".into(), "e.rs".into()]));
         let mut all: Vec<String> = p.touched.iter().map(|f| crate::code::short_path(f, &r.root)).collect(); all.sort();
         assert_eq!(all, ["b.rs", "c.rs", "e.rs"]);
+        // In the background: its start has the merge's file, which it writes only later.
+        let mut late = crate::code::Parser::default();
+        let slow = "git merge side && python fix.py a.rs d.rs";
+        let mut l = bash("slow", &r.root, slow, [&Repo::at(4), &Repo::at(5)], "", json!({"changedFiles":[path("a.rs")]}));
+        l[1]["toolUseResult"]["backgroundTaskId"] = json!("b1");
+        for e in &l { late.feed(e); }
+        assert!(late.look("me", &mut asks(&r.root), LONG));
+        assert!(late.edits.is_empty() && late.touched.is_empty());
+        r.put("a.rs", "mine\n", 8);
+        Repo::over(&mut late, "slow", 8);
+        assert!(late.look("me", &mut asks(&r.root), LONG));
+        // Both looks at once, as after a start of the app.
+        let mut both = crate::code::Parser::default();
+        for e in &l { both.feed(e); }
+        Repo::over(&mut both, "slow", 8);
+        both.look("me", &mut asks(&r.root), LONG);
+        assert_eq!((r.of(&late, "slow"), r.of(&both, "slow")), (vec!["a.rs".to_string()], vec!["a.rs".to_string()]));
+        r.put("a.rs", "side\n", 5);
         // git gives no answer to that: it is asked again.
         let mut q = crate::code::Parser::default();
         r.run(&mut q, "again", cmd, 4, 7);
@@ -1646,7 +1673,10 @@ mod tests {
         r.run(&mut p, "t", &cmd("gone"), 4, 8);
         // (The folder can't be known: what the command names shows where it was merged.)
         r.run(&mut p, "lost", &cmd("$W"), 4, 8);
+        // (Two that are gone: which one a commit was made in isn't known either.)
+        r.run(&mut p, "two", &format!("cd gone2 && ls; cd ..; {}", cmd("gone")), 4, 8);
         p.look("me", &mut asks(&r.root), LONG);
+        assert_eq!(r.of(&p, "two"), ["b.rs"]);
         assert_eq!((r.of(&p, "t"), r.of(&p, "lost")), (vec!["gone/b.rs".to_string()], vec!["b.rs".to_string()]));
         assert_eq!(p.edits.iter().find(|e| e.tool_id == "t").unwrap().counts(), (1, 1));
     }
@@ -1654,20 +1684,24 @@ mod tests {
     /// While a script runs in the background another chat's commands write files it was given.
     #[test]
     fn another_chats_shell_while_a_script_runs() {
-        let files = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"];
+        let files = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs"];
         let r = Repo::new("shell-others", &files);
         let (mut mine, mut other) = (crate::code::Parser::default(), crate::code::Parser::default());
-        r.launch(&mut mine, "slow", "python fix.py a.rs b.rs c.rs d.rs e.rs", 1);
+        r.launch(&mut mine, "slow", "python fix.py a.rs b.rs c.rs d.rs e.rs f.rs g.rs", 1);
         r.launch(&mut mine, "sure", "sleep 9; sed -i s/a/b/ a.rs", 1);
         r.launch(&mut other, "long", "python all.py e.rs", 1);
-        for (f, m) in files.iter().zip([4, 5, 6, 7, 8]) { r.put(f, "two\n", m); }
-        r.run(&mut other, "sed", "sed -i s/one/two/ a.rs", 4, 4); r.run(&mut other, "script", "python fix.py b.rs", 5, 5);
-        r.run(&mut other, "test", "cargo test c.rs", 6, 6); r.run(&mut other, "before", "sed -i s/one/two/ d.rs", 2, 3);
+        for (f, m) in files.iter().zip([4, 5, 6, 7, 8, 8, 8]) { r.put(f, "two\n", m); }
+        // (With what the log has: the last two waited long for the user's yes. One got a no, the other wrote f.rs before the script did.)
+        for (id, cmd, from, to, file) in [("sed", "sed -i s/one/two/ a.rs", 4, 4, "a.rs"), ("script", "python fix.py b.rs", 5, 5, "b.rs"), ("test", "cargo test c.rs", 6, 6, "c.rs"), ("before", "sed -i s/one/two/ d.rs", 2, 3, "d.rs"), ("no", "sed -i s/one/two/ g.rs", 2, 9, "g.rs"), ("quiet", "sed -i s/one/two/ f.rs", 2, 9, "")] {
+            let mut l = bash(id, &r.root, cmd, [&Repo::at(from), &Repo::at(to)], "", json!({"changedFiles":if file.is_empty() { vec![] } else { vec![format!("{}\\{file}", r.root)] }}));
+            if id == "no" { l[1]["message"]["content"][0]["is_error"] = json!(true); }
+            for e in &l { other.feed(e); }
+        }
         Repo::over(&mut mine, "slow", 9); Repo::over(&mut mine, "sure", 9); Repo::over(&mut other, "long", 9);
         let mut repos = asks(&r.root);
         repos.shells(mine.ran.iter().map(|x| ("me", x)).chain(other.ran.iter().map(|x| ("other", x))).collect::<Vec<_>>());
         mine.look("me", &mut repos, LONG); other.look("other", &mut repos, LONG);
-        assert_eq!((r.of(&mine, "slow"), r.of(&mine, "sure")), (vec!["c.rs".to_string(), "d.rs".into(), "e.rs".into()], vec!["a.rs".to_string()]));
+        assert_eq!((r.of(&mine, "slow"), r.of(&mine, "sure")), (vec!["c.rs".to_string(), "d.rs".into(), "e.rs".into(), "f.rs".into(), "g.rs".into()], vec!["a.rs".to_string()]));
         assert_eq!((r.of(&other, "sed"), r.of(&other, "script"), r.of(&other, "long")), (vec!["a.rs".to_string()], vec!["b.rs".to_string()], vec!["e.rs".to_string()]));
     }
 

@@ -237,6 +237,8 @@ impl Parser {
         while from.elapsed() < time {
             let Some(mut run) = runs.next() else { break };
             let end = run.end;
+            // (Its first look can have been a moment ago.)
+            run.files.retain(|f| !brought.contains(&(run.id.clone(), key(&f.path))));
             let known = |p: &str| {
                 let mut lines = std::collections::HashSet::new();
                 for e in self.edits.iter().chain(&new).filter(|e| e.state == State::Done && e.ts_start.unwrap_or(0.0) <= end && key(&e.path) == key(p)) {
@@ -270,6 +272,10 @@ impl Parser {
         }
         self.runs = waiting.into_iter().chain(runs).collect();
         if !brought.is_empty() {
+            for (id, p) in &brought {
+                self.shells.forget(id, |f| key(f) == *p);
+                for r in self.runs.iter_mut().filter(|r| r.id == *id) { r.files.retain(|f| key(&f.path) != *p); }
+            }
             std::sync::Arc::make_mut(&mut self.edits).retain(|e| !brought.contains(&(e.tool_id.clone(), key(&e.path))));
             self.index();
             // (A path another command changed too stays.)
