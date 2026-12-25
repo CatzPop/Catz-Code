@@ -559,52 +559,97 @@ impl Family {
         }
     }
     /// `end`, but from `child` down, each only when what started it is gone: no program gets to see that one it waits for was cut off. (`end` alone goes
-    /// in no order one can count on.) Whether they are all gone.
-    pub fn end_from_the_top(&self, child: &mut std::process::Child, most: std::time::Duration) -> bool {
+    /// in no order one can count on.) The program `keep` and what it started live on. Whether all others are gone.
+    pub fn end_from_the_top(&self, child: &mut std::process::Child, most: std::time::Duration, keep: Option<&Path>) -> bool {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
         let until = std::time::Instant::now() + most;
         let left = || until.saturating_duration_since(std::time::Instant::now());
+        let end = |v: &[Member]| {
+            for m in v { unsafe { TerminateProcess(m.handle.as_raw_handle(), 1); } }
+            v.iter().all(|m| unsafe { WaitForSingleObject(m.handle.as_raw_handle(), left().as_millis() as u32) } == 0)
+        };
         let _ = child.kill();
-        // (What is gone starts nothing more, so a look after that misses none of its children. Its handle is kept: no other process gets its number.)
+        // (What is gone starts nothing more, so a look after that misses none of its children. Its handle is held: no other process gets its number.)
         let (mut last, mut held) = (vec![child.id()], vec![]);
         let mut gone = wait_at_most(child, left());
-        while gone && !last.is_empty() {
-            let Some(next) = self.started_by(&last) else { break };
-            for (_, h) in &next { unsafe { TerminateProcess(h.as_raw_handle(), 1); } }
-            gone = next.iter().all(|(_, h)| unsafe { WaitForSingleObject(h.as_raw_handle(), left().as_millis() as u32) } == 0);
-            last = next.iter().map(|n| n.0).collect();
+        loop {
+            // (Windows won't say who they are: all at once, then. A hook ended like that has failed, which stops a push too.)
+            let Some(all) = self.members(keep) else { return self.end(left()) };
+            let others: Vec<Member> = all.into_iter().filter(|m| !m.kept).collect();
+            if others.is_empty() { return true; }
+            if left().is_zero() { return false; }
+            // Their children, and when there are none any more, what lost its parent before.
+            let (next, rest): (Vec<Member>, Vec<Member>) = others.into_iter().partition(|m| last.contains(&m.parent));
+            let next = if next.is_empty() || !gone { next.into_iter().chain(rest).collect() } else { next };
+            gone = end(&next);
+            last = next.iter().map(|m| m.pid).collect();
             held.extend(next);
         }
-        // What lost its parent before.
-        self.end(left())
     }
-    /// Those of them that one of `parents` started. None = Windows doesn't say.
-    fn started_by(&self, parents: &[u32]) -> Option<Vec<(u32, std::os::windows::io::OwnedHandle)>> {
+    /// All that run in it now. None = Windows doesn't say, also not when asked again.
+    fn members(&self, keep: Option<&Path>) -> Option<Vec<Member>> {
+        (0..10).find_map(|i| { if i > 0 { std::thread::sleep(std::time::Duration::from_millis(50)); } self.members_now(keep) })
+    }
+    fn members_now(&self, keep: Option<&Path>) -> Option<Vec<Member>> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-        use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::{JobObjects::IsProcessInJob, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE}}};
+        use windows_sys::Win32::{Foundation::{GetLastError, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, INVALID_HANDLE_VALUE}, System::{JobObjects::*, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE}}};
         const TH32CS_SNAPPROCESS: u32 = 2;
         unsafe {
+            // `JOBOBJECT_BASIC_PROCESS_ID_LIST`: two u32 (how many there are, how many are here), then the numbers.
+            let mut list = vec![0usize; 1 + 256];
+            while QueryInformationJobObject(self.0, JobObjectBasicProcessIdList, list.as_mut_ptr() as *mut _, std::mem::size_of_val(&list[..]) as u32, std::ptr::null_mut()) == 0 {
+                if GetLastError() != ERROR_MORE_DATA || list.len() > 1 << 16 { return None; }
+                list = vec![0; list.len() * 4];
+            }
+            let n = *(list.as_ptr() as *const u32).add(1) as usize;
             let s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if s == INVALID_HANDLE_VALUE { return None; }
             let s = OwnedHandle::from_raw_handle(s);
             let mut e: ProcessEntry = std::mem::zeroed();
             e.size = std::mem::size_of::<ProcessEntry>() as u32;
-            let (mut out, mut more) = (vec![], Process32FirstW(s.as_raw_handle(), &mut e) != 0);
-            while more {
-                if parents.contains(&e.parent) && !parents.contains(&e.pid) {
-                    let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, e.pid);
-                    if !h.is_null() {
-                        let (h, mut ours) = (OwnedHandle::from_raw_handle(h), 0);
-                        // (A stranger whose parent had that number once isn't in the job.)
-                        if IsProcessInJob(h.as_raw_handle(), self.0, &mut ours) != 0 && ours != 0 { out.push((e.pid, h)); }
-                    }
-                }
-                more = Process32NextW(s.as_raw_handle(), &mut e) != 0;
+            let mut parents = std::collections::HashMap::new();
+            let mut more = Process32FirstW(s.as_raw_handle(), &mut e) != 0;
+            if !more { return None; }
+            while more { parents.insert(e.pid, e.parent); more = Process32NextW(s.as_raw_handle(), &mut e) != 0; }
+            let mut out = vec![];
+            for &pid in &list[1..][..n.min(list.len() - 1)] {
+                let pid = pid as u32;
+                let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if h.is_null() { if GetLastError() == ERROR_INVALID_PARAMETER { continue; } return None; } // (that one is gone)
+                let (handle, mut ours) = (OwnedHandle::from_raw_handle(h), 0);
+                // (Its number can be a stranger's by now.)
+                if IsProcessInJob(handle.as_raw_handle(), self.0, &mut ours) == 0 { return None; }
+                if ours == 0 { continue; }
+                let kept = keep.is_some_and(|k| image_of(&handle).is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&k.to_string_lossy())));
+                out.push(Member { pid, parent: parents.get(&pid).copied().unwrap_or(0), handle, kept });
             }
-            Some(out)
+            loop {
+                let kept: Vec<u32> = out.iter().filter(|m| m.kept).map(|m| m.pid).collect();
+                let mut new = false;
+                for m in out.iter_mut().filter(|m| !m.kept && kept.contains(&m.parent)) { m.kept = true; new = true; }
+                if !new { return Some(out); }
+            }
         }
     }
+}
+/// One process of a `Family`. `kept` = it isn't to be ended.
+struct Member { pid: u32, parent: u32, handle: std::os::windows::io::OwnedHandle, kept: bool }
+/// The program a process runs.
+fn image_of(h: &std::os::windows::io::OwnedHandle) -> Option<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    let (mut buf, mut n) = (vec![0u16; 32768], 32768u32);
+    let ok = unsafe { windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(h.as_raw_handle(), 0, buf.as_mut_ptr(), &mut n) } != 0;
+    ok.then(|| std::ffi::OsString::from_wide(&buf[..n as usize]).into())
+}
+/// The user's web browser: what Windows opens a link with.
+fn browser() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE};
+    let what: Vec<u16> = "https\0".encode_utf16().collect();
+    let (mut buf, mut n) = (vec![0u16; 32768], 32768u32);
+    let ok = unsafe { AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, what.as_ptr(), std::ptr::null(), buf.as_mut_ptr(), &mut n) } == 0;
+    (ok && n > 1).then(|| std::ffi::OsString::from_wide(&buf[..n as usize - 1]).into())
 }
 /// `PROCESSENTRY32W`
 #[repr(C)]
@@ -744,7 +789,7 @@ pub const STOPPED: &[u8] = b"stopped";
 pub const NOT_STOPPED: &[u8] = b"not stopped";
 
 /// Run a command for as long as it takes, or until `stop` is asked: then it ends with all it started, from the top down
-/// (`Family::end_from_the_top`). Returns what `run_timeout` does.
+/// (`Family::end_from_the_top`), but for the user's browser: a sign-in opened it, and by now it can have tabs of the user's. Returns what `run_timeout` does.
 pub fn run_stoppable(mut cmd: std::process::Command, stop: &Stop) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     use std::os::windows::process::CommandExt;
     const CREATE_SUSPENDED: u32 = 4;
@@ -756,7 +801,7 @@ pub fn run_stoppable(mut cmd: std::process::Command, stop: &Stop) -> Option<(boo
     let family = Family::of(&child);
     if family.is_some() { *stop.0.lock().unwrap() = StopAt::Runs(std::time::Instant::now()); }
     crate::chathost::resume_process(&child);
-    let r = answer(child, || stop.at() == StopAt::Asked, |c| if family.as_ref().is_some_and(|f| f.end_from_the_top(c, GONE_WAIT)) { STOPPED } else { NOT_STOPPED });
+    let r = answer(child, || stop.at() == StopAt::Asked, |c| if family.as_ref().is_some_and(|f| f.end_from_the_top(c, GONE_WAIT, browser().as_deref())) { STOPPED } else { NOT_STOPPED });
     let mut at = stop.0.lock().unwrap();
     if matches!(*at, StopAt::Runs(_)) { *at = StopAt::Over; }
     r
@@ -948,6 +993,27 @@ pub(crate) mod tests_pipe {
         c.kill().unwrap();
         assert!(wait_at_most(&mut c, Duration::from_secs(120)));
         assert!(all.end(Duration::from_secs(120)), "its ping, which would keep the output of `cargo test | ...` open for ten minutes");
+    }
+
+    /// Stopped from the top: also what lost its parent goes, but not the browser a sign-in opened, nor what that one started.
+    #[test]
+    fn a_stopped_command_leaves_the_browser_open() {
+        assert!(browser().is_none_or(|b| b.is_absolute()), "{:?}", browser());
+        let dir = std::env::temp_dir().join(format!("catz-browser-{}", new_uuid()));
+        fs::create_dir_all(&dir).unwrap();
+        // (`cmd` stands in for the browser: it starts a program of its own.)
+        let web = dir.join("browser.exe");
+        fs::copy(std::env::var("ComSpec").unwrap(), &web).unwrap();
+        let mut c = cmd(&format!("start /b {} /c ping -n 600 127.0.0.1 > nul& cmd /c start /b ping -n 600 127.0.0.1 > nul& ping -n 600 127.0.0.1 > nul", web.display())).spawn().unwrap();
+        let all = Family::of(&c).unwrap();
+        let t = Instant::now();
+        // (That is: itself, the browser and its ping, the one without a parent, the last one. Consoles of their own come on top.)
+        let pings = |kept: bool| all.members(Some(&web)).unwrap().iter().filter(|m| m.kept == kept && image_of(&m.handle).is_some_and(|p| p.ends_with("PING.EXE") || p.ends_with("ping.exe"))).count();
+        while (pings(true), pings(false)) != (1, 2) { assert!(t.elapsed() < Duration::from_secs(120)); std::thread::sleep(Duration::from_millis(50)); }
+        assert!(all.end_from_the_top(&mut c, Duration::from_secs(120), Some(&web)));
+        assert_eq!((pings(true), pings(false), all.members(Some(&web)).unwrap().iter().all(|m| m.kept)), (1, 0, true));
+        assert!(all.end(Duration::from_secs(120)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// What a command leaves running with its pipes open neither holds up the answer nor spoils it.
