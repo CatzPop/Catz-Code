@@ -113,16 +113,42 @@ pub fn there(project: &Path, step: u32) -> Option<PathBuf> {
 }
 
 /// The worktree of step `step`, for a check or a chat that is to run in it. None = it has none (`there`). `Err` = something else is in its place, a
-/// repo out of an archive say, whose config names programs: nothing may run in there. Or its folder was emptied and its branch isn't merged: a check in
-/// the project folder instead would vouch for work that isn't there.
+/// repo out of an archive say, whose config names programs: nothing may run in there. Or its folder is gone or was emptied and its branch isn't merged
+/// (`lost`): a check in the project folder instead would vouch for work that isn't there.
 pub fn own(project: &Path, step: u32) -> Result<Option<PathBuf>, String> {
     let branch = branch_name(step);
     match there(project, step) {
         Some(wt) if !crate::trust::made_for(&wt, project) => Err(not_its(&wt, &branch)),
-        None if dir(project, step).exists() && branch_exists(project, &branch)? && !is_ancestor(project, &branch, "HEAD") =>
-            Err(format!("{0} is empty, and branch {branch} isn't merged. Get the worktree back in a terminal: `git worktree add -f \"{0}\" {branch}`", dir(project, step).display())),
+        None if lost(project, step)? =>
+            Err(format!("{0} is {1}, and branch {branch} isn't merged. Get the worktree back in a terminal: `git worktree add -f \"{0}\" {branch}`", dir(project, step).display(), if dir(project, step).exists() { "empty" } else { "gone" })),
         wt => Ok(wt),
     }
+}
+/// The folder of step `step`'s worktree is gone or empty, and its branch has work that isn't in the main tree. (No folder and git is off in the project:
+/// nobody can say, so no. The step's merge waits for git as well, and it is checked again before that, `AutoMem::merge_go`.)
+fn lost(project: &Path, step: u32) -> Result<bool, String> {
+    if there(project, step).is_some() || !project.join(".git").exists() { return Ok(false); }
+    if !dir(project, step).exists() && crate::git::may_run(project).is_err() { return Ok(false); }
+    let branch = branch_name(step);
+    Ok(branch_exists(project, &branch)? && !is_ancestor(project, &branch, "HEAD"))
+}
+/// `own` for a chat that goes on with the step: a worktree that is `lost` is made again from its branch.
+pub fn own_again(project: &Path, step: u32) -> Result<Option<PathBuf>, String> {
+    if !lost(project, step)? { return own(project, step); }
+    let (branch, wt) = (branch_name(step), dir(project, step));
+    let _ = git(project, &["worktree", "prune"]);
+    // (Not `-f`: git refuses a branch that is checked out somewhere else, a worktree that was moved say.)
+    let add = ["worktree", "add", &wt.to_string_lossy(), &branch];
+    match git(project, &add) {
+        Ok((true, ..)) => Ok(Some(wt)),
+        Ok((_, out, err)) => Err(format!("git {} failed: {}", add.join(" "), if err.is_empty() { out } else { err })),
+        Err(e) => { undo_folder(project, &wt); Err(e) }
+    }
+}
+/// The project whose worktree of step `step` the folder `cwd` is, or is in.
+pub fn project_of(cwd: &Path, step: u32) -> Option<&Path> {
+    let is = |p: Option<&Path>, name: &str| p.and_then(Path::file_name).is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name));
+    cwd.ancestors().find(|d| is(Some(d), &format!("board-{step}")) && is(d.parent(), ".worktrees"))?.parent()?.parent()
 }
 fn not_its(wt: &Path, branch: &str) -> String { format!("{} is not the worktree of branch {branch}; move it away by hand", wt.display()) }
 
@@ -156,11 +182,15 @@ pub fn create(project: &Path, step: u32) -> Result<PathBuf, String> {
 /// Take back a `worktree add` that was stopped halfway: the next `create` would take the half-filled folder for a finished worktree.
 /// Neither the folder nor the branch was there before that command, so nothing in them is anyone's work.
 fn undo_add(project: &Path, branch: &str, wt: &Path) {
+    undo_folder(project, wt);
+    let _ = git(project, &["branch", "-d", branch]);
+}
+/// `undo_add` that leaves the branch.
+fn undo_folder(project: &Path, wt: &Path) {
     let _ = std::fs::remove_file(wt.join(".git")); // first: what is left of it must never pass for a worktree
     let _ = std::fs::remove_dir_all(wt);
     let _ = git(project, &["worktree", "unlock", &wt.to_string_lossy()]); // git locks a worktree while it is being made, and `prune` skips a locked one
     let _ = git(project, &["worktree", "prune"]);
-    let _ = git(project, &["branch", "-d", branch]);
 }
 
 /// Merge branch `board/<step>` into the branch checked out in the main tree: fast-forward when possible, else a merge
@@ -781,6 +811,56 @@ mod tests {
             assert!(own(&p, 1).is_err(), "{}", to.display());
         }
         assert_eq!(took(&ran), "");
+        cleanup(&p);
+    }
+
+    /// The folder is gone and the branch isn't merged: a check in the project folder instead would vouch for work that isn't there.
+    #[test]
+    fn a_lost_worktree_isnt_checked_in_the_project_folder() {
+        use crate::git::by_hand;
+        let p = repo("lost");
+        let wt = create(&p, 1).unwrap();
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert_eq!(own(&p, 1), Ok(None), "its branch has no work of its own");
+        git_ok(&p, &["worktree", "prune"]).unwrap(); git_ok(&p, &["branch", "-d", "board/1"]).unwrap();
+        let wt = create(&p, 1).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap(); commit(&wt, "step");
+        for forgotten in [false, true] {
+            std::fs::remove_dir_all(&wt).unwrap();
+            if forgotten { git_ok(&p, &["worktree", "prune"]).unwrap(); }
+            let e = own(&p, 1).unwrap_err();
+            assert!(e.contains("is gone") && e.contains("isn't merged") && e.ends_with(&format!("`git worktree add -f \"{}\" board/1`", wt.display())), "{e}");
+            by_hand(&p, &["worktree", "add", "-q", "-f", &wt.to_string_lossy(), "board/1"]);
+            assert_eq!(own(&p, 1), Ok(Some(wt.clone())), "what it says to do works");
+        }
+        // For a chat that goes on with the step it is made again, emptied or gone, but not while the branch is checked out somewhere else.
+        for emptied in [false, true] {
+            std::fs::remove_dir_all(&wt).unwrap();
+            if emptied { std::fs::create_dir(&wt).unwrap(); }
+            assert_eq!(own_again(&p, 1), Ok(Some(wt.clone())));
+            assert!(wt.join("b.txt").exists() && own(&p, 1) == Ok(Some(wt.clone())));
+        }
+        let moved = p.join(".worktrees/moved");
+        git_ok(&p, &["worktree", "move", &wt.to_string_lossy(), &moved.to_string_lossy()]).unwrap();
+        assert!(own_again(&p, 1).unwrap_err().contains("moved") && !wt.exists());
+        git_ok(&p, &["worktree", "move", &moved.to_string_lossy(), &wt.to_string_lossy()]).unwrap();
+        // Stopped halfway: no half-filled folder is left to pass for the worktree, and the branch stays.
+        std::fs::remove_dir_all(&wt).unwrap();
+        let hook = Hook::set(&p, "post-checkout");
+        WRITE_SECS.set(Some(3));
+        let e = own_again(&p, 1).unwrap_err();
+        WRITE_SECS.set(None); hook.release();
+        assert!(e.contains("was stopped") && there(&p, 1).is_none() && branch_exists(&p, "board/1") == Ok(true), "{e}");
+        assert_eq!(own_again(&p, 1), Ok(Some(wt.clone())));
+        for (dir, step, is) in [(wt.clone(), 1, true), (wt.join("src/ui"), 1, true), (wt.clone(), 2, false), (p.clone(), 1, false)] { assert_eq!(project_of(&dir, step), is.then_some(p.as_path()), "{}", dir.display()); }
+        // Git is off in the project: nobody can say, and the merge waits for git too.
+        std::fs::remove_dir_all(&wt).unwrap();
+        std::fs::create_dir(p.join("got")).unwrap(); std::fs::write(p.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap();
+        assert_eq!(own(&p, 1), Ok(None));
+        std::fs::remove_dir_all(p.join("got")).unwrap();
+        assert!(own(&p, 1).is_err());
+        git_ok(&p, &["merge", "-q", "--ff-only", "board/1"]).unwrap();
+        assert_eq!(own(&p, 1), Ok(None), "merged");
         cleanup(&p);
     }
 

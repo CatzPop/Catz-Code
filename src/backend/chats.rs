@@ -688,8 +688,17 @@ impl Backend {
         })
     }
 
+    /// May chat `id` be picked back up in `cwd`? Not in the place of its board step's worktree when something else is there, or nothing while the
+    /// step's branch isn't merged (`worktree::own`).
+    fn may_resume_in(&self, id: &str, cwd: &str) -> Result<(), String> {
+        let step = chat_meta(id)["boardStep"].as_u64().map(|x| x as u32).or_else(|| self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id)?.board_step);
+        let Some((project, step)) = step.and_then(|n| Some((crate::worktree::project_of(std::path::Path::new(cwd), n)?, n))) else { return Ok(()) };
+        crate::worktree::own(project, step).map(|_| ())
+    }
+
     /// `model` / `add_dirs` None = what this chat used last time (chat-meta), else Claude Code's default / none.
     pub(super) fn start_chat(&self, id: &str, resume: bool, cwd: &str, name: Option<String>, mode: Option<String>, model: Option<String>, add_dirs: Option<Vec<String>>) -> Result<ChatRef, String> {
+        if resume { self.may_resume_in(id, cwd)?; }
         let known = chat_meta_known();
         let meta = chat_meta(id);
         let given = [("permissionMode", mode.is_some()), ("name", name.is_some() && !resume), ("model", model.is_some()), ("addDirs", add_dirs.is_some()), ("cwd", !resume)];
@@ -973,6 +982,7 @@ impl Backend {
                 let snap = self.snapshot.read().unwrap().clone();
                 let known = snap.sessions.iter().find(|s| s.session_id == id);
                 let cwd = cwd.map(String::from).or(known.map(|k| k.cwd.clone())).unwrap_or_default();
+                self.may_resume_in(id, &cwd)?; // (first: it knows the way back to a worktree that is gone)
                 if !is_dir(&cwd) { return Err("Folder not found for this session".into()); }
                 let (prev_name, prev_mode) = match &prev { Some(p) => { let g = p.lock().unwrap(); (g.name.clone(), Some(g.permission_mode.clone())) } None => (None, None) };
                 let name = prev_name.or(vstr(&chat_meta(id), "name").map(Into::into)).or(known.map(|k| k.name.clone()));
@@ -1283,6 +1293,7 @@ impl Backend {
     /// Restart a running, idle chat in place (same session, `--resume`) so it picks up its saved folders.
     pub(super) fn restart_chat(&self, id: &str, c: &ChatRef) -> Result<ChatRef, String> {
         let (cwd, name, mode) = { let g = c.lock().unwrap(); (g.cwd.clone(), g.name.clone(), g.permission_mode.clone()) };
+        self.may_resume_in(id, &cwd)?; // (before the running one is ended)
         let removed = self.chats.map.lock().unwrap().remove(id); // map guard dropped before we lock the chat
         let old = removed.unwrap_or_else(|| c.clone());
         old.lock().unwrap().kill();
