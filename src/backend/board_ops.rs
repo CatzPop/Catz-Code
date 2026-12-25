@@ -1047,18 +1047,22 @@ impl Backend {
         if let Some(m) = self.board_mem.lock().unwrap().get_mut(project).filter(|m| mine(m)) { m.check_tip(id, tip); }
     }
     /// Git is on in the project folder again, as far as the last look goes: the merge that step `id` waits for (`AutoMem::merges_due`). Runs on the job worker.
-    fn board_merge_due(&self, project: &str, id: u32) {
+    /// False = its chat is on it, so it wasn't tried.
+    fn board_merge_due(&self, project: &str, id: u32) -> bool {
         // (Its gate moved on, or its chat went to work, while this waited for the job worker.)
         let stands = self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.merge_stands(id));
         let at_work = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).is_some_and(chat_on_it);
         if stands && !at_work { self.board_gate_apply(project, id, crate::gate::Action::Done); }
         if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.merge_tried(id, now_ms()); }
+        !(stands && at_work)
     }
     /// Step `step`'s check is wanted again: what waited for its merge isn't what was checked. Runs on the job worker.
     fn board_check_again(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step) {
         let (id, command) = (step.id, board.check_for(step.id).unwrap_or("").to_string());
         let go = { let mut mem = self.board_mem.lock().unwrap(); let Some(m) = mem.get_mut(project) else { return };
-            let ctx = crate::board::GateCtx { effort: None, model: None, files: step.files.as_deref(), command: &command };
+            // (A gate that passed starts over: at the level its step had come to.)
+            let (effort, model) = m.gates.get(&id).map(|g| (g.attempt.effort.clone(), g.attempt.model.clone())).unwrap_or_default();
+            let ctx = crate::board::GateCtx { effort: effort.as_deref(), model: model.as_deref(), files: step.files.as_deref(), command: &command };
             if board.shared_checks && !command.trim().is_empty() { m.gate_queue(id, &ctx, now_ms()); false } else { m.solo_ask(id, &ctx, now_ms()) } };
         self.board_checks_save();
         if go { self.board_gate_run(GateWork::Check { project: project.to_string(), id, command }); }
@@ -1416,7 +1420,8 @@ impl Backend {
                         if new {
                             self.board_pause_tell(&board, id, crate::board::MERGE_WAITS);
                             // Once, so a [x] the user makes meanwhile stands. (A follow-up in a step that was through leaves it done, as in `board_gate_result_n`; what depends on it waits all the same, `auto_step`.)
-                            if !(follow && step.status == Status::Done) && own_run_dir(project, id).is_some() { self.board_reopen(project, &[id]); }
+                            if own_run_dir(project, id).is_none() { if step.status == Status::Done && let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.was_through(id); } } // (merged and cleaned up long ago)
+                            else if !(follow && step.status == Status::Done) { self.board_reopen(project, &[id]); }
                         }
                         return None;
                     }
@@ -1527,7 +1532,9 @@ impl Backend {
             let Some(step) = board.step(id) else { return };
             // It passed and waits for its merge: that looks by itself whether there is something new to check, and a new wait would take off a [x] the user made.
             if step.worktree && b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.merge_stands(id)) {
-                if gitops::git_far_now(&project).is_none() { b.board_merge_due(&project, id); } else { b.toast(format!("Step {}: {}", step_name(&board, id), crate::board::MERGE_WAITS), false); }
+                if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.tries_back(id); }
+                if gitops::git_far_now(&project).is_some() { b.toast(format!("Step {}: {}", step_name(&board, id), crate::board::MERGE_WAITS), false); }
+                else if !b.board_merge_due(&project, id) { b.toast(format!("Step {} passed; its work goes into the main tree once its chat has stopped", step_name(&board, id)), false); }
                 return;
             }
             // A worktree step with no check "re-runs" its merge.
@@ -1635,7 +1642,9 @@ impl Backend {
             .then(|| snap.boards.get(project).map_or_else(|| sref(id), |bd| step_name(bd, id))) };
         if let Some(name) = pending { self.toast(format!("Step {name}'s check or review is under way; the dashboard ticks it off when it passes"), false); return; }
         // It passed and waits for its merge: nothing to finish, and a new chat's fresh gate would forget that wait.
-        if self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.merge_stands(id)) {
+        // (Not with its `Worktree:` line taken out meanwhile: nothing is merged then.)
+        let own_tree = self.snapshot.read().unwrap().boards.get(project).and_then(|b| b.step(id)).is_none_or(|s| s.worktree);
+        if own_tree && self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.merge_stands(id)) {
             let name = self.snapshot.read().unwrap().boards.get(project).map_or_else(|| sref(id), |bd| step_name(bd, id));
             self.toast(format!("Step {name}: {}", crate::board::MERGE_WAITS), false); return;
         }
@@ -2611,13 +2620,15 @@ mod tests {
         b.toasts.lock().unwrap().clear(); b.board_resolve(&tree, 1, None, None);
         assert!(b.toasts.lock().unwrap().iter().any(|t| !t.error && t.text.contains(crate::board::MERGE_WAITS)));
         // The commit is noted for a shared run too.
-        let share = project("share", "# Board: t\nChecks: shared\nCheck: echo fine\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nFiles: a.txt\n");
+        let share = project("share", "# Board: t\nChecks: shared\nCheck: echo fine\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nFiles: a.txt\n\n## [x] 2. b\nWorktree: yes\nCheck: none\nFiles: b.txt\n");
         crate::trust::grant(&share).unwrap();
         let sp = std::path::Path::new(&share); crate::worktree::create(sp, 1).unwrap();
         fs::create_dir(sp.join("got")).unwrap(); fs::write(sp.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap();
         let mut all = load_projects(); all.push(Project { name: "share".into(), path: share.clone() }); save_projects(&all).unwrap();
-        b.board_check_rerun(&share, 1);
-        until("the shared one waits for its merge", &|| { b.poke(); paused(&share, 1, crate::board::MERGE_WAITS) });
+        // (Step 2 was merged and cleaned up before: it stays done, whatever its chat is asked meanwhile.)
+        for id in [1, 2] { b.board_check_rerun(&share, id); }
+        until("the shared ones wait for their merge", &|| { b.poke(); [1, 2].iter().all(|id| paused(&share, *id, crate::board::MERGE_WAITS)) });
+        until("the finished one counts as such", &|| b.board_mem.lock().unwrap()[&share].follow_up(2)); assert!(ticked(&share, 2) && !b.board_mem.lock().unwrap()[&share].follow_up(1));
         let tip = branch_tip(&share, 1); assert!(tip.is_some() && b.board_owed(&share).gates[0].1.merge == tip);
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(tree_ran() == [false; 3] && ticked(&tree, 2) && !tp.join("late.txt").exists() && [1, 2].iter().all(|id| paused(&tree, *id, crate::board::MERGE_WAITS)));
@@ -2627,7 +2638,7 @@ mod tests {
           { let mem = b.board_mem.lock().unwrap(); assert!(mem[&tree].undone_stands(1) && mem[&tree].merge_stands(1)); }
           fs::remove_dir(&f).unwrap(); fs::rename(&aside, &f).unwrap(); }
         for p in [&new, &far, &tree, &share] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
-        until("the shared one's merge", &|| { b.poke(); ticked(&share, 1) });
+        until("the shared ones' merge", &|| { b.poke(); [1, 2].iter().all(|id| ticked(&share, *id) && gate(&share, *id).is_some_and(|g| g.phase == P::Passed)) });
         until("the project's too, and the merges", &|| { b.poke(); tree_ran()[2] && [1, 2, 3].iter().all(|id| ticked(&tree, *id) && gate(&tree, *id).is_some_and(|g| g.phase == P::Passed)) });
         until("the late commit is in, checked", &|| tp.join("late.txt").exists()); assert_eq!(tree_ran(), [false, true, true], "only what had changed was checked again");
         until("nothing is left undone", &|| !b.board_mem.lock().unwrap()[&tree].undone_stands(1));

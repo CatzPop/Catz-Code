@@ -609,6 +609,8 @@ impl AutoMem {
     }
     /// The turn that just ended in step `id`'s chat was a follow-up in a step that was already done: not the reviewer's to judge.
     pub fn follow_up(&self, id: u32) -> bool { self.follow.contains(&id) }
+    /// Step `id` was through before this: what its chat does from now on is a follow-up.
+    pub fn was_through(&mut self, id: u32) { self.follow.insert(id); }
     /// `gate_decide` with the reviewer's word on a passed check (`verdict`) or the triage of a failed one (`triage`); None = not asked.
     #[allow(clippy::too_many_arguments)]
     pub fn gate_decide_v(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, verdict: Option<&crate::gate::Verdict>, triage: Option<&crate::gate::Triage>, ctx: &GateCtx, now: f64) -> crate::gate::Action {
