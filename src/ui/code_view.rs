@@ -48,7 +48,7 @@ impl Live {
     fn all(&self) -> usize { self.new.len() - usize::from(self.end && self.new.ends_with('\n')) }
 }
 /// So long after a call is over its file may still be read; then it counts as failed.
-const LAND: Duration = Duration::from_secs(3);
+const LAND: Duration = Duration::from_secs(15);
 #[derive(Debug)]
 enum Todo { Read(Read), /** "Take Claude's": the text that was on screen then, and whether it was clicked (else `tick` asked, as nothing was unsaved). */ Theirs(Option<Arc<Disk>>, bool), /** The last run's text, read when this one was typed in already. */ Late(Kept) }
 /// What takes long in a big file: a text from what the disk holds, and `Editor::reload` (the text it is for, the new one, how far its colours go).
@@ -112,6 +112,8 @@ impl Doc {
             if base.raw.len() > BIG { return; }
             // (The whole file goes: not over unsaved text. The two meet when it lands.)
             let all = base.raw.replace("\r\n", "\n");
+            // (Twice in the file or in the user's text: which one Claude means isn't sure before it lands.)
+            if !whole && [&all, &e.text.raw().replace("\r\n", "\n")].iter().any(|t| t.matches(full.0.as_str()).nth(1).is_some()) { return; }
             let at = if whole { if e.text.dirty() { return; } e.text.place_of(&all) } else if full.0.is_empty() || !all.contains(&full.0) { None } else { e.text.place_of(&full.0).map(|(a, b)| (a, if full.0.ends_with('\n') { editor::Pos { line: b.line - 1, byte: e.text.line(b.line - 1).len() } } else { b })) };
             let Some((a, b)) = at else { return };
             e.foreign(a, b, ""); e.text.live = Some(a);
@@ -130,11 +132,19 @@ impl Doc {
         e.text.live = None;
         self.over = l.id.clone();
         let (alone, now, typed) = (l.alone(), disk.clone().unwrap_or(l.base.clone()), e.text.dirty());
-        let ok = e.text.merge(&alone, &now.raw);
+        let ok = !editor::other_ends(&l.base.raw, &now.raw) && e.merge(&alone, &now.raw);
         if ok || !typed { if typed || e.text.equals(&now.raw) { e.text.saved(now); } else { e.reload(&self.path, now); } }
         if disk.is_some() && (ok || !typed) { (self.there, self.err) = (true, None); }
         if disk.is_none() && !self.there && !e.text.dirty() { (self.ed, self.say) = (None, Some(GONE.into())); }
+        // (Half of Claude's code: it isn't saved by a Ctrl+S from before.)
+        if disk.is_none() && !ok && typed { self.again = false; self.told = Some("Claude's change didn't go through. You typed in it, so what was written of it is still in your text.".into()); }
         ok || !typed
+    }
+    /// The user's text without what Claude is writing in it, if the two can be told apart: that is what is kept for the next start.
+    fn own(&self) -> Option<String> {
+        let (l, e) = (self.live.as_ref()?, self.ed.as_ref()?);
+        let mut o = Editor::new("", Arc::new(Disk { hash: 0, raw: e.text.raw(), enc: Enc::Utf8 }));
+        o.merge(&l.alone(), &l.base.raw).then(|| o.text.raw())
     }
     fn unsaved(&self) -> bool { self.kept.is_some() || self.ed.as_ref().is_some_and(|e| e.text.dirty()) }
     fn base(&self) -> Option<u64> { self.ed.as_ref().filter(|_| self.there).map(|e| e.text.base().hash) }
@@ -163,7 +173,11 @@ impl Desk {
                 if matches!(s, Saved::Done(_) | Saved::Left(..)) { d.todo.retain(|t| matches!(t, Todo::Late(_))); d.tries = 0; }
                 match s {
                     Saved::Done(hash) | Saved::Left(hash, _) => if let (Some(s), Some(e)) = (sent, &mut d.ed) { e.text.saved(Arc::new(Disk { hash, ..(*s).clone() })); (d.there, d.clash, d.err) = (true, None, left); },
-                    Saved::Clash(r) => { d.again = false; if let Read::Busy(e) = &r { d.err = Some(format!("Not saved: {e}")); } self.read(&k, r); }
+                    Saved::Clash(r) => { d.again = false; if let Read::Busy(e) = &r { d.err = Some(format!("Not saved: {e}")); }
+                        let news = matches!(r, Read::Text(_));
+                        self.read(&k, r);
+                        // Put together with what is there now: then it is saved after all.
+                        if let Some(d) = self.docs.get_mut(&k).filter(|d| news && d.clash.is_none() && d.todo.is_empty() && d.unsaved()) { d.again = true; } }
                     Saved::Failed(e) => { d.again = false; d.err = Some(format!("Not saved: {e}")); }
                 }
             }
@@ -258,7 +272,7 @@ impl Desk {
             if there { renewed(&mut d.ready, e, &path, disk); d.there = true; } else { (d.was, d.say) = (d.ed.take(), Some(GONE.into())); }
         } else if there && e.text.equals(&disk.raw) { e.text.saved(disk); (d.there, d.clash, d.err) = (true, None, None); }
         // Both changed it, but not the same lines: both changes stay, the user's still unsaved.
-        else if there && d.there && d.clash.is_none() && disk.raw.len().max(e.text.base().raw.len()) <= BIG && { let base = e.text.base().clone(); e.text.merge(&base.raw, &disk.raw) } { e.text.saved(disk); d.err = None; d.ready.clear(); } else {
+        else if there && d.there && d.clash.is_none() && disk.raw.len().max(e.text.base().raw.len()) <= BIG && { let base = e.text.base().clone(); !editor::other_ends(&base.raw, &disk.raw) && e.merge(&base.raw, &disk.raw) } { e.text.saved(disk); d.err = None; d.ready.clear(); } else {
             // (Its scroll stays when the file changes once more.)
             let ed = match d.clash.take() { Some(mut c) if c.disk.is_some() => { renewed(&mut d.ready, &mut c.ed, &path, disk.clone()); c.ed } _ => opened(&mut d.ready, &path, disk.clone()) };
             d.clash = Some(Clash { disk: Some(disk), there, say: String::new(), ed });
@@ -301,7 +315,7 @@ impl Desk {
     }
     fn unsaved_sig(&self) -> Vec<(String, u64, Option<u64>)> { let mut v: Vec<_> = self.docs.iter().filter(|(_, d)| d.unsaved()).map(|(k, d)| (k.clone(), d.ed.as_ref().map_or(0, |e| e.text.version), d.kept.as_ref().map_or(d.base(), |k| k.base))).collect(); v.sort(); v }
     fn to_json(&self) -> Value {
-        json!({ "files": self.docs.values().filter(|d| d.unsaved()).map(|d| { let (raw, base, enc) = match (&d.kept, &d.ed) { (None, Some(e)) => (e.text.raw(), d.base(), e.text.base().enc), (k, _) => k.as_ref().map_or_else(|| (String::new(), None, Enc::Utf8), |k| (k.text.raw.clone(), k.base, k.text.enc)) };
+        json!({ "files": self.docs.values().filter(|d| d.unsaved()).map(|d| { let (raw, base, enc) = match (&d.kept, &d.ed) { (None, Some(e)) => (d.own().unwrap_or_else(|| e.text.raw()), d.base(), e.text.base().enc), (k, _) => k.as_ref().map_or_else(|| (String::new(), None, Enc::Utf8), |k| (k.text.raw.clone(), k.base, k.text.enc)) };
             json!({ "path": d.path, "base": base, "enc": Enc::ALL.iter().position(|e| *e == enc), "raw": raw }) }).collect::<Vec<_>>() })
     }
     fn load(&mut self, v: &Value) {
@@ -434,7 +448,7 @@ impl CodeUi {
             if b.live_code().values().any(|v| v.id == l.id) { l.seen = Instant::now(); } else if l.seen.elapsed() > LAND { d.landed(None); }
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        let mut want: Vec<String> = desk.docs.values().filter(|d| d.seen.is_some_and(|t| t.elapsed() < Duration::from_millis(2500))).map(|d| d.path.clone()).collect();
+        let mut want: Vec<String> = desk.docs.values().filter(|d| d.live.is_some() || d.seen.is_some_and(|t| t.elapsed() < Duration::from_millis(2500))).map(|d| d.path.clone()).collect();
         want.sort();
         if want.is_empty() { desk.sent.clear(); } else if want != desk.sent || desk.asked.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { files.ask(Ask::Watch(want.clone())); (desk.sent, desk.asked) = (want, Some(Instant::now())); }
         // Files nobody looked at for long make room (never one with unsaved text).
@@ -574,7 +588,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     // Claude's code goes into the text as it is typed out; a call that failed takes it out again.
     if let Some((l, f)) = call.filter(|_| live.as_deref().map(norm_path).as_ref() == Some(&k)).and_then(|l| Some((l, l.full.as_ref()?))) { st.typed(ui, chat, l); d.write(&l.id, l.name == "Write", f, st.typed.get(chat).map_or(l.total, |t| t.shown as usize)); }
     if d.live.as_ref().is_some_and(|l| edits.iter().any(|x| x.tool_id == l.id && x.state == crate::code::State::Failed)) { d.landed(None); }
-    if !st.pick.contains_key(chat) { if let Some(e) = &mut d.ed { e.chase = e.text.live; } }
+    if !st.pick.contains_key(chat) { if let Some(e) = d.ed.as_mut().filter(|_| d.live.as_ref().is_some_and(|l| call.is_some_and(|c| c.id == l.id))) { e.chase = e.text.live; } }
     let mut x = right.right() - 14.0;
     if busy && claude.is_some() {
         let follow = !st.pick.contains_key(chat);
@@ -855,6 +869,23 @@ mod tests {
         let mut d = Desk::default(); d.docs.insert("a".into(), Doc { path: "a".into(), ..Default::default() }); d.read("a", Read::Gone); writes(&mut d, "1", "", "x\n", 1); d.docs.get_mut("a").unwrap().landed(None); assert!(d.docs["a"].ed.is_none());
         // Changed on both sides without a call on screen: put together, unless it is the same line.
         let mut d = open("one\ntwo\nthree\n"); typed(&mut d, "my "); d.read("a", disk("one\ntwo\n3\n")); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved(), d.docs["a"].clash.is_none()), ("my one\ntwo\n3\n", true, true)); assert!(undo(&mut d)); assert!(!d.docs["a"].unsaved());
+    }
+    /// What a review found: each of these crashed, lost text or saved the wrong one.
+    #[test]
+    fn what_must_not_happen_while_claude_writes() {
+        let start = || { let mut d = open("one\ntwo\nthree\n"); writes(&mut d, "1", "two\n", "a long new line\nb\n", 11); d };
+        // Claude's place lies in what the user replaces.
+        let mut d = start(); { let t = &mut d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text; t.select_all(); t.type_text("é\né"); } writes(&mut d, "1", "two\n", "a long new line\nb\n", 17);
+        // It fails after a Ctrl+S, and the user had typed in it: half a piece isn't saved.
+        let mut d = start(); put(&mut d, "long", "my "); assert!(d.save("a").is_none() && d.docs["a"].again); assert!(!d.docs.get_mut("a").unwrap().landed(None)); assert!(!d.docs["a"].again && d.docs["a"].told.is_some());
+        // What is kept for the next start is the user's alone.
+        let mut d = start(); put(&mut d, "three", "my "); assert_eq!(d.to_json()["files"][0]["raw"], "one\ntwo\nmy three\n");
+        // Ctrl+S finds another text, and the two go together: it is saved after all.
+        let mut d = open("one\ntwo\nthree\n"); typed(&mut d, "my "); assert!(d.save("a").is_some()); d.got(Got::Saved("a".into(), Saved::Clash(disk("one\ntwo\n3\n")))); assert!(d.docs["a"].again && d.docs["a"].clash.is_none()); assert!(matches!(d.save("a"), Some(Ask::Save { raw, .. }) if raw == "my one\ntwo\n3\n"));
+        // The user's own copy of what Claude replaces stays.
+        let mut d = open("one\ntwo\n"); typed(&mut d, "two\n"); writes(&mut d, "1", "two\n", "2\n", 1); assert_eq!(raw(&d), "two\none\ntwo\n"); d.read("a", disk("one\n2\n")); assert_eq!(raw(&d), "two\none\n2\n");
+        // Other line ends on the disk are for the user to pick.
+        let mut d = open("one\r\ntwo\r\n"); typed(&mut d, "my "); d.read("a", disk("one\ntwo\n")); assert!(d.docs["a"].clash.is_some());
     }
     /// Any typing of the user while Claude types, in any order: at the end both are there, and Ctrl+Z leads back to the file.
     #[test]

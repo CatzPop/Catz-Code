@@ -145,6 +145,11 @@ fn pieces(raw: &str) -> Piece {
     if let Some(l) = out.last_mut() { if l.1 == Eol::CrLf { l.0.push('\r'); } l.1 = Eol::None; }
     out
 }
+/// The two have other line ends: that isn't seen by `merge`, which goes by the lines' text.
+pub fn other_ends(a: &str, b: &str) -> bool {
+    let ends = |s: &str| { let (all, cr) = (s.matches('\n').count(), s.matches("\r\n").count()); (all > cr, cr > 0) };
+    a.contains('\n') && b.contains('\n') && ends(a) != ends(b)
+}
 fn parse(raw: &str) -> Vec<Line> { pieces(raw).into_iter().map(|(t, e)| Line::new(t, e)).collect() }
 /// A text as one string, for a thread to work on. `odd` = the lines whose own text ends in a `\r` before a lone `\n`: read back they would end in `\r\n`
 /// (see `Piece`). With both, `lines` gives the very same lines.
@@ -596,8 +601,8 @@ impl Text {
         let pos = |i: usize| Pos { line: t[..i].matches('\n').count(), byte: i - t[..i].rfind('\n').map_or(0, |n| n + 1) };
         Some((pos(i), pos(i + s.len())))
     }
-    /// What `base` became elsewhere (`theirs`) goes into this text, which the user made from `base`, too. False = both changed the same lines: nothing is done.
-    pub fn merge(&mut self, base: &str, theirs: &str) -> bool {
+    /// What `base` became elsewhere (`theirs`) goes into this text, which the user made from `base`, too. None = both changed the same lines: nothing is done.
+    fn merge(&mut self, base: &str, theirs: &str) -> Option<Vec<Shift>> {
         let (b, t) = (pieces(base), pieces(theirs));
         let (news, mine) = {
             let (mut ids, mut n) = (HashMap::new(), [vec![], vec![], vec![]]);
@@ -609,14 +614,16 @@ impl Text {
         let meet = |x: &Range<usize>, y: &Range<usize>| if x.is_empty() || y.is_empty() { x.start <= y.end && y.start <= x.end } else { x.start < y.end && y.start < x.end };
         let news: Vec<_> = news.into_iter().filter(|x| !mine.iter().any(|y| same(x, y))).collect();
         // (Lines put behind the last one, or its end gone: which line end goes with them isn't said, so it counts as the same lines.)
-        if news.iter().any(|x| (x.0.end == b.len() && (x.0.is_empty() || x.1.is_empty())) || mine.iter().any(|y| meet(&x.0, &y.0))) { return false; }
+        if news.iter().any(|x| (x.0.end == b.len() && (x.0.is_empty() || x.1.is_empty())) || mine.iter().any(|y| meet(&x.0, &y.0))) { return None; }
+        let mut shifts = vec![];
         for (o, n) in news.into_iter().rev() {
             let above = |f: &dyn Fn(&(Range<usize>, Range<usize>)) -> usize| mine.iter().filter(|m| m.0.end <= o.start).map(f).sum::<usize>();
             let at = o.start + above(&|m| m.1.len()) - above(&|m| m.0.len());
             let (from, to) = (self.start(at), self.start(at + o.len()));
+            shifts.push(Shift { at, old: o.len(), new: n.len() });
             self.foreign(from, to, &t[n].iter().map(|l| format!("{}{}", l.0, l.1.s())).collect::<String>());
         }
-        true
+        Some(shifts)
     }
     /// Make the lines the disk's.
     fn renew(&mut self, disk: &Disk) -> News {
@@ -1178,8 +1185,10 @@ impl Editor {
         let old = b.line - a.line + 1;
         self.follow(&[Shift { at: a.line, old, new: 1 + new.matches('\n').count() }]);
     }
+    /// `Text::merge`; what is on screen stays where it is. False = it can't be done.
+    pub fn merge(&mut self, base: &str, theirs: &str) -> bool { let s = self.text.merge(base, theirs); if let Some(s) = &s { self.follow(s); } s.is_some() }
     /// Where Claude writes: `s` goes in there, with the file's usual line ends.
-    pub fn write_on(&mut self, s: &str) { if let Some(p) = self.text.live { let s = self.text.ours(s); self.foreign(p, p, &s); } }
+    pub fn write_on(&mut self, s: &str) { if let Some(p) = self.text.live.map(|p| self.text.clamp(p)) { let s = self.text.ours(s); self.foreign(p, p, &s); } }
     fn follow(&mut self, shifts: &[Shift]) {
         for y in std::iter::once(&mut self.scroll[1]).chain(self.others.values_mut().map(|v| &mut v.scroll[1])) {
         let top = (*y / ROW as f64) as usize;
