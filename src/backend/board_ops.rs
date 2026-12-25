@@ -2409,6 +2409,7 @@ mod tests {
         until("the board says that they wait", &|| { b.poke(); let s = b.snapshot.read().unwrap(); [&new, &far].iter().all(|p| s.board_auto.trust_waits.contains_key(*p) && s.board_auto.checks.get(*p).is_some_and(|c| c[&1].phase == P::Queued)) });
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(!ran(&new) && !ran(&far) && !b.snapshot.read().unwrap().board_auto.trust_waits.contains_key(&one));
+        until("a clean worktree's check has run and waits for its merge", &|| { b.poke(); tree_ran()[1] && b.snapshot.read().unwrap().board_auto.trust_waits.get(&tree).is_some_and(|w| w.len() == 3) });
         assert_eq!(tree_ran(), [false, true, false], "each by the folder it runs in");
         { let s = b.snapshot.read().unwrap(); let w = &s.board_auto.trust_waits[&tree]; assert!(w.len() == 3 && w[&2].is_none() && w[&3].is_none() && w[&1].as_ref().is_some_and(|w| w.contains(r"board-1\got\.git leads to another PC") && !w.contains("Git pane")), "{w:?}"); }
         // A worktree whose own `.git` leads somewhere else by now is no worktree of the project's repo.
