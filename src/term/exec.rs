@@ -414,7 +414,11 @@ impl Pending {
     /// Does the command run? The echo is complete and the cursor has left it (the shell read the Enter), and there is output, or `STARTING` went by.
     fn started(&self) -> bool {
         let v = self.view();
-        let Some(e) = v.echo_end else { return v.cut || self.echoed.load(Ordering::Relaxed) }; // the command scrolled it away, or cleared the screen
+        let Some(e) = v.echo_end else { // the command scrolled it away, or cleared the screen: maybe before `poll` saw it, then the prompt it was typed at is gone too
+            let sign: String = self.prompt.chars().take(2).collect(); // not all of it: it may end in half-typed text that is gone now
+            if !sign.trim().is_empty() && v.lines.first().is_some_and(|l| !l.starts_with(sign.trim_end())) { self.echoed.store(true, Ordering::Relaxed); }
+            return v.cut || self.echoed.load(Ordering::Relaxed);
+        };
         self.echoed.store(true, Ordering::Relaxed);
         v.cursor_line > e && (self.watch.quiet_for() >= STARTING || v.lines[e + 1..].iter().any(|l| !l.trim().is_empty()))
     }
@@ -765,6 +769,17 @@ mod tests {
         x.interrupt(Duration::ZERO);
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert_eq!(*lock(&f.typed), b"\x03");
+    }
+
+    #[test]
+    fn a_screen_cleared_before_the_echo_was_seen_does_not_hold_the_ctrl_c_back() {
+        let x = Exec::new(Session::fake(PROMPT.as_bytes(), 100, 30), Shell::Bash);
+        x.ready.store(true, Ordering::SeqCst);
+        assert!(matches!(x.run("clear; sleep 30", Duration::from_millis(50)), Ok(Outcome::Running { .. })));
+        x.session.feed(b"clear; sleep 30; and the rest\r\n\x1b[2J\x1b[H");
+        let t = Instant::now();
+        x.interrupt(Duration::ZERO);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     #[test]
