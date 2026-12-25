@@ -1073,6 +1073,23 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
     }
     /// Runs for ten minutes, so `STOPPED_BY` can leave a busy PC lots of time (`taskkill` alone can take many seconds there) and
     /// still tell a stopped command from one that was waited for.
+    /// A program that is ended while it still starts, or finds no memory, must fail with its exit code and not with a box on the user's screen.
+    /// (Asked of a check's shell that never runs: one that did show a box would show it to whoever runs the tests.)
+    #[cfg(windows)]
+    #[test]
+    fn what_a_check_starts_shows_no_error_box() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        #[link(name = "ntdll")]
+        unsafe extern "system" { fn NtQueryInformationProcess(process: *mut std::ffi::c_void, class: i32, info: *mut u32, size: u32, len: *mut u32) -> i32; }
+        const DEFAULT_HARD_ERROR_MODE: i32 = 12; // its lowest bit is 1 while the boxes are on (the other way round than in `SetErrorMode`)
+        let mut c = shell("exit 0").creation_flags(crate::util::CREATE_NO_WINDOW | windows_sys::Win32::System::Threading::CREATE_SUSPENDED).spawn().unwrap();
+        let mut mode = 0u32;
+        let r = unsafe { NtQueryInformationProcess(c.as_raw_handle(), DEFAULT_HARD_ERROR_MODE, &mut mode, 4, std::ptr::null_mut()) };
+        let _ = c.kill();
+        let _ = c.wait();
+        assert_eq!((r, mode & 1), (0, 0), "mode {mode:#x}");
+    }
+
     fn sleep_cmd() -> &'static str { if cfg!(windows) { "ping -n 600 127.0.0.1 > nul" } else { "sleep 600" } }
     const STOPPED_BY: Duration = Duration::from_secs(90);
 

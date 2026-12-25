@@ -472,6 +472,21 @@ pub fn pid_alive(pid: u32) -> bool {
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Whether Windows puts a box on screen when a program can't start ("... was unable to start correctly (0xc0000142)"), for this process and
+/// all it starts from now on. Off: the program just ends with that code. A stopped check needs it off: its hidden console ends with it, and
+/// what was still starting on that console fails like this.
+/// (Only `SEM_FAILCRITICALERRORS`: `SEM_NOGPFAULTERRORBOX` would also keep crashes out of Windows' own crash reports.)
+#[cfg(windows)]
+pub fn error_boxes(on: bool) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS};
+    unsafe { SetErrorMode(if on { GetErrorMode() & !SEM_FAILCRITICALERRORS } else { GetErrorMode() | SEM_FAILCRITICALERRORS }); }
+}
+/// The tests start and stop programs too, and have no `main` of ours: the C runtime calls this before theirs.
+#[cfg(all(test, windows))]
+#[used]
+#[unsafe(link_section = ".CRT$XCU")]
+static NO_ERROR_BOXES_IN_TESTS: extern "C" fn() = { extern "C" fn off() { error_boxes(false); } off };
+
 /// A Command for claude that never flashes a console window.
 pub fn claude_cmd() -> std::process::Command {
     let mut c = std::process::Command::new(claude_bin());

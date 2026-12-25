@@ -952,6 +952,8 @@ fn leave_kill_job(args: &[String]) -> Option<bool> {
 }
 
 fn main() -> eframe::Result {
+    // First of all, so everything started from here on has it. Not in a terminal: what the user starts there may say that a DLL is missing.
+    #[cfg(windows)] util::error_boxes(std::env::args().any(|a| a == "--term-host"));
     update::probe(&std::env::args().collect::<Vec<_>>()); // only with --update-probe (the update selftest's fake builds)
     if let Some(code) = autostart::watch_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --watch: waits for the app to end, starts it again after a crash; no window, tray or mutex
     if let Some(code) = areas_import_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --areas-import: no window, tray or mutex
