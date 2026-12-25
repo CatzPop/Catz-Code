@@ -593,6 +593,8 @@ pub struct Backend {
     /// Opens, watches and saves the Code tab's files, on threads of its own; and the unsaved texts of the last run, until the tab takes them.
     pub files: Arc<files::Files>,
     pub unsaved_code: Mutex<Option<Value>>,
+    /// Runs first when the app ends: the Code tab writes down what was typed last.
+    pub at_quit: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Touched files per chat, refreshed by their own thread; (hash of what changed, changes).
     changes_out: Mutex<(u64, Arc<HashMap<String, ChatChanges>>)>,
     /// Touched paths per chat, read incrementally from its transcript (key: the root the paths are named from).
@@ -669,7 +671,8 @@ impl Backend {
             live_poke: Mutex::new(ltx),
             feed_lock: Mutex::new(()),
             files: Arc::new(files::Files::start(repaint.clone())),
-            unsaved_code: Mutex::new((!passive).then(|| saved(files::unsaved_file()))),
+            unsaved_code: Mutex::new((!passive).then(|| saved(files::unsaved_file())).filter(|_| !is_unread(&files::unsaved_file()))),
+            at_quit: Mutex::new(None),
             repaint,
             last_levels: Mutex::new(HashMap::new()),
             live_ids: Mutex::new(HashSet::new()),
@@ -709,6 +712,8 @@ impl Backend {
         });
         b.clone().spawn_threads(rx, lrx, jrx);
         b.load_unread_files();
+        // (Until the tab has taken it in, nothing is written over it.)
+        if !passive && is_unread(&files::unsaved_file()) { let me = b.me.clone(); named("unsaved-code", move || { let v = load_when_readable(&files::unsaved_file(), false, Some); if let Some(b) = me.upgrade() { *b.unsaved_code.lock().unwrap() = Some(v.unwrap_or_else(|| json!({}))); (b.repaint)(); } }); }
         b
     }
 
@@ -1069,6 +1074,7 @@ impl Backend {
     /// `stop_chats` = false (tray "Restart"): leave the chat hosts and terminal hosts running; the next start reattaches them.
     pub fn shutdown(&self, stop_chats: bool) {
         self.quitting.store(true, Ordering::Relaxed);
+        if let Some(f) = &*self.at_quit.lock().unwrap() { f(); }
         let index = crate::search::quit(); // the search thread saves its index while the rest here goes on
         // First: a message you sent just before may still wait behind another job, and what it saves is flushed below.
         if !flush_jobs(&self.jobs, JOBS_WAIT) {

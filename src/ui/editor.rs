@@ -898,6 +898,10 @@ pub struct Out {
 #[derive(Default)]
 struct Find { open: bool, q: String, case: bool, from: Pos, /** Give the box the keyboard. */ grab: bool, hits: Vec<Pos>, fresh: Vec<Pos>, line: usize, of: Option<(u64, String, bool)> }
 
+/// How one pane looks at an editor, while another one that shows the same file is drawn.
+#[derive(Default)]
+struct View { scroll: [f64; 2], preedit: String, taps: (u8, f64, Pos2), took: (Pos, Pos), drag: Option<Pos2>, reveal: Option<bool> }
+
 /// A file open in the Code tab: its text and how it is looked at.
 pub struct Editor {
     pub text: Text,
@@ -914,6 +918,8 @@ pub struct Editor {
     moved: f64,
     widest: Option<(u64, u32)>,
     toks: (u64, HashMap<usize, (St, Toks)>),
+    /// The widget drawn last, whose scroll, press and preedit are the ones above, and the other panes'.
+    pane: Option<Id>, others: HashMap<Id, View>,
     /// What the last frame laid out: rows, bytes of text, and the right end of the longest run.
     drawn: (usize, usize, f32),
 }
@@ -926,14 +932,26 @@ pub fn focused(ctx: &egui::Context) -> bool { let f = ctx.memory(|m| m.focused()
 
 impl Editor {
     pub fn new(path: &str, disk: Arc<Disk>) -> Editor {
-        Editor { text: Text::new(path, disk), scroll: [0.0; 2], find: Find::default(), preedit: String::new(), taps: (0, -9.0, Pos2::ZERO), took: Default::default(), drag: None, reveal: None, moved: -9.0, widest: None, toks: (0, HashMap::new()), drawn: (0, 0, 0.0) }
+        Editor { text: Text::new(path, disk), scroll: [0.0; 2], find: Find::default(), preedit: String::new(), taps: (0, -9.0, Pos2::ZERO), took: Default::default(), drag: None, reveal: None, moved: -9.0, widest: None, toks: (0, HashMap::new()), pane: None, others: HashMap::new(), drawn: (0, 0, 0.0) }
+    }
+    /// The pane `id` is drawn now. One seen for the first time begins where the last one is.
+    fn turn_to(&mut self, id: Id) {
+        if self.pane == Some(id) { return; }
+        let Some(was) = self.pane.replace(id) else { return };
+        let v = self.others.remove(&id).unwrap_or_else(|| View { scroll: self.scroll, taps: (0, -9.0, Pos2::ZERO), ..Default::default() });
+        if self.others.len() > 16 { self.others.clear(); }
+        let old = View { scroll: std::mem::replace(&mut self.scroll, v.scroll), preedit: std::mem::replace(&mut self.preedit, v.preedit), taps: std::mem::replace(&mut self.taps, v.taps), took: std::mem::replace(&mut self.took, v.took), drag: std::mem::replace(&mut self.drag, v.drag), reveal: std::mem::replace(&mut self.reveal, v.reveal) };
+        self.others.insert(was, old);
     }
     /// The file holds something new (`Text::reload`): what is on screen stays where it is.
     pub fn reload(&mut self, path: &str, disk: Arc<Disk>) {
-        let top = (self.scroll[1] / ROW as f64) as usize;
+        let shifts = self.text.reload(path, disk);
+        for y in std::iter::once(&mut self.scroll[1]).chain(self.others.values_mut().map(|v| &mut v.scroll[1])) {
+        let top = (*y / ROW as f64) as usize;
         let mut by = 0i64;
-        for s in self.text.reload(path, disk) { if s.at + s.old <= top { by += s.new as i64 - s.old as i64; } else if s.at < top { by -= (top - s.at).saturating_sub(s.new) as i64; } }
-        self.scroll[1] = (self.scroll[1] + by as f64 * ROW as f64).max(0.0);
+        for s in &shifts { if s.at + s.old <= top { by += s.new as i64 - s.old as i64; } else if s.at < top { by -= (top - s.at).saturating_sub(s.new) as i64; } }
+        *y = (*y + by as f64 * ROW as f64).max(0.0);
+        }
     }
 
     fn widest(&mut self) -> u32 {
@@ -1046,6 +1064,7 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
     let (cw, rh) = ui.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
     let gutter = GUTTER.max((e.text.rows().ilog10() + 1) as f32 * cw + GAP + 8.0);
     if area.width() < gutter + 40.0 || area.height() < 2.0 * ROW { return out; }
+    e.turn_to(id);
     ui.allocate_rect(area, Sense::hover());
     // (Read first: a click beside a widget takes its keyboard away.)
     let had = ctx.memory(|m| m.focused());
@@ -1611,6 +1630,20 @@ mod tests {
         r.e.scroll[1] = 0.0; let at = spot(&r, 2, 1.0); r.click(at); r.click(BAR_AT); r.frame(vec![]); assert!(r.e.scroll[1] > 1000.0 && focused(&r.ctx), "the text had it");
         let mut r = finding(); r.click(BAR_AT); r.frame(vec![]); assert!(r.e.scroll[1] > 1000.0 && r.ctx.text_edit_focused(), "the find box had it");
         typed(&mut r, "x"); assert_eq!((r.e.find.q.as_str(), r.e.text.dirty()), ("onex", false));
+    }
+    /// One file in two panes: each has its own scroll and mouse, and only the one with the keyboard ends what an IME writes.
+    #[test]
+    fn two_panes_show_one_text() {
+        let mut r = Rig::new("a.rs", &"some words here\n".repeat(300)); let other = Id::unique("editor-rig-2");
+        let mut frame = |r: &mut Rig, events: Vec<Event>| { let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))), events, ..Default::default() }; let e = &mut r.e;
+            let mut o = r.ctx.clone().run_ui(input, |ui| for (id, x, h) in [(Rig::id(), 0.0, 600.0), (other, 500.0, 200.0)] { ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(x, 0.0), vec2(500.0, h))), |ui| show(ui, e, id, false)); }); o.textures_delta.clear(); };
+        let (from, to) = (pos2(100.0, 50.0), pos2(150.0, 50.0));
+        frame(&mut r, vec![Event::PointerMoved(from)]); frame(&mut r, vec![Rig::button(from, true)]); for _ in 0..20 { frame(&mut r, vec![Event::PointerMoved(to)]); }
+        let (a, b) = r.e.text.sel.span(); assert!(a.line == b.line && a.line <= 2 && b.byte - a.byte >= 4 && b.byte < 15, "{a:?} {b:?}"); frame(&mut r, vec![Rig::button(to, false)]);
+        frame(&mut r, vec![Event::Ime(ImeEvent::Preedit { text: "に".into(), active_range_chars: None })]); frame(&mut r, vec![]); assert_eq!(r.e.others[&Rig::id()].preedit, "に");
+        frame(&mut r, vec![Event::PointerMoved(pos2(700.0, 100.0))]); for _ in 0..40 { frame(&mut r, vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -400.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]); } for _ in 0..30 { frame(&mut r, vec![]); }
+        assert!((r.e.scroll[1] - (301.0 * ROW as f64 + 40.0 - 200.0)).abs() < 1.0, "the low pane gets to its end: {:?}", r.e.scroll); assert_eq!(r.e.others[&Rig::id()].scroll[1], 0.0);
+        r.e.reload("a.rs", disk(&"some words here\n".repeat(299))); assert_eq!(r.e.others[&Rig::id()].scroll[1], 0.0);
     }
     #[test]
     fn a_bar_ends_what_an_ime_writes() {

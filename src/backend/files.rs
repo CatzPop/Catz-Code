@@ -28,7 +28,7 @@ pub struct Disk { pub hash: u64, pub raw: String, pub enc: Enc }
 pub enum Read { Text(Arc<Disk>), Gone, /** why it can't be shown */ No(String), /** somebody holds it right now: the watch tries again */ Busy(String) }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Saved { /** the new hash */ Done(u64), /** not written: the file isn't the one that was opened any more, this is what it holds */ Clash(Read), Failed(String) }
+pub enum Saved { /** the new hash */ Done(u64), /** written, but what it replaced can't be looked at yet: it stays under this name until it can */ Left(u64, String), /** not written: the file isn't the one that was opened any more, this is what it holds */ Clash(Read), Failed(String) }
 
 /// Windows-1252's characters for 0x80..=0x9F.
 const WEST: [char; 32] = ['€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ'];
@@ -78,6 +78,17 @@ fn bytes(path: &Path) -> Result<Vec<u8>, Read> {
 }
 pub fn read(path: &Path) -> Read { match bytes(path) { Ok(b) => read_of(&b), Err(r) => r } }
 
+/// Tells two versions of a file apart, also ones too big to be shown. None = it can't be read.
+fn mark(path: &Path) -> Option<u64> {
+    struct To(std::collections::hash_map::DefaultHasher);
+    impl Write for To { fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { std::hash::Hasher::write(&mut self.0, b); Ok(b.len()) } fn flush(&mut self) -> std::io::Result<()> { Ok(()) } }
+    match bytes(path) {
+        Ok(b) => Some(hash(&b)),
+        Err(Read::No(_)) => { let mut h = To(Default::default()); std::io::copy(&mut std::fs::File::open(path).ok()?, &mut h).ok()?; Some(std::hash::Hasher::finish(&h.0)) }
+        Err(_) => None,
+    }
+}
+
 fn wide(p: &Path) -> Vec<u16> { use std::os::windows::ffi::OsStrExt; p.as_os_str().encode_wide().chain(Some(0)).collect() }
 /// `new` takes the place of `old`, which keeps its rights and dates, and what `old` was goes to `aside`.
 fn swap_in(old: &Path, new: &Path, aside: &Path) -> std::io::Result<()> {
@@ -98,9 +109,9 @@ fn move_new(new: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Write the text if the file still holds what was opened (`base`: its hash; None = there was no file).
-pub fn save(path: &Path, base: Option<u64>, raw: &str, enc: Enc) -> Saved { save_with(path, base, raw, enc, |_| ()) }
-/// `before(n)` runs right before the n-th write to the file's name (tests).
-fn save_with(path: &Path, base: Option<u64>, raw: &str, enc: Enc, mut before: impl FnMut(u32)) -> Saved {
+pub fn save(path: &Path, base: Option<u64>, raw: &str, enc: Enc) -> Saved { save_with(path, base, raw, enc, |_, _| ()) }
+/// `before(n, aside)` runs right before the n-th write to the file's name, and with 0 right after the first (tests).
+fn save_with(path: &Path, base: Option<u64>, raw: &str, enc: Enc, mut before: impl FnMut(u32, &Path)) -> Saved {
     let data = match encode(raw, enc) { Ok(d) => d, Err(e) => return Saved::Failed(e) };
     // Through a link: the file it leads to is replaced, not the link. A file that isn't there: its folder's real path (Windows takes a long path only so).
     let real = std::fs::canonicalize(path).ok().or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)));
@@ -109,22 +120,29 @@ fn save_with(path: &Path, base: Option<u64>, raw: &str, enc: Enc, mut before: im
     if now.as_deref().map(hash) != base { return Saved::Clash(now.map_or(Read::Gone, |b| read_of(&b))); }
     let (mut new, mut aside) = (crate::util::tmp_for(path), crate::util::tmp_for(path));
     let written = std::fs::File::create(&new).and_then(|mut f| { f.write_all(&data)?; f.sync_all() });
-    if written.is_ok() { before(1); }
+    if written.is_ok() { before(1, &aside); }
     if let Err(e) = written.and_then(|_| if base.is_some() { swap_in(path, &new, &aside) } else { move_new(&new, path) }) {
         let _ = std::fs::remove_file(&new);
         // Deleted, or made, since the look. (With the old file still aside `e` says where.)
         return if path.exists() != base.is_some() && !aside.exists() { Saved::Clash(read(path)) } else { Saved::Failed(e.to_string()) };
     }
-    if base.is_none() { return Saved::Done(hash(&data)); }
+    let Some(base) = base else { return Saved::Done(hash(&data)) };
+    before(0, &aside);
     // Look at what was really replaced. Somebody wrote between the look and the swap: theirs goes back, and what that replaces is looked at in turn, until
-    // it is what was put there last. Nothing is deleted unseen. (None = too big to be ours.)
-    let (mut expect, mut put) = (base, Some(hash(&data)));
+    // it is what was put there last. Nothing is deleted unseen.
+    let (mut expect, mut put) = (base, hash(&data));
     for n in 2..12 {
-        let mut held = Err(Read::Gone);
-        again(|| { held = bytes(&aside); !matches!(held, Err(Read::Busy(_) | Read::Gone)) });
-        let held = match held { Ok(b) => Some(hash(&b)), Err(Read::No(_)) => None, Err(_) => break };
+        let mut held = None;
+        again(|| { held = mark(&aside); held.is_some() });
+        let Some(held) = held else {
+            if n > 2 { break; }
+            // Our text is in. Somebody holds the old one: looked at again for a while, and deleted only if it is what was opened.
+            let name = aside.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            super::named("file-tidy", move || for _ in 0..120 { std::thread::sleep(Duration::from_millis(500)); match mark(&aside) { Some(m) if m == base => if std::fs::remove_file(&aside).is_ok() { return; }, Some(_) => return, None => {} } });
+            return Saved::Left(hash(&data), name);
+        };
         if held == expect { let _ = again(|| std::fs::remove_file(&aside).is_ok()); return if n == 2 { Saved::Done(hash(&data)) } else { Saved::Clash(read(path)) }; }
-        before(n);
+        before(n, &aside);
         // (`new`'s name is free since the last swap.)
         if let Err(e) = swap_in(path, &aside, &new) { return if path.exists() { Saved::Failed(format!("the file changed while it was saved, and what it held is in {}: {e}", aside.display())) } else { let _ = move_new(&aside, path); Saved::Clash(read(path)) }; }
         std::mem::swap(&mut new, &mut aside);
@@ -310,23 +328,33 @@ mod tests {
         assert!(matches!(save(&f, base, "mine", Enc::Utf8), Saved::Clash(Read::Text(d)) if d.raw == "claude")); has("claude");
         // Written between the look and the swap.
         let base = Some(open(&f).hash);
-        assert!(matches!(save_with(&f, base, "mine", Enc::Utf8, |_| std::fs::write(&f, "later").unwrap()), Saved::Clash(Read::Text(d)) if d.raw == "later")); has("later");
+        assert!(matches!(save_with(&f, base, "mine", Enc::Utf8, |n, _| if n > 0 { std::fs::write(&f, "later").unwrap() }), Saved::Clash(Read::Text(d)) if d.raw == "later")); has("later");
         let base = Some(open(&f).hash);
         assert!(matches!(save(&f, base, "mine", Enc::Utf8), Saved::Done(h) if h == hash(b"mine"))); has("mine");
         // And once more while that is put back: the newest stays.
         let base = Some(open(&f).hash);
-        assert!(matches!(save_with(&f, base, "x", Enc::Utf8, |n| if n < 4 { std::fs::write(&f, format!("v{n}")).unwrap() }), Saved::Clash(Read::Text(d)) if d.raw == "v3")); has("v3");
+        assert!(matches!(save_with(&f, base, "x", Enc::Utf8, |n, _| if (1..4).contains(&n) { std::fs::write(&f, format!("v{n}")).unwrap() }), Saved::Clash(Read::Text(d)) if d.raw == "v3")); has("v3");
         // Grown past what is shown.
         let base = Some(open(&f).hash);
         std::fs::File::create(&f).unwrap().set_len(MAX_BYTES + 1).unwrap();
         assert!(matches!(save(&f, base, "x", Enc::Utf8), Saved::Clash(Read::No(_)))); assert_eq!(std::fs::metadata(&f).unwrap().len(), MAX_BYTES + 1);
         std::fs::write(&f, "v3").unwrap();
+        // Two of them, with a small one between: the newest stays.
+        let base = Some(open(&f).hash);
+        let grow = |by: u64| std::fs::File::create(&f).unwrap().set_len(MAX_BYTES + by).unwrap();
+        assert!(matches!(save_with(&f, base, "x", Enc::Utf8, |n, _| match n { 1 => grow(1), 2 => std::fs::write(&f, "small").unwrap(), 3 => grow(2), _ => {} }), Saved::Clash(Read::No(_)))); assert_eq!(std::fs::metadata(&f).unwrap().len(), MAX_BYTES + 2);
+        std::fs::write(&f, "v3").unwrap();
+        // Written, but the old one is held: said so, and tidied up once it is let go.
+        let (base, mut held) = (Some(open(&f).hash), None);
+        assert!(matches!(save_with(&f, base, "v4", Enc::Utf8, |n, aside| if n == 0 { held = Some(crate::util::hold_locked(aside)) }), Saved::Left(h, name) if h == hash(b"v4") && t.0.join(&name).exists())); has("v4");
+        drop(held);
+        let from = Instant::now(); while names(&t.0).len() > 1 { assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(50)); }
         // Deleted, before the save and in the middle of it.
         let base = Some(open(&f).hash);
-        assert_eq!(save_with(&f, base, "x", Enc::Utf8, |_| std::fs::remove_file(&f).unwrap()), Saved::Clash(Read::Gone));
+        assert_eq!(save_with(&f, base, "x", Enc::Utf8, |_, _| std::fs::remove_file(&f).unwrap()), Saved::Clash(Read::Gone));
         assert_eq!(save(&f, base, "x", Enc::Utf8), Saved::Clash(Read::Gone)); assert!(!f.exists());
         // A new file, and one somebody made meanwhile.
-        assert!(matches!(save_with(&f, None, "x", Enc::Utf8, |_| std::fs::write(&f, "theirs").unwrap()), Saved::Clash(Read::Text(_)))); has("theirs");
+        assert!(matches!(save_with(&f, None, "x", Enc::Utf8, |_, _| std::fs::write(&f, "theirs").unwrap()), Saved::Clash(Read::Text(_)))); has("theirs");
         std::fs::remove_file(&f).unwrap();
         assert!(matches!(save(&f, None, "new", Enc::Utf8), Saved::Done(_))); has("new");
         assert_eq!(names(&t.0), ["a.rs"], "no temp file stays");

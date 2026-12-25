@@ -24,6 +24,8 @@ struct Kept { raw: String, base: Option<u64>, enc: Enc }
 struct Clash { disk: Option<Arc<Disk>>, there: bool, say: String, ed: Editor }
 #[derive(Debug, Default)]
 struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, not "there is none". */ there: bool, /** Why there is no text to show. */ say: Option<String>, kept: Option<Kept>, clash: Option<Clash>,
+    /// The editor of a file that is gone, for when it comes back: its undo steps and its scroll.
+    was: Option<Editor>,
     /// The text on its way to the disk, and whether Ctrl+S came again meanwhile.
     saving: Option<Arc<Disk>>, again: bool, err: Option<String>, seen: Option<Instant> }
 impl Doc {
@@ -33,7 +35,7 @@ impl Doc {
 
 /// The open files, by normalised path.
 #[derive(Debug, Default)]
-struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tree_asked: HashMap<String, Instant>, sent: Vec<String>, asked: Option<Instant>, loaded: bool, wrote: (Vec<(String, u64, Option<u64>)>, Option<Instant>) }
+struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tree_asked: HashMap<String, Instant>, sent: Vec<String>, asked: Option<Instant>, /** What was written down last, and when it may be again. */ wrote: (Vec<(String, u64, Option<u64>)>, Option<Instant>) }
 
 const GONE: &str = "This file isn't there (any more).";
 impl Desk {
@@ -45,10 +47,11 @@ impl Desk {
                 let k = norm_path(&p);
                 let Some(d) = self.docs.get_mut(&k) else { return };
                 let sent = d.saving.take();
+                let left = if let Saved::Left(_, name) = &s { Some(format!("Saved. The version before it is held by another program: it stays beside the file as {name} until that lets go.")) } else { None };
                 match s {
-                    Saved::Done(hash) => if let (Some(s), Some(e)) = (sent, &mut d.ed) { e.text.saved(Arc::new(Disk { hash, ..(*s).clone() })); (d.there, d.clash, d.err) = (true, None, None); },
-                    Saved::Clash(r) => { d.again = false; if let Read::Busy(e) = &r { d.err = Some(e.clone()); } self.read(&k, r); }
-                    Saved::Failed(e) => { d.again = false; d.err = Some(e); }
+                    Saved::Done(hash) | Saved::Left(hash, _) => if let (Some(s), Some(e)) = (sent, &mut d.ed) { e.text.saved(Arc::new(Disk { hash, ..(*s).clone() })); (d.there, d.clash, d.err) = (true, None, left); },
+                    Saved::Clash(r) => { d.again = false; if let Read::Busy(e) = &r { d.err = Some(format!("Not saved: {e}")); } self.read(&k, r); }
+                    Saved::Failed(e) => { d.again = false; d.err = Some(format!("Not saved: {e}")); }
                 }
             }
         }
@@ -61,7 +64,14 @@ impl Desk {
             Read::Gone => (Arc::new(Disk { hash: 0, raw: String::new(), enc: d.ed.as_ref().map_or(Enc::Utf8, |e| e.text.base().enc) }), false),
             Read::Busy(e) => { if d.ed.is_none() { d.say = Some(format!("{e}. Trying again.")); } return; }
             Read::No(e) => {
-                if d.ed.as_ref().is_some_and(|e| e.text.dirty()) { let ed = Editor::new("", Arc::new(Disk { hash: 0, raw: String::new(), enc: Enc::Utf8 })); d.clash = Some(Clash { disk: None, there: true, say: e, ed }); } else { (d.ed, d.clash, d.say) = (None, None, Some(e)); }
+                // The last run's text can't be typed over that, but it is still there to read and copy.
+                if let (None, Some(k)) = (&d.ed, d.kept.take()) {
+                    let over = |hash, raw| Arc::new(Disk { hash, raw, enc: k.enc });
+                    let mut ed = Editor::new(&d.path, over(0, String::new()));
+                    ed.reload(&d.path, over(0, k.raw)); ed.text.saved(over(k.base.unwrap_or(0), String::new()));
+                    (d.ed, d.there) = (Some(ed), k.base.is_some());
+                }
+                if d.ed.as_ref().is_some_and(|e| e.text.dirty()) { let ed = Editor::new("", Arc::new(Disk { hash: 0, raw: String::new(), enc: Enc::Utf8 })); d.clash = Some(Clash { disk: None, there: true, say: e, ed }); } else { d.was = d.ed.take().or(d.was.take()); (d.clash, d.say, d.err) = (None, Some(e), None); }
                 return;
             }
         };
@@ -69,7 +79,7 @@ impl Desk {
         let Some(e) = &mut d.ed else {
             let kept = d.kept.take();
             if kept.is_none() && !there { d.say = Some(GONE.into()); return; }
-            let mut e = Editor::new(&path, disk.clone());
+            let mut e = match d.was.take() { Some(mut w) => { w.reload(&path, disk.clone()); w } None => Editor::new(&path, disk.clone()) };
             if let Some(k) = kept {
                 e.reload(&path, Arc::new(Disk { hash: 0, raw: k.raw, enc: k.enc }));
                 e.text.saved(disk.clone());
@@ -86,9 +96,9 @@ impl Desk {
         };
         if there == d.there && (!there || disk.hash == e.text.base().hash) { if d.clash.take().is_some() && there { e.text.saved(disk); } return; }
         if !e.text.dirty() {
-            d.clash = None;
-            if there { e.reload(&path, disk); d.there = true; } else { (d.ed, d.say) = (None, Some(GONE.into())); }
-        } else if there && e.text.raw() == disk.raw { e.text.saved(disk); (d.there, d.clash) = (true, None); } else {
+            (d.clash, d.err) = (None, None);
+            if there { e.reload(&path, disk); d.there = true; } else { (d.was, d.say) = (d.ed.take(), Some(GONE.into())); }
+        } else if there && e.text.raw() == disk.raw { e.text.saved(disk); (d.there, d.clash, d.err) = (true, None, None); } else {
             // (Its scroll stays when the file changes once more.)
             let ed = match d.clash.take() { Some(mut c) if c.disk.is_some() => { c.ed.reload(&path, disk.clone()); c.ed } _ => Editor::new(&path, disk.clone()) };
             d.clash = Some(Clash { disk: Some(disk), there, say: String::new(), ed });
@@ -97,12 +107,13 @@ impl Desk {
     /// "Keep mine": the text stays, now typed over what the file holds; Ctrl+S writes it.
     fn keep(&mut self, k: &str) {
         let Some(d) = self.docs.get_mut(k) else { return };
-        if let (Some(Clash { disk: Some(disk), there, .. }), Some(e)) = (d.clash.take_if(|c| c.disk.is_some()), &mut d.ed) { e.text.saved(disk); d.there = there; }
+        if let (Some(Clash { disk: Some(disk), there, .. }), Some(e)) = (d.clash.take_if(|c| c.disk.is_some()), &mut d.ed) { e.text.saved(disk); (d.there, d.err) = (there, None); }
     }
     /// "Take Claude's": the file's text comes in as one undo step.
     fn theirs(&mut self, k: &str) {
         let Some(d) = self.docs.get_mut(k) else { return };
         let Some(c) = d.clash.take() else { return };
+        d.err = None;
         match (c.disk, &mut d.ed) { (Some(disk), Some(e)) => { e.reload(&d.path, disk); d.there = c.there; } _ => (d.ed, d.say) = (None, Some(c.say)) }
     }
     /// Ctrl+S: what to write, if there is something and nothing to pick first.
@@ -124,8 +135,26 @@ impl Desk {
         for f in v["files"].as_array().into_iter().flatten() {
             let (Some(path), Some(raw)) = (f["path"].as_str(), f["raw"].as_str()) else { continue };
             let enc = f["enc"].as_u64().and_then(|i| Enc::ALL.get(i as usize)).copied().unwrap_or(Enc::Utf8);
-            self.docs.entry(norm_path(path)).or_insert_with(|| Doc { path: path.into(), kept: Some(Kept { raw: raw.into(), base: f["base"].as_u64(), enc }), ..Default::default() });
+            let k = norm_path(path);
+            let d = self.docs.entry(k.clone()).or_insert_with(|| Doc { path: path.into(), ..Default::default() });
+            // Read late, and typed on already: the last run's text goes under it, one Ctrl+Z away.
+            if d.unsaved() {
+                if let Some(e) = &mut d.ed { let (mine, base) = (e.text.raw(), e.text.base().clone()); if mine != raw { for t in [raw.to_string(), mine] { e.reload(&d.path, Arc::new(Disk { hash: 0, raw: t, enc })); } e.text.saved(base); } }
+                continue;
+            }
+            d.kept = Some(Kept { raw: raw.into(), base: f["base"].as_u64(), enc });
+            if let Some(e) = d.ed.take() { let now = if d.there { Read::Text(e.text.base().clone()) } else { Read::Gone }; d.was = Some(e); self.read(&k, now); }
         }
+    }
+    /// Write the unsaved texts down if they changed: once in a while, or (`now`) at once, and then also those that didn't, in case the last write failed.
+    fn write_down(&mut self, now: bool, write: impl FnOnce(Value)) -> bool {
+        let (sig, at) = (self.unsaved_sig(), Instant::now());
+        if sig == self.wrote.0 && !(now && !sig.is_empty()) { return true; }
+        if !now && self.wrote.1.is_some_and(|t| at < t) { return false; }
+        write(self.to_json());
+        // (Big texts take a moment to copy: then not so often.)
+        self.wrote = (sig, Some(Instant::now() + (at.elapsed() * 40).max(Duration::from_millis(700))));
+        true
     }
 }
 
@@ -180,11 +209,19 @@ impl CodeUi {
     /// Each frame, before anything is drawn: take what the disk's threads found, keep the files on screen watched, and unsaved text on disk.
     /// `fake` = the demo's name, or "public".
     pub fn tick(&mut self, ctx: &egui::Context, b: &Backend, fake: Option<&str>) {
-        if let Some(n) = fake { self.files = None; if self.fake.as_ref().is_none_or(|f| f.0 != n) { self.fake = Some((n.into(), Default::default())); } return; }
+        let passive = crate::backend::PASSIVE.load(SeqCst);
+        if !passive {
+            let mut quit = b.at_quit.lock().unwrap();
+            if quit.is_none() { let real = self.real.clone(); *quit = Some(Box::new(move || { real.lock().unwrap().write_down(true, |v| write_later(unsaved_file(), v)); })); }
+        }
+        if let Some(n) = fake {
+            if !passive && !self.real.lock().unwrap().write_down(false, |v| write_later(unsaved_file(), v)) { ctx.request_repaint_after(Duration::from_millis(300)); }
+            self.files = None; if self.fake.as_ref().is_none_or(|f| f.0 != n) { self.fake = Some((n.into(), Default::default())); } return; }
         self.fake = None;
         let files = self.files.get_or_insert_with(|| b.files.clone());
         let desk = &mut *self.real.lock().unwrap();
-        if !desk.loaded { desk.loaded = true; if let Some(v) = b.unsaved_code.lock().unwrap().take() { desk.load(&v); } }
+        // (When its file couldn't be read at the start, it comes later; from then on it may be written again.)
+        if let Some(v) = b.unsaved_code.lock().unwrap().take() { desk.load(&v); desk.wrote = Default::default(); set_unread(&unsaved_file(), false); }
         for g in files.take() { desk.got(g); }
         for (k, clean) in desk.docs.iter().map(|(k, d)| (k.clone(), d.clash.is_some() && !d.unsaved())).collect::<Vec<_>>() {
             if clean { desk.theirs(&k); } // (typed back to what it was: nothing of the user's is left to pick)
@@ -195,20 +232,33 @@ impl CodeUi {
         if want.is_empty() { desk.sent.clear(); } else if want != desk.sent || desk.asked.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { files.ask(Ask::Watch(want.clone())); (desk.sent, desk.asked) = (want, Some(Instant::now())); }
         // Files nobody looked at for long make room (never one with unsaved text).
         while desk.docs.len() > 60 { let Some(k) = desk.docs.iter().filter(|(_, d)| !d.unsaved() && d.saving.is_none() && d.seen.is_none_or(|t| t.elapsed().as_secs() > 60)).min_by_key(|(_, d)| d.seen).map(|(k, _)| k.clone()) else { break }; desk.docs.remove(&k); }
-        if crate::backend::PASSIVE.load(SeqCst) { return; }
-        let sig = desk.unsaved_sig();
-        if sig == desk.wrote.0 { return; }
-        if desk.wrote.1.is_some_and(|t| t.elapsed() < Duration::from_millis(700)) { ctx.request_repaint_after(Duration::from_millis(300)); return; }
-        write_later(unsaved_file(), desk.to_json());
-        desk.wrote = (sig, Some(Instant::now()));
+        if !passive && !desk.write_down(false, |v| write_later(unsaved_file(), v)) { ctx.request_repaint_after(Duration::from_millis(300)); }
     }
 }
 
 const LIST_W: f32 = 250.0;
 const FILE_H: f32 = 27.0;
 
-/// One row of the two lists: a name, line counts, and the dot where Claude is. A path that doesn't fit loses its first folders, never its name.
-fn file_row(ui: &mut egui::Ui, name: &str, indent: f32, color: Color32, on: bool, stats: &[(String, Color32)], dot: bool) -> egui::Response {
+/// Below this width the lists go above the file, and below `HALVES_W` the two texts of a clash above each other.
+const NARROW_W: f32 = 480.0;
+const HALVES_W: f32 = 520.0;
+
+/// The file a tool named, from the chat's folder when it is no full path, and without `..` in it.
+fn full_path(p: &str, cwd: &str) -> String {
+    let odd = p.split(['/', '\\']).any(|c| c == ".." || c == ".");
+    if std::path::Path::new(p).is_absolute() && !odd { return p.to_string(); }
+    let q = std::path::Path::new(cwd).join(p.replace('/', "\\"));
+    if odd { std::path::absolute(&q).unwrap_or(q) } else { q }.to_string_lossy().into_owned()
+}
+/// A path on one line; one that doesn't fit into `w` loses its first folders, never its name.
+fn path_line(p: &egui::Painter, name: &str, font: &egui::FontId, c: Color32, w: f32) -> Arc<egui::Galley> {
+    let (mut rest, mut g) = (name, p.layout_no_wrap(name.to_string(), font.clone(), c));
+    while g.size().x > w { let Some((_, tail)) = rest.split_once('/') else { break }; rest = tail; g = p.layout_no_wrap(format!("…/{tail}"), font.clone(), c); }
+    g
+}
+/// One row of the two lists: a name (with the dot of unsaved text), line counts, and the dot where Claude is.
+#[allow(clippy::too_many_arguments)]
+fn file_row(ui: &mut egui::Ui, name: &str, unsaved: bool, indent: f32, color: Color32, on: bool, stats: &[(String, Color32)], dot: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), FILE_H), Sense::click());
     let p = ui.painter();
     if on { p.rect_filled(r, 6.0, PANEL3); } else if resp.hovered() { p.rect_filled(r, 6.0, PANEL2); }
@@ -216,8 +266,9 @@ fn file_row(ui: &mut egui::Ui, name: &str, indent: f32, color: Color32, on: bool
     if dot { p.circle_filled(egui::pos2(right - 3.5, r.center().y), 3.5, ACCENT); right -= 15.0; }
     for (s, c) in stats.iter().rev() { right -= p.text(egui::pos2(right, r.center().y), egui::Align2::RIGHT_CENTER, s, egui::FontId::proportional(12.0), *c).width() + 7.0; }
     let (x, font, c) = (r.left() + 9.0 + indent, egui::FontId::proportional(13.5), if on { *TEXT } else { color });
-    let (mut rest, mut g) = (name, p.layout_no_wrap(name.to_string(), font.clone(), c));
-    while x + g.size().x > right { let Some((_, tail)) = rest.split_once('/') else { break }; rest = tail; g = p.layout_no_wrap(format!("…/{tail}"), font.clone(), c); }
+    if unsaved { right -= 14.0; }
+    let g = path_line(p, name, &font, c, right - x);
+    if unsaved { p.text(egui::pos2((x + g.size().x).min(right) + 4.0, r.center().y), egui::Align2::LEFT_CENTER, "●", font, c); }
     p.with_clip_rect(egui::Rect::from_min_max(r.min, egui::pos2(right, r.bottom())).intersect(p.clip_rect())).galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, c);
     resp
 }
@@ -225,7 +276,7 @@ fn words(ui: &egui::Ui, r: egui::Rect, s: &str) { let g = ui.painter().layout(s.
 
 pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd: &str, live: Option<&crate::chat::LiveView>) {
     let edits = snap.code.get(chat).cloned().unwrap_or_default();
-    let full = |p: &str| if std::path::Path::new(p).is_absolute() { p.to_string() } else { format!("{}\\{}", cwd.trim_end_matches(['\\', '/']), p.replace('/', "\\")) };
+    let full = |p: &str| full_path(p, cwd);
     let live = live.filter(|l| writes_file(l)).and_then(|l| l.path.as_deref()).map(full);
     let mut files: Vec<FileSum> = crate::code::files(&edits).into_iter().map(|f| FileSum { path: full(&f.path), ..f }).collect();
     // The file being written right now, before the transcript has the call.
@@ -240,14 +291,15 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let area = ui.available_rect_before_wrap();
     ui.allocate_rect(area, Sense::hover());
     ui.painter().rect(area, 10.0, PANEL, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-    let split = area.left() + LIST_W.min(area.width() * 0.4);
-    ui.painter().vline(split, area.y_range(), Stroke::new(1.0, LINE));
+    let narrow = area.width() < NARROW_W;
+    let lists = egui::Rect::from_min_max(area.min, if narrow { egui::pos2(area.right(), area.top() + (area.height() * 0.35).clamp(80.0, 200.0)) } else { egui::pos2(area.left() + LIST_W.min(area.width() * 0.4), area.bottom()) });
+    if narrow { ui.painter().hline(area.x_range(), lists.bottom(), Stroke::new(1.0, LINE)); } else { ui.painter().vline(lists.right(), area.y_range(), Stroke::new(1.0, LINE)); }
 
     // ---- the two lists
     let mut picked = None;
     let cur = st.pick.get(chat).cloned().or(claude.clone());
     let cur_key = cur.as_deref().map(norm_path);
-    let left = egui::Rect::from_min_max(area.min + Vec2::splat(10.0), egui::pos2(split - 10.0, area.top() + 38.0));
+    let left = egui::Rect::from_min_max(area.min + Vec2::splat(10.0), egui::pos2(lists.right() - 10.0, area.top() + 38.0));
     for (i, label) in [format!("Edited {}", files.len()), "Project".to_string()].into_iter().enumerate() {
         let w = (left.width() - 4.0) / 2.0;
         let r = egui::Rect::from_min_size(left.min + Vec2::new(i as f32 * (w + 4.0), 0.0), Vec2::new(w, 28.0));
@@ -258,9 +310,9 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     }
     let project = st.project.contains(chat);
     let root = norm_path(cwd);
-    if project { if let Some(io) = &io { if desk.tree_asked.get(&root).is_none_or(|t| t.elapsed() > Duration::from_secs(10)) { desk.tree_asked.insert(root.clone(), Instant::now()); io.ask(Ask::Tree(cwd.into())); } } }
-    let list = egui::Rect::from_min_max(egui::pos2(area.left() + 6.0, left.bottom() + 8.0), egui::pos2(split - 6.0, area.bottom() - 6.0));
-    let unsaved = |p: &str| if desk.docs.get(&norm_path(p)).is_some_and(Doc::unsaved) { " ●" } else { "" };
+    if project && !cwd.is_empty() { if let Some(io) = &io { if desk.tree_asked.get(&root).is_none_or(|t| t.elapsed() > Duration::from_secs(10)) { desk.tree_asked.insert(root.clone(), Instant::now()); io.ask(Ask::Tree(cwd.into())); } } }
+    let list = egui::Rect::from_min_max(egui::pos2(area.left() + 6.0, left.bottom() + 8.0), egui::pos2(lists.right() - 6.0, lists.bottom() - 6.0));
+    let unsaved = |p: &str| desk.docs.get(&norm_path(p)).is_some_and(Doc::unsaved);
     ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let say = |ui: &mut egui::Ui, s: &str| { ui.add_space(4.0); ui.label(RichText::new(s).size(13.0).color(DIM2)); };
@@ -270,13 +322,13 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
             scroll.show_rows(ui, FILE_H, files.len(), |ui, range| for f in &files[range] {
                 let k = norm_path(&f.path);
                 let stats: Vec<_> = [(f.added > 0).then(|| (format!("+{}", f.added), OK)), (f.removed > 0).then(|| (format!("−{}", f.removed), BAD))].into_iter().flatten().collect();
-                let r = file_row(ui, &format!("{}{}", crate::code::short_path(&f.path, cwd), unsaved(&f.path)), 0.0, *DIM, cur_key.as_ref() == Some(&k), &stats, at.as_ref() == Some(&k));
+                let r = file_row(ui, &crate::code::short_path(&f.path, cwd), unsaved(&f.path), 0.0, *DIM, cur_key.as_ref() == Some(&k), &stats, at.as_ref() == Some(&k));
                 let failed = if f.failed > 0 { format!("\n{} failed", f.failed) } else { String::new() };
                 if r.on_hover_text(format!("{}\n{} edits{failed}", f.path, f.edits.len())).clicked() { picked = Some(f.path.clone()); }
             });
             return;
         }
-        let Some(t) = desk.trees.get(&root) else { return say(ui, "Looking…") };
+        let Some(t) = desk.trees.get(&root) else { return say(ui, if cwd.is_empty() { "This chat's folder isn't known" } else { "Looking…" }) };
         if let Some(n) = &t.note { say(ui, n); ui.add_space(4.0); }
         if t.nodes.is_empty() { return say(ui, "No files here"); }
         let (mut rows, mut i) = (vec![], 0);
@@ -284,15 +336,14 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         scroll.show_rows(ui, FILE_H, rows.len(), |ui, range| for (n, k, open) in &rows[range] {
             // On a folder that is shut the dot says: Claude is somewhere in here.
             let here = at.as_ref().is_some_and(|a| if n.dir { !open && a.strip_prefix(k.as_str()).is_some_and(|r| r.starts_with('\\')) } else { a == k });
-            let name = if n.dir { n.name.clone() } else { format!("{}{}", n.name, unsaved(&full(&n.path))) };
-            let r = file_row(ui, &name, 14.0 + n.depth as f32 * 14.0, if n.dir { *DIM2 } else { *DIM }, !n.dir && cur_key.as_ref() == Some(k), &[], here);
+            let r = file_row(ui, &n.name, !n.dir && unsaved(&full(&n.path)), 14.0 + n.depth as f32 * 14.0, if n.dir { *DIM2 } else { *DIM }, !n.dir && cur_key.as_ref() == Some(k), &[], here);
             if n.dir { let c = egui::pos2(r.rect.left() + 13.0 + n.depth as f32 * 14.0, r.rect.center().y); let v = if *open { [Vec2::new(-3.5, -2.0), Vec2::new(0.0, 2.0), Vec2::new(3.5, -2.0)] } else { [Vec2::new(-2.0, -3.5), Vec2::new(2.0, 0.0), Vec2::new(-2.0, 3.5)] }; ui.painter().line(v.iter().map(|v| c + *v).collect(), Stroke::new(1.3, *DIM2)); }
             if r.clicked() { if !n.dir { picked = Some(full(&n.path)); } else if *open { st.unfolded.remove(k); } else { st.unfolded.insert(k.clone()); } }
         });
     });
 
     // ---- the file
-    let right = egui::Rect::from_min_max(egui::pos2(split + 1.0, area.top() + 1.0), area.max - Vec2::splat(1.0));
+    let right = egui::Rect::from_min_max(if narrow { egui::pos2(area.left() + 1.0, lists.bottom() + 1.0) } else { egui::pos2(lists.right() + 1.0, area.top() + 1.0) }, area.max - Vec2::splat(1.0));
     let body = egui::Rect::from_min_max(egui::pos2(right.left(), right.top() + 48.0), right.max);
     if let Some(p) = picked { st.pick.insert(chat.into(), p); ui.ctx().request_repaint(); }
     let (Some(path), Some(k)) = (cur, cur_key) else { return words(ui, body, "No code changes in this chat yet. Files Claude writes or edits show up here; the others are under Project.") };
@@ -303,8 +354,8 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let mut x = right.right() - 14.0;
     if busy && claude.is_some() {
         let follow = !st.pick.contains_key(chat);
-        let other = claude.as_deref().filter(|c| norm_path(c) != k).map(|c| format!(" in {}", basename(c))).unwrap_or_default();
-        let text = if follow { "● Following Claude".to_string() } else { format!("Back to Claude{other}") };
+        let other = claude.as_deref().filter(|c| norm_path(c) != k).filter(|_| !narrow).map(|c| format!(" in {}", basename(c))).unwrap_or_default();
+        let text = if follow { if narrow { "● Following" } else { "● Following Claude" }.to_string() } else { format!("Back to Claude{other}") };
         let g = ui.painter().layout_no_wrap(text, if follow { egui::FontId::proportional(13.5) } else { semibold(13.5) }, if follow { OK } else { *ON_ACCENT });
         let r = egui::Rect::from_min_size(egui::pos2(x - g.size().x - 26.0, right.top() + 9.0), Vec2::new(g.size().x + 26.0, 30.0));
         if !follow {
@@ -314,25 +365,35 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         ui.painter().galley(egui::pos2(r.left() + 13.0, r.center().y - g.size().y / 2.0), g, OK);
         x = r.left() - 10.0;
     }
-    let name = format!("{}{}", crate::code::short_path(&path, cwd), if d.unsaved() { " ●" } else { "" });
     let head = ui.painter_at(egui::Rect::from_min_max(right.min, egui::pos2(x, body.top())));
-    let r = head.text(egui::pos2(right.left() + 22.0, right.top() + 24.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), *DIM);
-    let (note, c) = match &d.err { Some(e) => (format!("Not saved: {e}"), BAD), None if d.ed.is_some() && !d.there && d.clash.is_none() => (GONE.to_string(), *DIM2), None => (String::new(), *DIM2) };
-    let nr = head.text(egui::pos2(r.right() + 14.0, r.center().y), egui::Align2::LEFT_CENTER, &note, egui::FontId::proportional(12.5), c);
+    let (note, c) = match &d.err { Some(e) => (e.clone(), BAD), None if d.ed.is_some() && !d.there && d.clash.is_none() => (GONE.to_string(), *DIM2), None => (String::new(), *DIM2) };
+ // The dot and the note have their room first, the path what is left: at least a bit of it.
+    let (at, mut dot) = (egui::pos2(right.left() + 22.0, right.top() + 24.0), if d.unsaved() { 16.0 } else { 0.0 });
+    let ng = head.layout_no_wrap(note.clone(), egui::FontId::proportional(12.5), c);
+    let room = x - at.x - dot;
+    let g = path_line(&head, &crate::code::short_path(&path, cwd), &egui::FontId::proportional(14.0), *DIM, (room - if note.is_empty() { 0.0 } else { ng.size().x + 14.0 }).max(room * 0.4));
+    let end = at.x + g.size().x.min(if note.is_empty() { room } else { (room - ng.size().x - 14.0).max(room * 0.4) });
+    head.with_clip_rect(egui::Rect::from_min_max(right.min, egui::pos2(end, body.top()))).galley(egui::pos2(at.x, at.y - g.size().y / 2.0), g, *DIM);
+    if d.unsaved() { head.text(egui::pos2(end + 4.0, at.y), egui::Align2::LEFT_CENTER, "●", egui::FontId::proportional(14.0), *DIM); } else { dot = 0.0; }
+    let np = egui::pos2(end + dot + 14.0, at.y - ng.size().y / 2.0);
+    let nr = egui::Rect::from_min_size(np, ng.size()).intersect(head.clip_rect());
+    head.galley(np, ng, c);
     if !note.is_empty() { ui.interact(nr, ui.make_persistent_id(("code-note", chat)), Sense::hover()).on_hover_text(&note); }
     let Some(e) = &mut d.ed else {
         let say = if live.as_deref().map(norm_path).as_ref() == Some(&k) && d.say.as_deref() == Some(GONE) { "Claude is writing this new file. It shows here as soon as it is on disk." } else { d.say.as_deref().unwrap_or("Opening…") };
         return words(ui, body, say);
     };
-    let (mut mine, mut settle) = (body, None);
+    let (mut mine, mut settle, mut looked) = (body, None, false);
     if let Some(c) = &mut d.clash {
-        // The user's text on the left, the file's on the right, each with its button above it.
-        let mid = body.center().x.round();
-        let top = body.top() + 56.0;
+        // The user's text on the left, the file's on the right (in a narrow pane: above and below), each with its button above it.
         let what = if c.disk.is_none() { format!("{}. Your text is safe here but can't be saved over it.", c.say) } else if c.there { "Claude changed this file while you had unsaved text. Pick one; until then nothing is saved.".to_string() } else { "This file was deleted while you had unsaved text. Pick one; until then nothing is saved.".to_string() };
-        ui.painter_at(body).text(body.min + Vec2::new(22.0, 6.0), egui::Align2::LEFT_CENTER, what, egui::FontId::proportional(12.5), YOU);
-        for (i, (x0, x1)) in [(body.left(), mid), (mid, body.right())].into_iter().enumerate() {
-            let r = egui::Rect::from_min_max(egui::pos2(x0 + 22.0, body.top() + 18.0), egui::pos2(x1 - 14.0, top - 4.0));
+        let g = ui.painter().layout(what, egui::FontId::proportional(12.5), YOU, body.width() - 36.0);
+        let both = egui::Rect::from_min_max(egui::pos2(body.left(), body.top() + g.size().y + 4.0), body.max);
+        ui.painter_at(body).galley(egui::pos2(body.left() + 22.0, body.top() - 2.0), g, YOU);
+        let tall = body.width() < HALVES_W;
+        let halves = if tall { both.split_top_bottom_at_fraction(0.5) } else { both.split_left_right_at_x(both.center().x.round()) };
+        for (i, h) in [halves.0, halves.1].into_iter().enumerate() {
+            let r = egui::Rect::from_min_max(h.min + Vec2::new(22.0, 0.0), egui::pos2(h.right() - 14.0, h.top() + 34.0));
             let label = match (i, c.there) { (0, _) => "Yours", (_, true) => "On disk", _ => "Deleted" };
             ui.painter_at(r).text(r.left_center(), egui::Align2::LEFT_CENTER, label, semibold(13.0), *TEXT);
             if c.disk.is_none() { continue; }
@@ -341,32 +402,40 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                 if button(ui, text, Btn::Normal, true).on_hover_text(tip).clicked() { settle = Some(i == 0); }
             });
         }
-        ui.painter().vline(mid, body.top() + 18.0..=body.bottom(), Stroke::new(1.0, LINE));
-        mine = egui::Rect::from_min_max(egui::pos2(body.left(), top), egui::pos2(mid, body.bottom()));
-        let other = egui::Rect::from_min_max(egui::pos2(mid + 1.0, top), body.max);
+        if tall { ui.painter().hline(both.x_range(), halves.1.top(), Stroke::new(1.0, LINE)); } else { ui.painter().vline(halves.1.left(), both.y_range(), Stroke::new(1.0, LINE)); }
+        let under = |h: egui::Rect| egui::Rect::from_min_max(h.min + Vec2::new(1.0, 38.0), h.max);
+        mine = under(halves.0);
+        let other = under(halves.1);
         let id = ui.make_persistent_id(("code-theirs", chat, &k));
-        if c.disk.is_some() && c.there { ui.scope_builder(egui::UiBuilder::new().max_rect(other), |ui| editor::show(ui, &mut c.ed, id, true)); }
+        if c.disk.is_some() && c.there { looked = ui.scope_builder(egui::UiBuilder::new().max_rect(other), |ui| editor::show(ui, &mut c.ed, id, true)).inner.touched; }
     }
     let id = ui.make_persistent_id(("code-mine", chat, &k));
     let out = ui.scope_builder(egui::UiBuilder::new().max_rect(mine), |ui| editor::show(ui, e, id, false)).inner;
-    if out.edited { d.err = None; st.pick.entry(chat.into()).or_insert(path); }
+    if out.edited { d.err = None; }
+    // Whoever looks around in a file stays with it: Claude's next one doesn't take its place under the cursor.
+    if out.edited || out.touched || looked { st.pick.entry(chat.into()).or_insert(path); }
     match settle { Some(true) => desk.keep(&k), Some(false) => desk.theirs(&k), None => {} }
     if out.save { if let Some(a) = desk.save(&k) { match (&io, a) { (Some(io), a) => io.ask(a), (None, Ask::Save { path, .. }) => desk.got(Got::Saved(path, Saved::Done(1))), _ => {} } } }
     if settle.is_some() || out.save { ui.ctx().request_repaint(); }
 }
 
+fn short_in(path: &str, cwd: &str) -> bool { norm_path(path).strip_prefix(&norm_path(cwd)).is_some_and(|r| r.starts_with('\\')) }
 const DEMO_FILE: &str = "//! Recently used items, newest first.\nuse std::collections::HashSet;\n\npub const LIMIT: usize = 12;\n\npub struct Row { pub id: u64, pub label: String, pub when: f64 }\n\npub fn recent(items: Vec<Item>) -> Vec<Row> {\n    let mut seen = HashSet::new();\n    let mut out = Vec::with_capacity(items.len());\n    for it in items {\n        if it.hidden { continue; }\n        let key = (it.kind, it.name.to_lowercase());\n        if !seen.insert(key) { continue; }\n        out.push(Row { id: it.id, label: it.name.clone(), when: it.ts });\n    }\n    out.sort_by(|a, b| b.when.total_cmp(&a.when));\n    out.truncate(LIMIT);\n    out\n}\n\n// Größe – naïve │ 日本 │ a tab:\t│ a hidden letter:\u{200b}│\n";
 /// Demo and public mode: the made-up project of a chat in `cwd`, with a text for each of its files. `CATZ_DEMO_FIND=<words>` opens the find bar on them.
 fn fake_fill(desk: &mut Desk, name: &str, cwd: &str, edited: &[FileSum]) {
     let root = norm_path(cwd);
-    if desk.trees.contains_key(&root) { return; }
+    let new = |desk: &Desk, p: &str| !desk.docs.get(&norm_path(p)).is_some_and(|d| d.ed.is_some());
+    if desk.trees.contains_key(&root) && !edited.iter().any(|f| new(desk, &f.path)) { return; }
     let mut all: Vec<String> = ["src/main.rs", "src/recent.rs", "src/ui/sidebar.rs", "src/theme.rs", "tests/recent.rs", "Cargo.toml", "README.md"].map(String::from).to_vec();
+    // (Each chat of the project brings its own files; those of the others stay.)
+    for d in desk.docs.values().filter(|d| short_in(&d.path, cwd)) { let p = crate::code::short_path(&d.path, cwd); if !all.contains(&p) { all.push(p); } }
     for f in edited { let p = crate::code::short_path(&f.path, cwd); if !all.contains(&p) { all.push(p); } }
     for p in &all {
         let raw = match p.rsplit('.').next() { Some("rs") => DEMO_FILE, Some("toml") => "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n", _ => "# Demo project\nShows the items you used last.\n" };
         let disk = |raw: &str, hash| Arc::new(Disk { hash, raw: raw.into(), enc: Enc::Utf8 });
         let path = if std::path::Path::new(p).is_absolute() { p.clone() } else { format!("{}\\{}", cwd.trim_end_matches(['\\', '/']), p.replace('/', "\\")) };
         let k = norm_path(&path);
+        if !new(desk, &path) { continue; }
         let mut e = Editor::new(p, disk(raw, 1));
         if let Some(q) = std::env::var("CATZ_DEMO_FIND").ok().filter(|_| name.starts_with("code")) { e.find_now(&q); }
         desk.docs.insert(k.clone(), Doc { path, ed: Some(e), there: true, ..Default::default() });
@@ -464,7 +533,7 @@ mod tests {
         let mine = raw(&d); d.theirs("a"); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("later\n", false)); assert!(d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo()); assert_eq!(raw(&d), mine);
         // Deleted: kept, and written as a new file.
         d.read("a", Read::Gone); assert!(d.docs["a"].clash.is_some()); d.keep("a"); assert!(matches!(d.save("a"), Some(Ask::Save { base: None, .. })));
-        d.got(Got::Saved("a".into(), Saved::Failed("held".into()))); assert_eq!(d.docs["a"].err.as_deref(), Some("held")); assert!(d.docs["a"].unsaved());
+        d.got(Got::Saved("a".into(), Saved::Failed("held".into()))); assert_eq!(d.docs["a"].err.as_deref(), Some("Not saved: held")); assert!(d.docs["a"].unsaved());
         d.read("a", Read::No("Too big".into())); assert_eq!(raw(&d), mine); d.keep("a"); assert!(d.docs["a"].clash.is_some() && d.save("a").is_none(), "nothing to keep it over");
         let mut d = open("one\n"); d.read("a", Read::Gone); assert_eq!(d.docs["a"].say.as_deref(), Some(GONE));
     }
@@ -477,6 +546,50 @@ mod tests {
         // A clash that isn't settled is still one after the next restart.
         let mut m = Desk::default(); m.load(&n.to_json()); m.read("a", disk("claude")); assert!(m.docs["a"].clash.is_some());
         let mut n = again(); n.read("a", Read::Gone); assert!(n.docs["a"].clash.is_some()); n.theirs("a"); assert!(!n.docs["a"].unsaved());
+    }
+    #[test]
+    fn a_file_that_comes_back_keeps_its_undo_and_lost_text_is_shown() {
+        let mut d = open("one\n"); typed(&mut d, "mine "); assert!(d.save("a").is_some()); let Read::Text(t) = disk("mine one\n") else { panic!() }; d.got(Got::Saved("a".into(), Saved::Done(t.hash)));
+        d.read("a", Read::Gone); assert!(d.docs["a"].ed.is_none()); d.read("a", disk("mine one\n")); assert!(d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo()); assert_eq!(raw(&d), "one\n");
+        // The last run's text, and its file can't be shown any more.
+        let v = d.to_json(); let mut n = Desk::default(); n.load(&v); n.read("a", Read::No("Too big".into())); assert_eq!(raw(&n), "one\n"); assert!(n.docs["a"].clash.as_ref().is_some_and(|c| c.disk.is_none())); assert_eq!(n.to_json(), v);
+        n.read("a", disk("mine one\n")); assert!(n.docs["a"].clash.is_none() && n.docs["a"].unsaved());
+        // A failed save's note goes when there is nothing left to save; what couldn't be tidied up is told.
+        n.got(Got::Saved("a".into(), Saved::Failed("held".into()))); n.read("a", disk("claude")); n.theirs("a"); assert!(n.docs["a"].err.is_none());
+        typed(&mut n, "x"); assert!(n.save("a").is_some()); n.got(Got::Saved("a".into(), Saved::Left(1, "a.tmp1".into()))); assert!(n.docs["a"].err.as_ref().unwrap().contains("a.tmp1"));
+    }
+    #[test]
+    fn unsaved_text_that_is_read_late() {
+        let mut d = open("one\n"); typed(&mut d, "old "); let v = d.to_json();
+        let mut n = open("one\n"); n.load(&v); assert_eq!((raw(&n).as_str(), n.docs["a"].clash.is_none()), ("old one\n", true), "its file was open already");
+        let mut n = open("one\n"); typed(&mut n, "new "); n.load(&v); assert_eq!(raw(&n), "new one\n"); assert!(n.docs["a"].unsaved()); n.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo(); assert_eq!(raw(&n), "old one\n");
+        // Written down: at once the first time, then not again too soon, but always at the end.
+        let mut n = open("one\n"); assert!(n.write_down(true, |_| panic!("nothing to keep"))); typed(&mut n, "a"); let mut got = vec![];
+        assert!(n.write_down(false, |v| got.push(v))); typed(&mut n, "b"); assert!(!n.write_down(false, |_| panic!("too soon"))); assert!(n.write_down(true, |v| got.push(v)));
+        assert_eq!(got.iter().map(|v| v["files"][0]["raw"].as_str().unwrap()).collect::<Vec<_>>(), ["aone\n", "abone\n"]);
+    }
+    #[test]
+    fn paths_as_tools_name_them() {
+        for (p, full) in [("src/a.rs", "C:\\demo\\src\\a.rs"), ("./src/../b.rs", "C:\\demo\\b.rs"), ("C:/demo/x.rs", "C:/demo/x.rs"), ("C:\\demo\\src\\..\\x.rs", "C:\\demo\\x.rs"), ("..\\up.rs", "C:\\up.rs")] { assert_eq!(full_path(p, "C:\\demo\\"), full); }
+    }
+    /// The desk with the real threads and a real file: opened, typed in, changed by somebody else, saved, and kept over a restart.
+    #[test]
+    fn a_real_file_from_the_disk_and_back() {
+        let dir = std::env::temp_dir().join(format!("catz-desk-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.rs"); let path = f.to_string_lossy().into_owned(); let k = norm_path(&path); std::fs::write(&f, "one\r\ntwo\r\n").unwrap();
+        let new = || { let mut d = Desk::default(); d.docs.insert(k.clone(), Doc { path: path.clone(), ..Default::default() }); (d, Files::start(Arc::new(|| {}))) };
+        let wait = |d: &mut Desk, io: &Files, ok: &dyn Fn(&Doc) -> bool| { let from = Instant::now(); while !ok(&d.docs[&k]) { assert!(from.elapsed() < Duration::from_secs(20), "{:?}", d.docs[&k]); io.ask(Ask::Watch(vec![path.clone()])); std::thread::sleep(Duration::from_millis(100)); for g in io.take() { d.got(g); } } };
+        let text = |d: &mut Desk, s: &str| d.docs.get_mut(&k).unwrap().ed.as_mut().unwrap().text.type_text(s);
+        let (mut d, io) = new(); wait(&mut d, &io, &|d| d.ed.is_some()); text(&mut d, "// mine\n");
+        // Somebody writes it meanwhile: both stay until one is picked.
+        std::fs::write(&f, "one\r\nclaude\r\n").unwrap(); wait(&mut d, &io, &|d| d.clash.is_some()); assert!(d.save(&k).is_none()); d.keep(&k);
+        io.ask(d.save(&k).unwrap()); wait(&mut d, &io, &|d| d.saving.is_none()); assert!(!d.docs[&k].unsaved()); assert_eq!(std::fs::read_to_string(&f).unwrap(), "// mine\r\none\r\ntwo\r\n");
+        // Its own write is no change by somebody else.
+        text(&mut d, "x"); for _ in 0..8 { io.ask(Ask::Watch(vec![path.clone()])); std::thread::sleep(Duration::from_millis(100)); for g in io.take() { d.got(g); } } assert!(d.docs[&k].clash.is_none());
+        let v: Value = serde_json::from_str(&d.to_json().to_string()).unwrap(); drop((d, io));
+        let (mut d, io) = (Desk::default(), Files::start(Arc::new(|| {}))); d.load(&v); wait(&mut d, &io, &|d| d.ed.is_some());
+        assert!(d.docs[&k].unsaved() && d.docs[&k].clash.is_none()); io.ask(d.save(&k).unwrap()); wait(&mut d, &io, &|d| d.saving.is_none());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "// mine\r\nxone\r\ntwo\r\n"); let _ = std::fs::remove_dir_all(&dir);
     }
     /// The tab itself, headless, on made-up files: typing and picking end the following, and the two buttons settle a clash.
     #[test]
@@ -491,7 +604,7 @@ mod tests {
         click(&mut st, 990.0, 5.0); assert!(st.pick.is_empty() && desk(&st).lock().unwrap().docs[&k].clash.is_some());
         click(&mut st, 400.0, 300.0); assert_eq!(st.pick["c"], "C:\\demo\\src\\recent.rs", "typing stays with the file");
         let r = desk(&st).lock().unwrap().docs[&k].clash.as_ref().unwrap().ed.text.raw(); click(&mut st, 800.0, 300.0); assert_eq!(desk(&st).lock().unwrap().docs[&k].clash.as_ref().unwrap().ed.text.raw(), r, "Claude's side is to read");
-        let hit = (0..40).any(|i| { click(&mut st, 990.0 - i as f32 * 6.0, 68.0); desk(&st).lock().unwrap().docs[&k].clash.is_none() }); assert!(hit); assert_eq!(desk(&st).lock().unwrap().docs[&k].ed.as_ref().unwrap().text.raw(), r);
+        let hit = (0..40).any(|i| { click(&mut st, 990.0 - i as f32 * 6.0, 86.0); desk(&st).lock().unwrap().docs[&k].clash.is_none() }); assert!(hit); assert_eq!(desk(&st).lock().unwrap().docs[&k].ed.as_ref().unwrap().text.raw(), r);
         click(&mut st, 100.0, 87.0); assert_eq!(st.pick["c"], "C:\\demo\\src\\ui\\sidebar.rs"); click(&mut st, 180.0, 24.0); assert!(st.project.contains("c"));
     }
 }
