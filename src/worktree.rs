@@ -105,10 +105,14 @@ pub fn there(project: &Path, step: u32) -> Option<PathBuf> {
 }
 
 /// The worktree of step `step`, for a check or a chat that is to run in it. None = it has none (`there`). `Err` = something else is in its place, a
-/// repo out of an archive say, whose config names programs: nothing may run in there.
+/// repo out of an archive say, whose config names programs: nothing may run in there. Or its folder was emptied and its branch isn't merged: a check in
+/// the project folder instead would vouch for work that isn't there.
 pub fn own(project: &Path, step: u32) -> Result<Option<PathBuf>, String> {
+    let branch = branch_name(step);
     match there(project, step) {
-        Some(wt) if !crate::trust::made_for(&wt, project) => Err(not_its(&wt, &branch_name(step))),
+        Some(wt) if !crate::trust::made_for(&wt, project) => Err(not_its(&wt, &branch)),
+        None if dir(project, step).exists() && branch_exists(project, &branch)? && !is_ancestor(project, &branch, "HEAD") =>
+            Err(format!("{} is empty, and branch {branch} isn't merged; delete that folder and get the worktree back with `git worktree add -f`", dir(project, step).display())),
         wt => Ok(wt),
     }
 }
@@ -720,6 +724,13 @@ mod tests {
         assert_eq!((there(&p, 1), own(&p, 1)), (None, Ok(None)), "an empty folder that a removal left");
         let real = create(&p, 1).unwrap();
         assert_eq!((there(&p, 1), own(&p, 1)), (Some(real.clone()), Ok(Some(real.clone()))));
+        // Emptied by a removal that couldn't delete it: nothing runs in the project folder instead while the branch has work of its own.
+        let six = create(&p, 6).unwrap();
+        std::fs::write(six.join("b.txt"), "b\n").unwrap(); commit(&six, "step");
+        std::fs::remove_dir_all(&six).unwrap(); std::fs::create_dir(&six).unwrap();
+        assert!(own(&p, 6).is_err_and(|e| e.contains("isn't merged")));
+        git_ok(&p, &["merge", "-q", "--ff-only", "board/6"]).unwrap();
+        assert_eq!(own(&p, 6), Ok(None), "merged");
         // In the middle of a rebase it is on no branch, and still the step's.
         git_ok(&real, &["switch", "-q", "--detach"]).unwrap();
         assert_eq!(own(&p, 1), Ok(Some(real.clone())));
