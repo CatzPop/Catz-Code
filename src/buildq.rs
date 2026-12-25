@@ -126,12 +126,24 @@ pub const MODES: [&str; 4] = ["auto", "here", "away", "paused"];
 /// The queue's settings text with another mode: its other lines stay as they are.
 fn with_mode(text: &str, mode: &str) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut v: Vec<String> = text.lines().filter(|l| !l.starts_with("mode=")).map(String::from).collect();
-    v.insert(text.lines().position(|l| l.starts_with("mode=")).unwrap_or(0), format!("mode={mode}"));
+    let is = |l: &str| l.split_once('=').is_some_and(|x| x.0.trim() == "mode");
+    let mut v: Vec<String> = text.lines().filter(|l| !is(l)).map(String::from).collect();
+    v.insert(text.lines().position(is).unwrap_or(0), format!("mode={mode}"));
     v.join(nl) + nl
 }
-/// Switch the queue to `mode`. IO: a worker thread only (`Backend::set_build_mode`).
-pub fn set_mode(mode: &str) -> std::io::Result<()> { set_mode_in(&dir(), mode)?; wake(); Ok(()) }
+/// The mode the user picked last and that isn't written yet.
+static PICKED: Mutex<Option<&'static str>> = Mutex::new(None);
+/// The user picked `mode`: written by `write_mode`, which a worker thread runs after this.
+pub fn pick_mode(mode: &'static str) { *PICKED.lock().unwrap() = Some(mode); }
+/// Write the mode picked last. One at a time, so of two quick picks the later one stays. IO: worker thread only (`Backend::set_build_mode`).
+pub fn write_mode() -> std::io::Result<()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mode) = PICKED.lock().unwrap().take() else { return Ok(()) };
+    set_mode_in(&dir(), mode)?;
+    wake();
+    Ok(())
+}
 fn set_mode_in(dir: &Path, mode: &str) -> std::io::Result<()> {
     if !MODES.contains(&mode) { return Err(std::io::Error::other("no such mode")); }
     let f = dir.join("settings.txt");
@@ -157,7 +169,7 @@ impl Look {
         let mode = self.set("mode").filter(|m| MODES.contains(m)).unwrap_or("auto").to_string();
         Queue { there: true, off: dir.join("off").exists(), mode, away_builds: self.num("away_builds", 3), away_min: self.num("away_after_min", 10), ..Default::default() }
     }
-    fn set(&self, k: &str) -> Option<&str> { self.settings.lines().find_map(|l| l.split_once('=').filter(|x| x.0 == k).map(|x| x.1.trim())) }
+    fn set(&self, k: &str) -> Option<&str> { self.settings.lines().rev().find_map(|l| l.split_once('=').filter(|x| x.0.trim() == k).map(|x| x.1.trim())) } // (the queue, too, goes by the last such line)
     fn num(&self, k: &str, or: usize) -> usize { self.set(k).and_then(|v| v.parse().ok()).unwrap_or(or) }
 
     fn all(&mut self, dir: &Path, now: f64, alive: &dyn Fn(u32, u64) -> bool) -> Queue {
@@ -187,9 +199,8 @@ impl Look {
         let free = if q.mode == "away" { self.num("away_free_threads", 0) } else { self.num("here_free_threads", 4) };
         let may = q.run.iter().map(|j| j.limit).max().unwrap_or(q.threads.saturating_sub(free)).clamp(1, q.threads);
         q.kept = q.threads - may;
-        // together they never have more than that
-        let mut left = may;
-        for j in &mut q.run { j.used = j.used.min(left); left -= j.used; }
+        // together they never have more than that: the busiest ones give up theirs, so every build keeps some
+        while q.run.iter().map(|j| j.used).sum::<usize>() > may { if let Some(j) = q.run.iter_mut().max_by_key(|j| j.used) { j.used -= 1; } }
         self.read_past(dir);
         let off = crate::history::local_offset_ms();
         let midnight = ((now + off) / 864e5).floor() * 864e5 - off;
@@ -550,6 +561,12 @@ mod tests {
         let run = std::fs::read_to_string(d.join("jobs/1.txt")).unwrap();
         std::fs::write(d.join("jobs/1.txt"), run.replace("cpu=5000", "cpu=17000")).unwrap();
         assert_eq!(look.all(&d, NOW + 2_000.0, &live).run[0].used, 3);
+        // two builds that could each fill the limit share it
+        let full = |pid, run: f64| t(pid, "a", "run", NOW, &format!("run={run}\nnow=a,b,c\nphase=compile\nthreads=3\nend=1"));
+        std::fs::write(d.join("jobs/1.txt"), full(1, NOW - 9.0)).unwrap();
+        std::fs::write(d.join("jobs/7.txt"), full(7, NOW - 1.0)).unwrap();
+        let q = Look::default().all(&d, NOW, &live);
+        assert!(q.run.len() == 2 && q.run.iter().all(|j| j.used > 0) && q.run.iter().map(|j| j.used).sum::<usize>() == q.threads.min(3), "{:?}", q.run);
         std::fs::write(d.join("off"), "").unwrap();
         assert!(look.head(&d).off);
         assert_eq!(look.all(&d.join("none"), NOW, &live), Queue { full: true, ..Default::default() }, "no queue on this PC");
@@ -566,6 +583,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("settings.txt")).unwrap(), "here_builds=1\r\nmode=away\r\nkeep_free_gb=5\r\n");
         assert!(set_mode_in(&d, "fast").is_err());
         assert_eq!(Look::default().head(&d).mode, "away");
+        // written by hand, with spaces
+        std::fs::write(d.join("settings.txt"), "here_builds = 1\nmode = paused\n").unwrap();
+        assert_eq!(Look::default().head(&d).mode, "paused");
+        set_mode_in(&d, "auto").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("settings.txt")).unwrap(), "here_builds = 1\nmode=auto\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -19,7 +19,8 @@ impl Backend {
     pub fn set_build_mode(&self, mode: &'static str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let me = self.me.clone();
-        std::thread::spawn(move || if let Err(e) = crate::buildq::set_mode(mode) { if let Some(b) = me.upgrade() { b.toast(format!("The build queue's mode couldn't be changed: {e}"), true); } });
+        crate::buildq::pick_mode(mode);
+        std::thread::spawn(move || if let Err(e) = crate::buildq::write_mode() { if let Some(b) = me.upgrade() { b.toast(format!("The build queue's mode couldn't be changed: {e}"), true); } });
     }
 
     // ---------- Fable weekly limit ----------

@@ -18,26 +18,40 @@ fn mode_text(q: &Queue, m: &str) -> (&'static str, &'static str, String) {
         _ => ("Automatic", "automatic", format!("One at a time while you use the PC, up to {} when you are away {} minutes. After some minutes of one build a second may join", q.away_builds, q.away_min)),
     }
 }
-/// The button's words that fit in `room`: with the mode, else only "Builds" (or "Paused"), else none.
-fn button_words(q: &Queue, room: f32, width: impl Fn(&str) -> f32) -> Option<String> {
+/// The words of "Clear done" (`done` chats) and of the Builds button that fit in `room` together. The mode goes first, then the words of
+/// "Clear done"; a "▾" always stays, or nothing would be left to switch the mode with.
+fn words(q: &Queue, done: usize, room: f32, width: impl Fn(&str) -> f32) -> (String, String) {
+    let n = if done > 0 { format!(" · {done}") } else { String::new() };
     let mode = if q.off { "off" } else { mode_text(q, &q.mode).1 };
-    let short = if q.off || q.mode != "paused" { "Builds" } else { "Paused" };
-    [format!("Builds: {mode} ▾"), format!("{short} ▾")].into_iter().find(|t| width(t) <= room)
+    let short = if q.off || q.mode != "paused" { "Builds ▾" } else { "Paused ▾" };
+    let (long, clear) = (format!("Builds: {mode} ▾"), format!("Clear done{n}"));
+    [(clear.clone(), long.as_str()), (clear, short), (format!("Clear{n}"), short)].into_iter().find(|(c, b)| width(c) + width(b) <= room).map_or_else(|| (format!("Clear{n}"), "▾".into()), |(c, b)| (c, b.into()))
 }
 
-/// "Builds: automatic" in the sidebar's header, `room` wide at most, with the list of modes. Nothing on a PC without the queue.
-pub fn head_button(ui: &mut egui::Ui, snap: &Snapshot, room: f32) -> Option<HomeAction> {
+/// In the sidebar's header: draws "Builds: automatic" with its list of modes (not on a PC without the queue). Gives back the words left for
+/// "Clear done", and what was clicked.
+pub fn head_buttons(ui: &mut egui::Ui, snap: &Snapshot, done: usize) -> (String, Option<HomeAction>) {
+    let q = crate::buildq::queue(ui.ctx(), false, demo(snap));
+    if !q.there { return (if done > 0 { format!("Clear done · {done}") } else { "Clear done".into() }, None); }
+    let (clear, text) = words(&q, done, ui.available_width() - 68.0, |t| button_width(ui, t, true)); // (68: the header's ‹ › and the gaps)
+    (clear, mode_button(ui, &q, &text))
+}
+/// The button in a row of its own, over a sidebar without a header (the Home page).
+pub fn head_row(ui: &mut egui::Ui, snap: &Snapshot) -> Option<HomeAction> {
     let q = crate::buildq::queue(ui.ctx(), false, demo(snap));
     if !q.there { return None; }
-    let text = button_words(&q, room, |t| button_width(ui, t, true))?;
-    let r = button(ui, &text, Btn::Normal, true);
+    row(ui, 30.0, |ui| { ui.add_space(8.0); mode_button(ui, &q, &words(&q, 0, f32::MAX, |_| 0.0).1) })
+}
+
+fn mode_button(ui: &mut egui::Ui, q: &Queue, text: &str) -> Option<HomeAction> {
+    let r = button(ui, text, Btn::Normal, true);
     let mut act = None;
     egui::Popup::menu(&r).id(egui::Id::new("builds_menu")).align(egui::RectAlign::BOTTOM_START).gap(6.0).show(|ui| {
         ui.set_width(320.0);
         menu_caption(ui, "RUST BUILDS ON THIS PC");
         if q.off { ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new("The queue is switched off: builds don't wait").size(12.0).color(DIM)); }); }
         for m in Q_MODES {
-            let (name, _, what) = mode_text(&q, m);
+            let (name, _, what) = mode_text(q, m);
             if mode_row(ui, name, &what, q.mode == m).clicked() { act = Some(HomeAction::BuildMode(m)); ui.close(); }
         }
         ui.separator();
@@ -100,7 +114,7 @@ impl Ui {
         let now = now_ms();
         self.pane_head(ui, "Builds", |_, ui| {
             if !q.full || !q.there { return; }
-            ui.label(RichText::new(format!("{} running, {} waiting{}", q.run.len(), q.wait.len(), if q.off { " · queue off" } else if q.mode == "paused" { " · paused" } else { "" })).size(12.5).color(DIM));
+            ui.label(RichText::new(if q.off { "Queue off".into() } else { format!("{} running, {} waiting{}", q.run.len(), q.wait.len(), if q.mode == "paused" { " · paused" } else { "" }) }).size(12.5).color(DIM));
             let w = ui.available_size_before_wrap().x;
             if w >= 230.0 { ui.allocate_ui_with_layout(Vec2::new(w, 30.0), Layout::right_to_left(Align::Center), |ui| { ui.add_space(6.0); ui.label(RichText::new(format!("Processor {}%   {} GB memory free", q.cpu, q.mem)).size(12.5).color(DIM)); }); }
         });
@@ -111,6 +125,8 @@ impl Ui {
             if !q.full { return note(ui, "Reading the queue…"); }
             if !q.there { return note(ui, "This PC has no build queue."); }
             let w = ui.available_width() - 10.0; // the scroll bar's strip
+            if q.off { ui.add_space(12.0); note(ui, "The queue is switched off: builds run at once, and nobody counts them."); }
+            else {
             caption(ui, "Building now");
             if q.run.is_empty() { note(ui, "Nothing is building."); }
             let per = if w >= 640.0 { 2 } else { 1 };
@@ -167,6 +183,7 @@ impl Ui {
                 text_in(ui, l.translate(Vec2::new(0.0, 19.0)), b, false);
             }
 
+            }
             // One line per build: number or tick, who, project, command, time.
             let mut line = |ui: &mut egui::Ui, id: (&str, u64), first: (String, Color32), from: &str, chat: &str, root: &str, args: &str, end: String, tip: &str| {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 31.0), Sense::hover());
@@ -186,8 +203,7 @@ impl Ui {
                 if wide { text_in(ui, at(x, w - x - ew - 8.0), RichText::new(format!("cargo {args}")).size(12.0).monospace().color(DIM), false); }
                 text_in(ui, at(w - ew - 2.0, ew), RichText::new(end).size(12.5).color(DIM), true);
             };
-            caption(ui, "Waiting, next one first");
-            if q.wait.is_empty() { note(ui, "Nobody is waiting."); }
+            if !q.off { caption(ui, "Waiting, next one first"); if q.wait.is_empty() { note(ui, "Nobody is waiting."); } }
             for (i, j) in q.wait.iter().enumerate() { line(ui, ("wait", j.pid as u64), ((i + 1).to_string(), *DIM), &j.from, &j.chat, &j.root, &j.args, dur(now - j.at), &j.why); }
             caption(ui, "Finished today");
             if q.past.is_empty() { note(ui, "No builds yet today."); }
@@ -219,11 +235,12 @@ mod tests {
     fn the_button_shortens_in_a_narrow_sidebar() {
         let q = |mode: &str, off| Queue { mode: mode.into(), off, ..Default::default() };
         let w = |t: &str| t.chars().count() as f32;
-        assert_eq!(button_words(&q("auto", false), 50.0, w).as_deref(), Some("Builds: automatic ▾"));
-        assert_eq!(button_words(&q("auto", false), 10.0, w).as_deref(), Some("Builds ▾"));
-        assert_eq!(button_words(&q("paused", false), 10.0, w).as_deref(), Some("Paused ▾"));
-        assert_eq!(button_words(&q("paused", true), 50.0, w).as_deref(), Some("Builds: off ▾"));
-        assert_eq!(button_words(&q("auto", false), 3.0, w), None);
+        let is = |q: Queue, done, room, clear: &str, builds: &str| assert_eq!(words(&q, done, room, w), (clear.to_string(), builds.to_string()));
+        is(q("auto", false), 5, 50.0, "Clear done · 5", "Builds: automatic ▾");
+        is(q("auto", false), 5, 24.0, "Clear done · 5", "Builds ▾");
+        is(q("paused", false), 12, 18.0, "Clear · 12", "Paused ▾");
+        is(q("paused", true), 0, 50.0, "Clear done", "Builds: off ▾");
+        is(q("auto", false), 5, 3.0, "Clear · 5", "▾");
     }
 
     #[test]

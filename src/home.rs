@@ -57,9 +57,8 @@ impl DockCx<'_> {
                     let mut drag = dock && drag_grip(ui);
                     drag |= ui.add(egui::Label::new(RichText::new("Projects").font(look::semibold(12.0)).color(crate::ui::DIM)).selectable(false).sense(if dock { egui::Sense::drag() } else { egui::Sense::hover() })).is_pointer_button_down_on() && dock;
                     let (l, acts) = (self.l, &mut *self.acts);
-                    let clear = if l.done.is_empty() { "Clear done".into() } else { format!("Clear done · {}", l.done.len()) };
-                    let room = ui.available_width() - look::button_width(ui, &clear, true) - 68.0; // (its ‹ › and the gaps)
-                    acts.extend(crate::ui::builds_view::head_button(ui, self.snap, room));
+                    let (clear, builds) = crate::ui::builds_view::head_buttons(ui, self.snap, l.done.len());
+                    acts.extend(builds);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ctl = pane_ctl(ui, moves, false, None);
                         // Clear done: delete every finished chat the filters show (folded ones too); greyed when there is none
@@ -348,7 +347,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         }
         drag_edge = Some((panel.response.rect.left(), panel.response.rect.top(), true));
         v.order = l.chat_order();
-        tree_rect = egui::CentralPanel::default().frame(tree_frame).show(ui, |ui| { tree_body(ui, &l, &mut v.st, &mut v.scale, &mut acts, side); }).response.rect;
+        tree_rect = egui::CentralPanel::default().frame(tree_frame).show(ui, |ui| { acts.extend(crate::ui::builds_view::head_row(ui, &snap)); tree_body(ui, &l, &mut v.st, &mut v.scale, &mut acts, side); }).response.rect;
     } else {
         l = hl::build_dims(&snap, &asks, &v.st, (full.width() - w - 2.0).max(300.0), now, &dims);
         v.order = l.chat_order();
