@@ -324,7 +324,7 @@ pub struct ShellFile { pub path: String, pub created: bool, pub patch: Value }
 /// A finished shell command. `files` = what Claude Code logged for it (`bashEditDiff`) and the command names; times in ms (0 = unknown).
 /// `background` = it runs on: it comes once more, from [`Shells::ended`], when it is over (`late`).
 #[derive(Clone, Debug)]
-pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the repos of listed projects (real paths) it went into where git is off until the user trusts them (`trust`): this waits for that */ asks: Vec<PathBuf>, /** what it did elsewhere is answered: only `asks` is left */ part: bool, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
+pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the repos of listed projects (real paths) it went into where git is off until the user trusts them (`trust`) or takes a file away that leads to another PC (`git::far`): this waits for that */ asks: Vec<PathBuf>, /** what it did elsewhere is answered: only `asks` is left */ part: bool, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
 
 /// Pairs the shell calls of a transcript with their results, line by line.
 #[derive(Clone, Default)]
@@ -523,9 +523,9 @@ struct Tracked { /** file name (lower case) -> the paths with that name */ by_na
 fn name_char(c: char) -> bool { c.is_alphanumeric() || matches!(c, '_' | '-' | '.') }
 
 /// What disk and git say about shell commands, with what was read of each repo. Runs git and waits: backend threads only.
-pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command ("" = any: one ran into its time limit) -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** file ([`crate::util::norm_path`]) -> chat, start and end of each Edit or Write that wrote it */ edits: HashMap<String, Vec<(String, f64, f64)>>, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (real paths), worked out when first needed */ ours: Option<HashSet<PathBuf>>, /** the repos of listed projects the user hasn't trusted yet (real paths), worked out with `ours` */ asks: HashSet<PathBuf>, /** what every git command gives: it failed, or it timed out */ #[cfg(test)] broken: Option<GitFail>, /** only this command of it, "" = all */ #[cfg(test)] breaks: &'static str }
+pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command ("" = any: one ran into its time limit) -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** file ([`crate::util::norm_path`]) -> chat, start and end of each Edit or Write that wrote it */ edits: HashMap<String, Vec<(String, f64, f64)>>, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (real paths), worked out when first needed */ ours: Option<HashSet<PathBuf>>, /** the repos of listed projects the user hasn't trusted yet (real paths), worked out with `ours` */ asks: HashSet<PathBuf>, /** does a file in this repo of `ours` keep git off (`git::far`)? asked when a command went there */ far: HashMap<PathBuf, bool>, /** what every git command gives: it failed, or it timed out */ #[cfg(test)] broken: Option<GitFail>, /** only this command of it, "" = all */ #[cfg(test)] breaks: &'static str }
 impl Default for Repos {
-    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), edits: HashMap::new(), projects: vec![], ours: None, asks: HashSet::new(), #[cfg(test)] broken: None, #[cfg(test)] breaks: "" } }
+    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), edits: HashMap::new(), projects: vec![], ours: None, asks: HashSet::new(), far: HashMap::new(), #[cfg(test)] broken: None, #[cfg(test)] breaks: "" } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -578,7 +578,7 @@ fn worktrees(root: &str) -> Vec<PathBuf> {
 impl Repos {
     /// The folders of the listed projects. git is asked only in the repos of those the user trusts and the worktrees of these: a repo's config names programs git
     /// starts, and a chat's command also goes into folders that came from somebody else. Call it before each round of `more`.
-    pub fn projects(&mut self, paths: impl IntoIterator<Item = String>) { self.projects = paths.into_iter().collect(); self.ours = None; }
+    pub fn projects(&mut self, paths: impl IntoIterator<Item = String>) { self.projects = paths.into_iter().collect(); self.ours = None; self.far.clear(); }
 
     /// What the edit tools of the chats wrote: (chat, file, start, end). A file last written by another chat's Edit isn't the shell command's that names it.
     pub fn edits<'a>(&mut self, list: impl IntoIterator<Item = (&'a str, &'a str, f64, f64)>) {
@@ -593,8 +593,14 @@ impl Repos {
         self.asks = no.into_iter().filter_map(|p| Some(crate::trust::repo_of(&std::fs::canonicalize(p).ok()?)?.to_path_buf())).collect();
         self.ours = Some(roots.iter().flat_map(|r| worktrees(r)).chain(roots.iter().filter_map(|r| std::fs::canonicalize(r).ok())).collect());
     }
-    /// Does this command wait for the user's yes to its project's folder, to all it went into? (Known once `more` has seen it.)
-    pub fn holds(&mut self, run: &ShellRun) -> bool { self.sort_projects(); !run.asks.is_empty() && run.asks.iter().all(|r| self.asks.contains(r)) }
+    /// Does this command wait for the user, in all it went into: for the yes to its project's folder, or because a file there keeps git off? (Known once `more` has seen it.)
+    pub fn holds(&mut self, run: &ShellRun) -> bool { self.sort_projects(); !run.asks.is_empty() && run.asks.iter().all(|r| self.asks.contains(r) || self.is_far(r)) }
+    /// Is git off in `real`, a repo or worktree git may be asked in, for a file that leads to another PC? (Not when that can't be told just now.) Each one by
+    /// itself: such a file in the project says nothing about its worktrees.
+    fn is_far(&mut self, real: &Path) -> bool {
+        if !self.ours.as_ref().is_some_and(|o| o.contains(real)) { return false; }
+        *self.far.entry(real.into()).or_insert_with(|| crate::git::far(&crate::trust::plain(real)).is_err_and(|f| !f.file.is_empty()))
+    }
 
     fn is_ours(&mut self, root: &str) -> bool {
         self.sort_projects();
@@ -626,9 +632,11 @@ impl Repos {
         // A repo can be reached by two paths (a junction): it is asked once, and its files get the path the project is
         // listed by (of these the one of the folder the command started in), so that they count as the project's.
         let mut found: Vec<(PathBuf, Vec<String>)> = vec![];
+        let mut asks: Vec<PathBuf> = vec![];
         for d in named.walk.dirs.iter().rev() {
             let Some(r) = repo_root(d).filter(|r| self.is_ours(r)) else { continue };
             let Ok(real) = std::fs::canonicalize(&r) else { continue };
+            if self.is_far(&real) { asks.push(real); continue; }
             match found.iter_mut().find(|f| f.0 == real) { Some(f) => f.1.insert(0, r), None => found.push((real, vec![r])) }
         }
         let (roots, spelled): (Vec<String>, Vec<Vec<String>>) = found.into_iter().map(|(real, mut all)| {
@@ -639,7 +647,7 @@ impl Repos {
             all.retain(|r| seen.insert(crate::util::norm_path(r)));
             (all[0].clone(), all)
         }).unzip();
-        let mut asks: Vec<PathBuf> = if self.asks.is_empty() { vec![] } else { named.walk.dirs.iter().filter_map(|d| std::fs::canonicalize(repo_root(d)?).ok().filter(|r| self.asks.contains(r))).collect() };
+        if !self.asks.is_empty() { asks.extend(named.walk.dirs.iter().filter_map(|d| std::fs::canonicalize(repo_root(d)?).ok().filter(|r| self.asks.contains(r)))); }
         asks.sort(); asks.dedup();
         if roots.is_empty() && !asks.is_empty() { run.asks = asks; return None; }
         // (Not yet: while it `holds`, a repo git may be asked in wouldn't be asked again after a failure.)
@@ -1435,6 +1443,50 @@ mod tests {
         repos.projects([format!("{}\\in", r.root)]);
         assert!(p.due(&mut repos) && p.look("me", &mut repos, LONG) && !p.waits());
         assert_eq!(r.of(&p, "it"), ["a.rs"]);
+    }
+
+    /// A file that leads to another PC keeps git off in the project: what a command did there waits until it is gone. Its worktree is another folder.
+    #[test]
+    fn commands_wait_while_a_file_leads_away() {
+        let r = Repo::new("shell-far", &["a.rs"]);
+        let one = format!("{}\\.worktrees\\one", r.root);
+        r.git(&["worktree", "add", "-q", "-b", "one", &one], 1);
+        let tree = Repo { dir: r.dir.join(".worktrees/one"), root: one.clone() };
+        tree.put("a.rs", "tree\n", 26); tree.git(&["commit", "-qam", "fix: tree"], 26);
+        r.put("a.rs", "new\n", 26); r.git(&["commit", "-qam", "fix: a"], 26);
+        std::fs::create_dir(r.dir.join("got")).unwrap(); std::fs::write(r.dir.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap();
+        let (mut repos, mut p) = (asks(&r.root), crate::code::Parser::default());
+        repos.retry = std::time::Duration::ZERO;
+        r.run(&mut p, "it", "git commit -qam 'fix: a'", 25, 27);
+        for _ in 0..GIVE_UP + 2 { assert!(!p.look("me", &mut repos, LONG)); }
+        assert!(p.waits() && !p.due(&mut repos) && repos.fails.is_empty(), "no try is used up");
+        let mut both = crate::code::Parser::default();
+        r.run(&mut both, "both", &format!("git commit -qam 'fix: a' && cd '{one}' && git commit -qam 'fix: tree'"), 25, 27);
+        assert!(both.look("me", &mut repos, LONG) && !both.waits() && !both.due(&mut repos));
+        assert_eq!(r.of(&both, "both"), [".worktrees/one/a.rs"]);
+        std::fs::remove_dir_all(r.dir.join("got")).unwrap();
+        for q in [&mut p, &mut both] { repos.projects([r.root.clone()]); assert!(q.due(&mut repos) && q.look("me", &mut repos, LONG) && !q.waits() && !q.due(&mut repos)); }
+        assert_eq!((r.of(&p, "it"), both.edits.len()), (vec!["a.rs".to_string()], 2));
+    }
+
+    /// What a repo's own files say of its worktrees isn't opened when it lies on another PC (`//./C:/..` is a device to Windows, and leads back here).
+    #[cfg(windows)]
+    #[test]
+    fn worktrees_on_another_pc_arent_opened() {
+        let r = Repo::new("shell-trees-far", &["a.rs"]);
+        let one = format!("{}/.worktrees/one", r.root);
+        r.git(&["worktree", "add", "-q", "-b", "one", &one], 1);
+        let real = |p: &str| std::fs::canonicalize(p).unwrap();
+        let all = |p: &str| { let mut v = worktrees(p); v.sort(); v };
+        let both = { let mut v = vec![real(&r.root), real(&one)]; v.sort(); v };
+        assert_eq!((all(&r.root), all(&one)), (both.clone(), both));
+        let own = r.dir.join(".git/worktrees/one");
+        let device = |p: &Path| format!("//./{}\n", p.to_string_lossy().replace('\\', "/"));
+        let was = std::fs::read(own.join("gitdir")).unwrap();
+        let to = device(&Path::new(&one).join(".git")); assert!(Path::new(to.trim()).exists(), "it can be opened");
+        std::fs::write(own.join("gitdir"), to).unwrap(); assert_eq!(all(&r.root), [real(&r.root)]);
+        std::fs::write(own.join("gitdir"), was).unwrap();
+        std::fs::write(own.join("commondir"), device(&r.dir.join(".git"))).unwrap(); assert!(all(&one).is_empty());
     }
 
     /// A script in the background counts for what it names once it is over, but not for what another chat's Edit wrote meanwhile.

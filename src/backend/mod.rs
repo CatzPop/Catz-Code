@@ -275,7 +275,7 @@ pub struct BoardAuto {
     pub solos: HashMap<String, Vec<CheckRun>>,
     /// `Checks: shared`: checks wait in the queue because these steps are fixing a failed check in the project folder: project path -> step ids.
     pub fix_holds: HashMap<String, Vec<u32>>,
-    /// Projects whose checks wait until the user says, in the Git pane, that they trust the folder (`trust::asks`).
+    /// Projects whose checks wait while git is off there, for the user's yes (`trust::asks`) or a file that leads to another PC (`git::far`): the Git pane says which.
     pub trust_waits: HashSet<String>,
     /// Wrap-up notes of finished stages (written on the API key, never into BOARD.md): project path -> `board::stage_key` -> note.
     pub wraps: HashMap<String, HashMap<String, String>>,

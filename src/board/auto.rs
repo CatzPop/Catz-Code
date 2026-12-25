@@ -181,9 +181,12 @@ pub struct AutoMem {
     pub siblings_busy: bool,
     /// Set by the backend before each look (`LowMem`): starts, continues and checks with a command wait until there is memory again.
     pub low_mem: bool,
-    /// Set by the backend before each look (`trust::asks`): the user hasn't said yet that they trust this project's folder, so no check with a command
+    /// Set by the backend before each look (`trust::asks`, `git::far`): the user hasn't said yet that they trust this project's folder, or a file in it leads
+    /// to another PC, which a git in a check would go to. So no check with a command
     /// begins there (the command comes from its BOARD.md). Starts and reviews don't wait for that.
     pub untrusted: bool,
+    /// Set by the backend before each look: nobody has looked yet for such a file (`Backend::git_far`). Checks wait for that moment, and nothing says so.
+    pub unlooked: bool,
     /// Set by the backend before each look: this run of the app was started after a crash. Only such a restart counts against `RESTART_TRIES`.
     pub after_crash: bool,
     /// Steps whose check a crash cut short and that wait in the queue while checks are held (memory only): their try counts once it begins (`check_began`).
@@ -618,8 +621,8 @@ impl AutoMem {
     }
     /// Step `id`'s check runs again as it is (the gate said so): back in the queue, whatever it was doing.
     pub fn gate_requeue(&mut self, id: u32, now: f64) { self.ran.remove(&id); if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Queued; g.at = now; } }
-    /// No check with a command begins now: memory is low, or the user hasn't said yet that they trust the folder.
-    fn checks_held(&self) -> bool { self.low_mem || self.untrusted }
+    /// No check with a command begins now: memory is low, or git is off in the folder (`untrusted`) or may be.
+    fn checks_held(&self) -> bool { self.low_mem || self.untrusted || self.unlooked }
     /// A board without `Checks: shared`: a check with a command has to wait its turn. While checks are held (`checks_held`), and after that until the checks
     /// held for it are through: all at once they would fill it again.
     pub fn solo_waits(&self) -> bool { self.checks_held() || self.gates.values().any(|g| g.phase == CheckPhase::Queued) }
@@ -2048,6 +2051,18 @@ mod shared_tests {
         assert!(m.next_run(&b, 600, 2.0).is_none() && phase(&m, 1) == CheckPhase::Queued);
         m.untrusted = false;
         assert_eq!(m.next_run(&b, 600, 3.0).unwrap().steps, [(1, 1.0)]);
+    }
+
+    /// Until somebody has looked at the folder a check waits, but one from days ago doesn't come back for that.
+    #[test]
+    fn checks_wait_for_the_first_look_at_the_folder() {
+        let b = parse("# Board: t\nCheck: cargo test\n\n## [x] 1. one\nFiles: a.rs\n");
+        let mut m = AutoMem { unlooked: true, ..Default::default() };
+        assert!(!m.solo_ask(1, &ctx("cargo test"), 1.0) && m.next_solo(&b, &std::collections::HashMap::new(), 2.0).is_none());
+        m.unlooked = false;
+        assert_eq!(m.next_solo(&b, &std::collections::HashMap::new(), 3.0), Some((1, "cargo test".into())));
+        m.unlooked = true; m.gate_pause(1, RESTARTED, 0.0);
+        assert!(m.restarted_again(&b, &std::collections::HashMap::from([(1, ChatState::Finished)]), true, RESTART_DONE_MS * 3.0).is_empty());
     }
 
     #[test]

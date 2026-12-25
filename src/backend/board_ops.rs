@@ -587,6 +587,8 @@ impl Backend {
         view.low_mem = low;
         // The projects whose checks wait for the user's yes to the folder (it looks at the disk, so before the lock).
         let asks: HashSet<&String> = boards.keys().filter(|p| crate::trust::asks(std::path::Path::new(p))).collect();
+        // And those where a file leads to another PC: a git in the check would go there.
+        let (far, unlooked) = self.git_far(&boards.keys().filter(|p| !asks.contains(p)).collect::<Vec<_>>());
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k) || unread.contains(k));
         let (mut gates_changed, mut queue_changed) = (false, false);
@@ -602,7 +604,8 @@ impl Backend {
             m.siblings_busy = sessions.iter().any(|s| s.live && s.level == Level::Busy && same_path(&s.cwd, path));
             m.after_crash = crate::autostart::after_crash();
             m.low_mem = low.is_some();
-            m.untrusted = asks.contains(path);
+            m.untrusted = asks.contains(path) || far.contains(path);
+            m.unlooked = unlooked.contains(path);
             m.stop_reset = limits_stop_reset(limits);
             let queue_before = m.saved_queue();
             let look_before = m.saved_look();
@@ -680,7 +683,7 @@ impl Backend {
                 let holds = m.fixing_main(b, &states, now);
                 if !holds.is_empty() && m.gates.iter().any(|(id, g)| g.phase == crate::board::CheckPhase::Queued && b.step(*id).is_some_and(|s| !s.worktree)) { view.fix_holds.insert(path.clone(), holds); }
             } else if let Some((id, command)) = (!b.shared_checks).then(|| m.next_solo(b, &states, now)).flatten() {
-                // Checks that waited for memory or the user's yes to the folder (or whose `Checks: shared` line was taken out): one after the other.
+                // Checks that waited for memory or for git to be on in the folder (or whose `Checks: shared` line was taken out): one after the other.
                 gate_work.push(GateWork::Check { project: path.clone(), id, command });
             }
             if m.untrusted && m.gates.values().any(|g| g.phase == crate::board::CheckPhase::Queued) { view.trust_waits.insert(path.clone()); }
@@ -1393,11 +1396,11 @@ impl Backend {
             let Some(command) = board.check_for(id).map(String::from).or_else(|| (step.worktree || judge_on()).then(String::new)) else { b.toast(format!("Step {} has no check", step_name(&board, id)), false); return };
             // `Checks: shared`, or checks are held (`AutoMem::solo_waits`): the check waits its turn (a look at the board starts it).
             let shared = board.shared_checks && !command.trim().is_empty();
-            let untrusted = crate::trust::asks(std::path::Path::new(&project));
+            let untrusted = crate::trust::asks(std::path::Path::new(&project)) || gitops::git_far_now(&project);
             let now_runs = {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
-                m.untrusted = untrusted; // (there may have been no look at this board yet)
+                (m.untrusted, m.unlooked) = (untrusted, false); // (there may have been no look at this board yet)
                 if step.status == crate::board::Status::Todo && (shared || !command.trim().is_empty() && m.solo_waits()) {
                     drop(mem);
                     b.toast(format!("Step {} is to do: start it first, its check runs when its chat finishes", step_name(&board, id)), false);
@@ -2357,6 +2360,26 @@ mod tests {
         for p in [&new, &far] { b.trust_folder(p, p); }
         until("they run after the click", &|| [&new, &far].iter().all(|p| ran(p) && ticked(p, 1)));
         until("nothing waits any more", &|| b.snapshot.read().unwrap().board_auto.trust_waits.is_empty());
+
+        // A file in a trusted project leads to another PC: its checks wait too, and run when it is gone. (`one` ran all the while.)
+        for p in [&new, &far] { fs::remove_file(std::path::Path::new(p).join("ran.txt")).unwrap(); fs::create_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
+        let known = b.git_status_of(&new).unwrap(); assert!(!known.ask);
+        b.git_out.lock().unwrap().1 = Arc::new(HashMap::from([(new.clone(), known.clone())]));
+        // (Git gives no answer: the state from before stays, and where none is known the card says so.)
+        // (With a `commondir` only git can say which folder it takes.)
+        let common = [&new, &far].map(|p| std::path::Path::new(p).join(".git/commondir")); for c in &common { fs::write(c, ".\n").unwrap(); }
+        let (kept, none) = crate::git::without_git(|| (b.git_status_of(&new), b.git_status_of(&far).unwrap()));
+        for c in &common { fs::remove_file(c).unwrap(); }
+        assert!(kept == Some(known) && none.ask && none.far.is_some_and(|f| f.file.is_empty() && !f.why.is_empty()));
+        for p in [&new, &far] { fs::write(std::path::Path::new(p).join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap(); }
+        crate::git::look_again();
+        let st = b.git_status_of(&new).unwrap(); assert!(st.ask && !st.branch.is_empty() && st.files.is_empty() && st.far.is_some_and(|f| f.file.ends_with("got\\.git") && f.repo.ends_with("got")));
+        for p in [&new, &far] { b.board_check_rerun(p, 1); }
+        until("the board says that they wait", &|| { b.poke(); let s = b.snapshot.read().unwrap(); [&new, &far].iter().all(|p| s.board_auto.trust_waits.contains(*p) && s.board_auto.checks.get(*p).is_some_and(|c| c[&1].phase == P::Queued)) });
+        let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
+        assert!(!ran(&new) && !ran(&far) && !b.snapshot.read().unwrap().board_auto.trust_waits.contains(&one));
+        for p in [&new, &far] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
+        until("they run when the file is gone", &|| { b.poke(); [&new, &far].iter().all(|p| ran(p)) && b.snapshot.read().unwrap().board_auto.trust_waits.is_empty() });
 
         // The trust card of a project listed through a junction: of the repo it leads to, and with its place in it.
         let lib = project("lib", "# Board: t\n");

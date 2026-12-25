@@ -37,6 +37,10 @@ static WATCHED: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> = std::sync
 /** The branch menu's branches per project (status sig, read time) and the merge card's previews ((project, from, into) -> sig, preview or error). */
 static BRANCHES: std::sync::LazyLock<Mutex<HashMap<String, Slot<(u64, Instant, Arc<Vec<git::Branch>>)>>>> = std::sync::LazyLock::new(Default::default);
 static PREVIEWS: std::sync::LazyLock<Mutex<HashMap<(String, String, String), Slot<(u64, Instant, Arc<Result<git::MergePreview, String>>)>>>> = std::sync::LazyLock::new(Default::default);
+/// Does a file in a board's folder keep git off (`git::far`)? The last answer per folder and when, and whether a thread is at it (`git_far`).
+static FAR: std::sync::LazyLock<Mutex<(bool, HashMap<String, (bool, Instant)>)>> = std::sync::LazyLock::new(Default::default);
+/// How old such an answer may be before the folder is looked at again.
+const FAR_EVERY: Duration = Duration::from_secs(5);
 const WATCH_EVERY: Duration = Duration::from_secs(3);
 /// What the Git pane read and hasn't asked for in this long is dropped (`git_cache_trim`): it is read again on its next look.
 const CACHE_IDLE: Duration = Duration::from_secs(120);
@@ -101,6 +105,22 @@ impl Backend {
         s
     }
 
+    /// The boards' folders (those the user trusts) where a file keeps git off, and those nobody has looked at yet. By the last look: the look itself walks
+    /// folders and runs git, so one thread does that for all of them, one after the other, and wakes the state thread when it changes something.
+    pub(super) fn git_far<'a>(&self, boards: &[&'a String]) -> (HashSet<&'a String>, HashSet<&'a String>) {
+        let mut g = FAR.lock().unwrap();
+        let due: Vec<String> = boards.iter().filter(|p| g.1.get(**p).is_none_or(|a| a.1.elapsed() >= FAR_EVERY)).map(|p| p.to_string()).collect();
+        let far = boards.iter().filter(|p| g.1.get(**p).is_some_and(|a| a.0)).copied().collect();
+        let unlooked = boards.iter().filter(|p| !g.1.contains_key(**p)).copied().collect();
+        if !due.is_empty() && !g.0 {
+            g.0 = true;
+            struct Over; impl Drop for Over { fn drop(&mut self) { FAR.lock().unwrap_or_else(|e| e.into_inner()).0 = false; } }
+            let me = self.arc();
+            std::thread::spawn(move || { let _over = Over; for p in due { if me.quitting.load(Ordering::Relaxed) { return; } let was = FAR.lock().unwrap().1.get(&p).map(|a| a.0); if was != Some(git_far_now(&p)) { me.poke(); } } });
+        }
+        (far, unlooked)
+    }
+
     /// Refresh every project's git state, then fetch the repos whose remote hasn't been looked at for a while. Own thread: runs git.
     pub(super) fn git_tick(&self) {
         git_cache_trim();
@@ -133,7 +153,7 @@ impl Backend {
     pub fn trust_folder(&self, project: &str, folder: &str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let (me, p, f) = (self.arc(), project.to_string(), folder.to_string());
-        std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { git::look_again(); me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
+        std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { git::look_again(); FAR.lock().unwrap().1.remove(&p); me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
     }
 
     /// What is running on this project's repo right now ("Pushing…"), for the Git pane; see `busy_say`.
@@ -330,6 +350,17 @@ impl Backend {
             match r { Ok(t) => me.toast(clip(&t, 120), false), Err(e) => me.toast(clip(&format!("git: {e}"), 300), true) }
         });
     }
+}
+
+/// Look now whether a file in `project` keeps git off, and keep the answer for `Backend::git_far`. It waits for git: not on the state thread.
+pub(super) fn git_far_now(project: &str) -> bool {
+    let dir = std::path::Path::new(project);
+    // (No git before the user trusts the folder: that is the question then. One that couldn't be told holds nothing that wasn't held.)
+    let r = if crate::trust::check(dir).is_err() { Ok(()) } else { git::far(dir) };
+    let mut g = FAR.lock().unwrap();
+    let far = match r { Ok(()) => false, Err(f) if f.file.is_empty() => g.1.get(project).is_some_and(|a| a.0), Err(_) => true };
+    g.1.insert(project.to_string(), (far, Instant::now()));
+    far
 }
 
 /// A commit or a merge waits for the user's hooks without a limit (`git::NO_LIMIT`): one that takes long says what it may be waiting for.

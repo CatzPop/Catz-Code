@@ -353,7 +353,7 @@ impl Ui {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                     ui.label(RichText::new("Checks wait for you").font(semibold(12.5)).color(YOU));
                     ui.label(RichText::new(TRUST_WAIT).size(12.5).color(TEXT));
-                    open = button(ui, "Open Git", Btn::Normal, true).on_hover_text("A check is a command from this folder's BOARD.md. It runs once you have clicked \"I trust this folder\" in the Git pane.").clicked();
+                    open = button(ui, "Open Git", Btn::Normal, true).on_hover_text("A check is a command from this folder's BOARD.md. It runs once git is on again: the Git pane says what keeps it off, and what to do.").clicked();
                 });
             });
             if open { self.select(Sel::Git(p.path.clone())); }
@@ -805,7 +805,7 @@ fn chat_to_follow(views: &[Sel], last: usize, cur: &str) -> Option<String> {
 /// A slim tinted line with a bar on its left edge in `col`: the board's notices (paused, one chat at a time, BOARD.md problem,
 /// clear / delete confirms) and the check box in a step's card.
 /// Why a board's checks don't begin (`BoardAuto::trust_waits`).
-const TRUST_WAIT: &str = "Checks don't run here until you say that you trust this folder, in its Git pane.";
+const TRUST_WAIT: &str = "Checks don't run here while git is off in this folder. Its Git pane says why.";
 
 fn notice(ui: &mut egui::Ui, col: Color32, add: impl FnOnce(&mut egui::Ui)) {
     let r = egui::Frame::new().fill(alpha(col, 0.07)).corner_radius(CornerRadius::same(6)).inner_margin(Margin { left: 14, right: 10, top: 5, bottom: 5 }).show(ui, |ui| { ui.set_width(ui.available_width()); add(ui) }).response.rect;
