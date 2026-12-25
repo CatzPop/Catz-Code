@@ -334,6 +334,9 @@ pub struct Ui {
     followed: HashMap<String, String>,
     /// New ids of which one of the two has happened, and the other is still to come: the pane took it over, the backend asked to show it (`is_follow`).
     follow_due: HashSet<String>,
+    /// Tests: drawn in place of the backend's snapshot, which its threads replace at any time.
+    #[cfg(test)]
+    test_snap: Option<Arc<Snapshot>>,
     /// Since when the dock differs from the saved one (ui-prefs is written once it has been still for a moment).
     panes_dirty: Option<Instant>,
 }
@@ -542,7 +545,7 @@ impl Ui {
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
-        Ui { b, docked_prev: 0, followed: HashMap::new(), follow_due: HashSet::new(), home_page: false, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
+        Ui { b, docked_prev: 0, followed: HashMap::new(), follow_due: HashSet::new(), #[cfg(test)] test_snap: None, home_page: false, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, confirm_close: None, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
@@ -591,6 +594,12 @@ impl Ui {
     /// The backend builds a feed for each chat a pane shows.
     fn sync_feeds(&self) { self.b.select(self.panes.views.iter().filter_map(|v| if let Sel::Session(id) = v { Some(id.clone()) } else { None }).collect()); }
 
+    /// What the backend found last.
+    fn latest(&self) -> Arc<Snapshot> {
+        #[cfg(test)]
+        if let Some(s) = &self.test_snap { return s.clone(); }
+        self.b.snapshot.read().unwrap().clone()
+    }
     /// The chats Claude gave a new id that the panes don't follow yet: old id -> the newest one.
     fn new_ids(&self) -> HashMap<String, String> {
         let all = self.b.phone_remap.lock().unwrap();
@@ -608,10 +617,9 @@ impl Ui {
     /// A chat's new id, taken over by all that shows the chat, once: whoever opens the old chat again gets the old one. A pane with the chat itself
     /// goes at once (what is sent there must reach the running chat). One with a tab waits until the snapshot has the new id: until then it would say
     /// the chat is gone, and an editor that isn't drawn loses the keyboard.
-    fn follow_ids(&mut self) {
+    fn follow_ids(&mut self, snap: &Snapshot) {
         let new = self.new_ids();
         if new.is_empty() { return; }
-        let snap = self.b.snapshot.read().unwrap().clone();
         let all = self.b.phone_remap.lock().unwrap().clone();
         let mut order: Vec<_> = new.iter().filter(|(old, id)| old != id).collect();
         order.sort_by_key(|(old, _)| all.values().any(|id| id == *old)); // (of two renames in a row the first one's chat is the one on screen)
@@ -635,7 +643,7 @@ impl Ui {
 
     /// Runs every repaint, even while the window is hidden (from App::logic): picks up what the backend handed back.
     pub fn poll(&mut self) {
-        self.follow_ids();
+        let snap = self.latest(); self.follow_ids(&snap);
         self.attention = attention(&self.b.snapshot.read().unwrap());
         for (key, text, mut images) in self.b.take_failed_sends() {
             // Never lose typed text or attached images: put them back, before anything added since.
@@ -672,7 +680,8 @@ impl Ui {
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
-        let mut snap = self.b.snapshot.read().unwrap().clone();
+        let mut snap = self.latest();
+        self.follow_ids(&snap); // (it may be newer than the one `poll` saw, and the home view goes by it)
         if self.demo.as_deref() == Some("many") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("max") { let mut s = (*snap).clone(); demo_max(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("empty") { let mut s = (*snap).clone(); s.projects.clear(); s.sessions.clear(); s.boards.clear(); s.board_tasks.clear(); snap = Arc::new(s); }
@@ -1285,12 +1294,10 @@ mod tests {
         let found = |ids: &[&str], claude: &str| { let mut s = Snapshot { projects: demo.projects[..1].to_vec(), ..Default::default() }; s.projects[0].path = cwd.clone();
             s.sessions = ids.iter().map(|id| SessionView { session_id: id.to_string(), cwd: cwd.clone(), live: true, level: Level::Busy, ..demo.sessions[0].clone() }).collect();
             s.code = Arc::new(ids.iter().map(|id| (id.to_string(), Arc::new(vec![crate::code::Edit { tool: "Edit".into(), path: dir.join(claude).to_string_lossy().into_owned(), ..Default::default() }]))).collect()); Arc::new(s) };
-        // (The backend's own threads look for chats, too, and find none here: each frame gets its snapshot anew.)
         let frame = |app: &mut Ui, s: &Arc<Snapshot>, events: Vec<egui::Event>| {
-            let put = || *b.snapshot.write().unwrap() = s.clone();
-            put(); app.poll();
+            app.test_snap = Some(s.clone()); app.poll();
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400.0, 800.0))), events, ..Default::default() };
-            let mut o = ctx.clone().run_ui(input, |ui| { put(); app.draw(ui); }); o.textures_delta.clear();
+            let mut o = ctx.clone().run_ui(input, |ui| app.draw(ui)); o.textures_delta.clear();
         };
         let key = |f: &str| norm_path(&dir.join(f).to_string_lossy());
         let text = |app: &mut Ui, f: &str| app.home.state().code.text_of(&key(f));
