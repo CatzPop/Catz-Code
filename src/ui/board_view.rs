@@ -345,16 +345,34 @@ impl Ui {
                 }
             });
         }
-        // The user's turn: the Git pane has the button that says yes, and where there is no git it is here. (None shows a step's worktree: there the file itself is named.)
-        for why in auto.trust_waits.get(&p.path).into_iter().flat_map(|w| w.values()).collect::<std::collections::BTreeSet<_>>() {
+        // The user's turn: the Git pane has the button that says yes. Where there is no git it is here, and for a repo in a step's worktree, which no Git pane shows.
+        let mut waits = std::collections::BTreeMap::new();
+        for (id, w) in auto.trust_waits.get(&p.path).into_iter().flatten() { waits.entry(w).or_insert(*id); }
+        for (why, id) in waits {
             ui.add_space(6.0);
-            let (mut open, here) = (false, why.as_deref() == Some(crate::trust::ASK_HERE));
+            if let Some(f) = why.as_ref().filter(|f| !f.file.is_empty()) {
+                let (head, lines, yes) = git_view::far_say(f, &crate::worktree::dir(std::path::Path::new(&p.path), id).to_string_lossy().replace('/', "\\"), Some(&b.step_ref(id)));
+                notice(ui, YOU, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new("Checks wait for you").font(semibold(12.5)).color(YOU));
+                        ui.label(RichText::new(head).size(12.5).color(TEXT));
+                    });
+                    for l in &lines { ui.add(egui::Label::new(RichText::new(l).size(12.5).color(TEXT)).wrap()); }
+                    // (Only this copy: a yes to the project's own doesn't count here, nor this one there. Nothing happens in a demo, as below.)
+                    if let Some(name) = yes && button(ui, &format!("I trust {name}"), Btn::Normal, true).on_hover_text(&f.repo).clicked() { self.b.trust_folder(&p.path, &f.repo); }
+                });
+                continue;
+            }
+            let (mut open, here) = (false, why.as_ref().is_some_and(|f| f.why == crate::trust::ASK_HERE));
             notice(ui, YOU, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                     ui.label(RichText::new("Checks wait for you").font(semibold(12.5)).color(YOU));
-                    ui.label(RichText::new(if here { TRUST_ASK } else { why.as_deref().unwrap_or(TRUST_WAIT) }).size(12.5).color(TEXT));
+                    ui.label(RichText::new(if here { TRUST_ASK } else { why.as_ref().map_or(TRUST_WAIT, |f| &f.why) }).size(12.5).color(TEXT));
                     // (`trust_folder` does nothing under PASSIVE, so not in a demo either.)
                     if here && button(ui, "I trust this folder", Btn::Normal, true).on_hover_text(format!("{}\nThe checks that wait run by themselves then. The dashboard also runs git here from then on, if the folder gets a repository.", p.path)).clicked() { self.b.trust_folder(&p.path, &p.path); }
                     if why.is_none() { open = button(ui, "Open Git", Btn::Normal, true).on_hover_text("A check is a command from this folder's BOARD.md. It runs once git is on again: the Git pane says what keeps it off, and what to do.").clicked(); }
@@ -765,7 +783,7 @@ impl Ui {
                         if !g.command.is_empty() { ui.label(RichText::new(&g.command).size(12.0).color(DIM2).monospace()); }
                     });
                     if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(if merge { *DIM } else { col })); }
-                    if let (P::Queued, Some(why)) = (&g.phase, snap.board_auto.trust_waits.get(&p.path).and_then(|w| w.get(&st.id))) { ui.label(RichText::new(match why.as_deref() { None => TRUST_WAIT, Some(crate::trust::ASK_HERE) => "Waits until you say that you trust this folder: the button is at the top of the board.", Some(w) => w }).size(12.0).color(YOU)); }
+                    if let (P::Queued, Some(why)) = (&g.phase, snap.board_auto.trust_waits.get(&p.path).and_then(|w| w.get(&st.id))) { ui.label(RichText::new(match why { None => TRUST_WAIT.into(), Some(f) if f.why == crate::trust::ASK_HERE => "Waits until you say that you trust this folder: the button is at the top of the board.".into(), Some(f) => wait_says(f) }).size(12.0).color(YOU)); }
                     if let (P::Queued, Some(low)) = (&g.phase, snap.board_auto.low_mem) { ui.label(RichText::new(format!("Waits for memory: Windows has {} left", low.words())).size(12.0).color(DIM)); }
                     if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms(), &sref)).size(12.0).color(if r.overdue { YOU } else { *DIM })); }
                     else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r, &sref)).size(12.0).color(DIM)); }
@@ -820,6 +838,8 @@ fn paused_checks(snap: &Snapshot, p: &Project) -> Vec<u32> {
 pub const MERGE_SAYS: &str = "Passed, its merge waits for git";
 /// Why a board's checks don't begin (`BoardAuto::trust_waits`).
 const TRUST_WAIT: &str = "Checks don't run here while git is off in this folder. Its Git pane says why.";
+/// The same for one step, on its card and on the phone, which has no button for it: only the PC may say yes.
+pub fn wait_says(f: &crate::git::Far) -> String { if f.repo.is_empty() { f.why.clone() } else { format!("{}. If you know it, say yes on the PC: the button is at the top of the board there.", f.why) } }
 /// The same in a folder without git (`trust::ASK_HERE`), beside the button.
 const TRUST_ASK: &str = "Do you trust this folder? Each check is a command written in its BOARD.md. Yes, if you made it. If it came from somebody else, look first at the Check: lines in there.";
 

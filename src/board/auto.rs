@@ -185,8 +185,8 @@ pub struct AutoMem {
     /// begins (the command comes from its BOARD.md). Starts and reviews don't wait for that.
     pub untrusted: bool,
     /// Set by the backend before each look (`git::far`): the steps whose check would run in a folder (the project's, or the step's worktree) with a file that leads
-    /// to another PC, which a git in the check would go to. Those checks wait too. Why, for a worktree; None = the project's Git pane says it.
-    pub far: std::collections::HashMap<u32, Option<String>>,
+    /// to another PC, which a git in the check would go to. Those checks wait too. What, for a worktree; None = the project's Git pane says it.
+    pub far: std::collections::HashMap<u32, Option<crate::git::Far>>,
     /// Set by the backend before each look: the steps in whose folder nobody has looked yet for such a file (`Backend::git_far`). Their checks wait for that moment, and nothing says so.
     pub unlooked: std::collections::HashSet<u32>,
     /// Set by the backend before each look: is git off in the project folder itself? None = nobody has looked yet. The merge of a worktree step waits for that (`merges`).
@@ -704,7 +704,7 @@ impl AutoMem {
         self.worked.contains(&id) || self.fin.contains_key(&id) || self.gates.get(&id).is_some_and(|g| g.phase.pending() || matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED))
     }
     /// The steps whose check, or merge, waits for the user to do something about their folder, and why (`far`).
-    pub fn git_waits(&self) -> std::collections::BTreeMap<u32, Option<String>> {
+    pub fn git_waits(&self) -> std::collections::BTreeMap<u32, Option<crate::git::Far>> {
         let held = self.merges.keys().filter(|id| (self.untrusted || self.main_off == Some(true)) && self.merge_stands(**id)).map(|id| (*id, None));
         self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && (self.untrusted || self.far.contains_key(id))).map(|(id, _)| (*id, self.far.get(id).cloned().flatten())).chain(held).collect()
     }
@@ -2230,7 +2230,7 @@ mod shared_tests {
                 let id = if b.shared_checks { let r = m.next_run(&b, 600, now)?; m.run_end(r.seq, None); assert_eq!(r.steps.len(), 1); r.steps[0].0 } else { m.next_solo(&b, &none, now)?.0 };
                 m.gates.remove(&id); Some(id)
             };
-            let why = Some("x leads away".to_string());
+            let why = Some(crate::git::Far::say("x leads away"));
             for (far, goes, waits) in [(vec![(1, why.clone())], vec![2, 3], vec![1]), (vec![(3, None)], vec![1, 2], vec![3])] {
                 let mut m = AutoMem { far: far.iter().cloned().collect(), ..Default::default() };
                 for id in [1, 2, 3] { m.gate_queue(id, &ctx("cargo test"), id as f64); }

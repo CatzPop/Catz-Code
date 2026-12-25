@@ -119,16 +119,18 @@ fn trust_buttons(ui: &mut egui::Ui, project: &str, st: &Status) -> Option<String
     hit
 }
 /// The page where a file keeps git off (`git::Far`): its heading, its lines (the last one says what to do), and the repo a yes is offered for.
-fn far_say(f: &crate::git::Far, project: &str) -> (&'static str, Vec<String>, Option<String>) {
+/// `step`: the board says it, about the worktree `project` of that step, whose check waits.
+pub(super) fn far_say(f: &crate::git::Far, project: &str, step: Option<&str>) -> (&'static str, Vec<String>, Option<String>) {
     if f.file.is_empty() { return ("Git can't look here right now", vec![project.into(), format!("{}. It is tried again by itself.", f.why.trim_end_matches('.'))], None); }
     let rel = |p: &str| crate::code::short_path(p, project).replace('/', "\\");
     let mut lines = vec![project.to_string(), format!("File: {}", rel(&f.file))];
     if !f.to.is_empty() { lines.push(format!("Leads to: {}", f.to)); }
     let yes = (!f.repo.is_empty()).then(|| rel(&f.repo));
     let why = if f.to.is_empty() { "It could send git to another PC, where Windows signs in with your account." } else { "Git would go there, and Windows would sign in with your account." };
-    lines.push(format!("{why} So git is off in this whole project. {}", match &yes {
-        Some(n) => format!("If {n} is yours and you know this place, say yes: git then goes there, and the settings in {n} can start programs on this PC. If not, delete {n}, and git comes back by itself."),
-        None => "Take that link away, and git comes back by itself.".into(),
+    let (off, back) = match step { None => ("git is off in this whole project".to_string(), "git comes back"), Some(s) => (format!("the check of step {s} waits"), "the check runs") };
+    lines.push(format!("{why} So {off}. {}", match &yes {
+        Some(n) => format!("If {n} is yours and you know this place, say yes: git then goes there, and the settings in {n} can start programs on this PC. If not, delete {n}, and {back} by itself."),
+        None => format!("Take that link away, and {back} by itself."),
     }));
     (if f.to.is_empty() { "A file here can't be checked" } else { "A file here leads to another PC" }, lines, yes)
 }
@@ -988,7 +990,7 @@ impl Ui {
         ui.horizontal(|ui| { ui.add_space(pad); ui.vertical(|ui| {
             ui.set_width(w);
             if let Some(f) = &st.far {
-                let (head, lines, yes) = far_say(f, project);
+                let (head, lines, yes) = far_say(f, project, None);
                 ui.label(RichText::new(head).font(semibold(20.0)).color(TEXT));
                 ui.add_space(4.0);
                 for (i, l) in lines.iter().enumerate() { if i == lines.len() - 1 { ui.add_space(6.0); } ui.add(egui::Label::new(RichText::new(l).size(13.0).color(if i == lines.len() - 1 { DIM } else { TEXT })).wrap()); }
@@ -1142,11 +1144,13 @@ mod tests {
     #[test]
     fn a_file_that_leads_away_is_named_and_its_repo_can_be_trusted() {
         let f = crate::git::Far { file: "C:\\P\\got\\.git\\config".into(), to: r"\\nas\git\inc".into(), repo: "C:\\P\\got".into(), why: "w".into() };
-        let (head, lines, yes) = far_say(&f, "C:\\P");
+        let (head, lines, yes) = far_say(&f, "C:\\P", None);
         assert!(head.contains("another PC") && lines[1] == "File: got\\.git\\config" && lines[2].ends_with(r"\\nas\git\inc") && yes.as_deref() == Some("got"), "{lines:?}");
-        assert!(far_say(&crate::git::Far { repo: String::new(), ..f.clone() }, "C:\\P").2.is_none(), "a junction: no yes helps");
-        assert!(far_say(&crate::git::Far { to: String::new(), ..f }, "C:\\P").0.contains("can't be checked"));
-        let (head, lines, yes) = far_say(&crate::git::Far { why: "git took too long".into(), ..Default::default() }, "C:\\P");
+        assert!(far_say(&crate::git::Far { repo: String::new(), ..f.clone() }, "C:\\P", None).2.is_none(), "a junction: no yes helps");
+        let (_, on_board, yes) = far_say(&f, "C:\\P", Some("1.2"));
+        assert!(yes.as_deref() == Some("got") && on_board[3].contains("the check of step 1.2 waits. If got is yours") && !on_board[3].contains("project"), "{on_board:?}");
+        assert!(far_say(&crate::git::Far { to: String::new(), ..f }, "C:\\P", None).0.contains("can't be checked"));
+        let (head, lines, yes) = far_say(&crate::git::Far { why: "git took too long".into(), ..Default::default() }, "C:\\P", None);
         assert!(!head.contains("PC") && lines[1].starts_with("git took too long.") && yes.is_none());
     }
 

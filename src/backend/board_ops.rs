@@ -777,7 +777,7 @@ impl Backend {
             }
             let mut waits = m.git_waits();
             // (No Git pane to ask there: the board does.)
-            if no_repo.contains(path) { for w in waits.values_mut() { *w = Some(crate::trust::ASK_HERE.into()); } }
+            if no_repo.contains(path) { for w in waits.values_mut() { *w = Some(crate::git::Far::say(crate::trust::ASK_HERE)); } }
             if !waits.is_empty() { view.trust_waits.insert(path.clone(), waits); }
             let usual = crate::gate::usual(&m.pass_secs);
             let steps = m.run_steps();
@@ -2595,7 +2595,7 @@ mod tests {
         let zip = zip.to_string_lossy().into_owned();
         all.push(Project { name: "zip".into(), path: zip.clone() }); save_projects(&all).unwrap();
         b.board_check_rerun(&zip, 1);
-        until("the board asks", &|| { b.poke(); assert!(!ran(&zip), "it ran without a yes"); b.snapshot.read().unwrap().board_auto.trust_waits.get(&zip).is_some_and(|w| w[&1].as_deref() == Some(crate::trust::ASK_HERE)) });
+        until("the board asks", &|| { b.poke(); assert!(!ran(&zip), "it ran without a yes"); b.snapshot.read().unwrap().board_auto.trust_waits.get(&zip).is_some_and(|w| w[&1].as_ref().is_some_and(|f| f.why == crate::trust::ASK_HERE)) });
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(4) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(!ran(&zip) && gate(&zip, 1).is_some_and(|g| g.phase == P::Queued));
         b.trust_folder(&zip, &zip);
@@ -2631,11 +2631,11 @@ mod tests {
         assert!(!ran(&new) && !ran(&far) && !b.snapshot.read().unwrap().board_auto.trust_waits.contains_key(&one));
         until("a clean worktree's check has run and waits for its merge", &|| { b.poke(); tree_ran()[1] && b.snapshot.read().unwrap().board_auto.trust_waits.get(&tree).is_some_and(|w| w.len() == 3) });
         assert_eq!(tree_ran(), [false, true, false], "each by the folder it runs in");
-        { let s = b.snapshot.read().unwrap(); let w = &s.board_auto.trust_waits[&tree]; assert!(w.len() == 3 && w[&2].is_none() && w[&3].is_none() && w[&1].as_ref().is_some_and(|w| w.contains(r"board-1\got\.git leads to another PC") && !w.contains("Git pane")), "{w:?}"); }
+        { let s = b.snapshot.read().unwrap(); let w = &s.board_auto.trust_waits[&tree]; assert!(w.len() == 3 && w[&2].is_none() && w[&3].is_none() && w[&1].as_ref().is_some_and(|w| w.why.contains(r"board-1\got\.git leads to another PC") && !w.why.contains("Git pane")), "{w:?}"); }
         // A worktree whose own `.git` leads somewhere else by now is no worktree of the project's repo.
         let (was, own) = (fs::read(trees[0].join(".git")).unwrap(), trees[0].to_string_lossy().into_owned());
         fs::remove_dir_all(trees[0].join("got")).unwrap(); fs::write(trees[0].join(".git"), "gitdir: //./C:/nowhere\n").unwrap();
-        assert!(gitops::git_far_now(&own).is_some_and(|w| w.contains("its .git file"))); fs::write(trees[0].join(".git"), was).unwrap();
+        assert!(gitops::git_far_now(&own).is_some_and(|w| w.why.contains("its .git file") && w.repo.is_empty())); fs::write(trees[0].join(".git"), was).unwrap();
         until("the worktree's goes when its own file is gone", &|| { b.poke(); tree_ran()[0] }); assert!(!tree_ran()[2]);
         // Both passed; their merge into the project folder waits for that one.
         until("they wait, and the board says so", &|| { b.poke(); let s = b.snapshot.read().unwrap(); s.board_auto.trust_waits.get(&tree).is_some_and(|w| w.len() == 3 && w.values().all(Option::is_none)) && [1, 2].iter().all(|id| paused(&tree, *id, crate::board::MERGE_WAITS)) }); assert!(ticked(&tree, 1) && !ticked(&tree, 2), "a follow-up stays done");
@@ -2673,6 +2673,30 @@ mod tests {
         until("the late commit is in, checked", &|| tp.join("late.txt").exists()); assert_eq!(tree_ran(), [false, true, true], "only what had changed was checked again");
         until("nothing is left undone", &|| !b.board_mem.lock().unwrap()[&tree].undone_stands(1));
         until("they run when the file is gone", &|| { b.poke(); [&new, &far].iter().all(|p| ran(p)) && b.snapshot.read().unwrap().board_auto.trust_waits.is_empty() });
+
+        // A repo the user knows, in the project and in two steps' worktrees, whose config includes a file on another PC. A yes counts for the very copy it was given for.
+        let nas = project("nas", "# Board: t\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nCheck: echo ran> ..\\ran1.txt\nFiles: a.txt\n\n## [~] 2. b\nWorktree: yes\nCheck: echo ran> ..\\ran2.txt\nFiles: b.txt\n");
+        crate::trust::grant(&nas).unwrap();
+        let np = std::path::Path::new(&nas); let trees = [1, 2].map(|id| crate::worktree::create(np, id).unwrap());
+        for d in [np, &trees[0], &trees[1]] {
+            let got = d.join("got"); fs::create_dir(&got).unwrap(); crate::git::by_hand(&got, &["init", "-q"]);
+            let c = got.join(".git/config"); fs::write(&c, fs::read_to_string(&c).unwrap() + "[include]\n\tpath = //./C:/nowhere\n").unwrap();
+        }
+        let mut all = load_projects(); all.push(Project { name: "nas".into(), path: nas.clone() }); save_projects(&all).unwrap();
+        let nas_ran = || [1, 2].map(|n| np.join(format!(".worktrees/ran{n}.txt")).exists());
+        let repo_of = |id: u32| b.snapshot.read().unwrap().board_auto.trust_waits.get(&nas).and_then(|w| w.get(&id)?.clone()).map(|f| f.repo).filter(|r| !r.is_empty());
+        for id in [1, 2] { b.board_check_rerun(&nas, id); }
+        until("the board offers a yes for each copy", &|| { b.poke(); [1, 2].iter().all(|id| repo_of(*id).is_some_and(|r| std::path::Path::new(&r) == trees[*id as usize - 1].join("got"))) });
+        b.trust_folder(&nas, &np.join("got").to_string_lossy());
+        until("git is on in the project", &|| gitops::git_far_now(&nas).is_none());
+        let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
+        assert!(nas_ran() == [false; 2] && [1, 2].iter().all(|id| repo_of(*id).is_some()), "a yes to the project's copy is none to a worktree's");
+        b.trust_folder(&nas, &repo_of(1).unwrap());
+        until("its check runs after the click", &|| nas_ran()[0]);
+        let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
+        assert!(!nas_ran()[1] && repo_of(1).is_none() && repo_of(2).is_some(), "the other step's copy waits for its own yes");
+        b.trust_folder(&nas, &repo_of(2).unwrap());
+        until("the other one's too", &|| nas_ran()[1]);
 
         // Another folder where a step's worktree goes: its check runs neither there nor in the project folder, and the step says why. So does one with no check, before its merge.
         let planted = project("planted", "# Board: t\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nCheck: echo ran> ran.txt\nFiles: a.txt\n\n## [~] 2. b\nWorktree: yes\nFiles: b.txt\n");

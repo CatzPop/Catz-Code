@@ -1,4 +1,4 @@
-//! "Do you trust this folder?": the app runs git in a folder only after the user said so once, with the button in the Git pane, or on its board where there is no git (`Backend::trust_folder`).
+//! "Do you trust this folder?": the app runs git in a folder only after the user said so once, with the button in the Git pane, or on its board where there is no git or where it is a repo in a step's worktree (`Backend::trust_folder`).
 //! A repo's `.git/config` names programs that git starts, and a folder from an archive can bring its own.
 //! `check` (with `git::far` in `git::may_run`) stands in front of every git the app starts (`git::git`, `worktree::git_within`, `changes::git_out` and `diff`, `board_ops::git_read`), so no
 //! caller can forget it. A board's `Check:` command waits for the same yes, in a folder without git too (`holds_checks`, `AutoMem::untrusted`). A repo inside a trusted one is asked for by itself (`granted`, `git::links`). The list is `trusted-folders.json` in the data folder, by real path. Nothing else writes it: no phone route, no chat, no file in a project.
@@ -77,7 +77,7 @@ pub(crate) fn holds_checks(dir: &Path) -> bool {
 }
 /// No git in `dir` or above it: its Git pane can't ask, so the board does (`ASK_HERE`).
 pub(crate) fn no_repo(dir: &Path) -> bool { std::fs::canonicalize(dir).is_ok_and(|d| repo_of(&d).is_none()) }
-/// Did the user say yes to this very folder, with the Git pane's button for a repo inside a trusted one (`git::links`)?
+/// Did the user say yes to this very folder, with the Git pane's or the board's button for a repo inside a trusted one (`git::links`)?
 pub(crate) fn granted(dir: &Path) -> bool { list().is_some_and(|l| std::fs::canonicalize(dir).is_ok_and(|d| l.contains(&d))) }
 /// The trusted folders. None = only in a test that is about something else: git runs everywhere.
 fn list() -> Option<Vec<PathBuf>> {

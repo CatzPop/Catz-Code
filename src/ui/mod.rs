@@ -20,7 +20,7 @@ pub use dock::TRACE as DOCK_TRACE;
 pub mod terminal_view;
 mod windows;
 pub mod water;
-pub use board_view::{worktree_merge, MERGE_SAYS};
+pub use board_view::{wait_says, worktree_merge, MERGE_SAYS};
 use chat_view::*;
 use composer::*;
 use demo::*;

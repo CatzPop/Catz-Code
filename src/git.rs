@@ -42,11 +42,13 @@ pub struct Status {
 }
 const PANE_SAYS: &str = "; this folder's Git pane says more";
 /// Why no git runs in a folder the user trusts (`far`). Only `why` is set: it couldn't be told just now (git was too slow, or didn't start).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Far { /** the file or link that leads away */ pub file: String, /** where to; "" = the file can't be read */ pub to: String, /** the repo it belongs to: a yes to that one lets git run (`trust::granted`). "" = no yes helps */ pub repo: String, /** all of it in words, for errors */ pub why: String }
 impl Far {
-    /// `why` for a folder that no Git pane shows (a step's worktree).
-    pub fn alone(&self) -> &str { self.why.strip_suffix(PANE_SAYS).unwrap_or(&self.why) }
+    /// Only words: no file to name, and no yes helps.
+    pub fn say(why: impl Into<String>) -> Far { Far { why: why.into(), ..Default::default() } }
+    /// The same for a folder that no Git pane shows (a step's worktree).
+    pub fn alone(mut self) -> Far { if let Some(w) = self.why.strip_suffix(PANE_SAYS) { self.why.truncate(w.len()); } self }
     fn new(file: &Path, to: String, repo: Option<&Path>) -> Far {
         let slash = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.into()).to_string_lossy().replace('/', "\\"); // (`b/c/../next` is `b/next`)
         let file = slash(file);
