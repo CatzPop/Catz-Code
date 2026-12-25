@@ -545,13 +545,16 @@ impl Family {
     /// The command is over: what it left running goes with the app, but not when the user's browser is there. That one is on its own then, with all else
     /// that was left: what the user started from it can't be told from what a hook left behind. (By its program alone, not by a window: Edge stays without
     /// one, and opens the next in the same process.)
-    fn leave(self, web: Option<&Browser>) {
-        if self.alive() == Some(0) || self.let_go(web) { return; }
+    /// `over`: false = only nobody waits for it any more (its time was up). Then it all goes with the app, until its git is done.
+    fn leave(self, over: bool, web: Option<&Browser>) {
+        if self.alive() == Some(0) || ((over || !self.git_runs()) && self.let_go(web)) { return; }
         // (Asked again when the app quits: a sign-in that nobody waits for any more can still open it.)
         let mut left = LEFT.lock().unwrap();
-        left.retain(|f| f.alive() != Some(0));
-        left.push(self);
+        left.retain(|(f, _)| f.alive() != Some(0));
+        left.push((self, over));
     }
+    /// Whether a git runs among them, or a helper of its own (`git-remote-https`, `git-credential-manager`).
+    fn git_runs(&self) -> bool { self.members(None).is_some_and(|v| v.iter().any(|m| m.handle.as_ref().and_then(image_of).and_then(|p| Some(p.file_name()?.to_string_lossy().to_lowercase().starts_with("git"))) == Some(true))) }
     /// Whether the browser is there (or Windows doesn't say): then none of them ends with the app any more.
     fn let_go(&self, web: Option<&Browser>) -> bool { self.members(web).is_none_or(|v| v.iter().any(|m| m.web)) && self.end_with_app(false) }
     /// How many of them run. None = Windows doesn't say.
@@ -574,7 +577,9 @@ impl Family {
     }
     /// `end`, but from `child` down, each only when what started it is gone: no program gets to see that one it waits for was cut off. (`end` alone goes
     /// in no order one can count on.) A browser as `keep` says and what it started live on. Whether all others are gone.
-    pub fn end_from_the_top(&self, child: &mut std::process::Child, most: std::time::Duration, keep: Option<&Browser>) -> bool {
+    pub fn end_from_the_top(&self, child: &mut std::process::Child, most: std::time::Duration, keep: Option<&Browser>) -> bool { self.end_all_but(Some(child), most, keep) }
+    /// The same when `child` can be gone already (None).
+    fn end_all_but(&self, child: Option<&mut std::process::Child>, most: std::time::Duration, keep: Option<&Browser>) -> bool {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
         let until = std::time::Instant::now() + most;
@@ -583,10 +588,9 @@ impl Family {
             for h in v.iter().filter_map(|m| m.handle.as_ref()) { unsafe { TerminateProcess(h.as_raw_handle(), 1); } }
             v.iter().filter_map(|m| m.handle.as_ref()).all(|h| unsafe { WaitForSingleObject(h.as_raw_handle(), left().as_millis() as u32) } == 0)
         };
-        let _ = child.kill();
         // (What is gone starts nothing more, so a look after that misses none of its children. Its handle is held: no other process gets its number.)
-        let (mut last, mut held) = (vec![child.id()], vec![]);
-        let mut gone = wait_at_most(child, left());
+        let (mut last, mut held, mut gone) = (vec![], vec![], true);
+        if let Some(c) = child { let _ = c.kill(); last.push(c.id()); gone = wait_at_most(c, left()); }
         let mut none = false;
         loop {
             // (Windows won't even list them, ten times in a row: all at once, then, the browser too. Left like that on purpose: a PC that is this far gone
@@ -930,22 +934,23 @@ pub fn run_own(mut cmd: std::process::Command, stop: Option<&Stop>, secs: u64) -
     let deadline = Instant::now().checked_add(Duration::from_secs(secs)); // (None: `NO_LIMIT`)
     let web = users_browser();
     let ended = || stop.is_some_and(|s| s.at() == StopAt::Asked) || quit_by().is_some();
+    let mut over = true;
     let r = answer(child, || ended() || deadline.is_some_and(|d| Instant::now() >= d), |c| {
-        if !ended() { let _ = c.kill(); wait_at_most(c, GONE_WAIT); return b"timed out"; }
+        if !ended() { let _ = c.kill(); wait_at_most(c, GONE_WAIT); over = false; return b"timed out"; }
         let Some(f) = family.take() else { return NOT_STOPPED };
         let all = f.end_from_the_top(c, quit_by().map_or(GONE_WAIT, |by| by.saturating_duration_since(Instant::now())), web.as_ref());
         // (Now: a browser can hold its output open, and `answer` then waits for that. The app may be waiting for this.)
-        f.leave(web.as_ref());
+        f.leave(true, web.as_ref());
         counted = None;
         if all { STOPPED } else { NOT_STOPPED }
     });
-    if let Some(f) = family { f.leave(web.as_ref()); }
+    if let Some(f) = family { f.leave(over, web.as_ref()); }
     if let Some(s) = stop { let mut at = s.0.lock().unwrap(); if matches!(*at, StopAt::Runs(_)) { *at = StopAt::Over; } }
     r
 }
-/// How many of `run_own`'s commands run, and what the ones that are over left (`Family::leave`).
+/// How many of `run_own`'s commands run, and what the ones that nobody waits for any more left (`Family::leave`; true = that one is over).
 static OWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static LEFT: Mutex<Vec<Family>> = Mutex::new(vec![]);
+static LEFT: Mutex<Vec<(Family, bool)>> = Mutex::new(vec![]);
 struct Counted;
 impl Counted { fn new() -> Self { OWN.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Counted } }
 impl Drop for Counted { fn drop(&mut self) { OWN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); } }
@@ -965,7 +970,10 @@ impl QuitCommands {
         let runs = || OWN.load(std::sync::atomic::Ordering::SeqCst) > 0;
         while runs() && std::time::Instant::now() < self.0 + std::time::Duration::from_millis(500) { std::thread::sleep(std::time::Duration::from_millis(10)); }
         let web = users_browser();
-        for f in LEFT.lock().unwrap().iter().filter(|f| f.alive() != Some(0)) { f.let_go(web.as_ref()); }
+        for (f, over) in LEFT.lock().unwrap().iter().filter(|(f, _)| f.alive() != Some(0)) {
+            if !over && f.git_runs() { f.end_all_but(None, self.0.saturating_duration_since(std::time::Instant::now()), web.as_ref()); }
+            f.let_go(web.as_ref());
+        }
         !runs()
     }
 }
@@ -1268,7 +1276,7 @@ pub(crate) mod tests_pipe {
     fn a_sign_ins_browser_outlives_the_app() {
         use std::os::windows::process::CommandExt;
         let web = &["browser.exe", "ping.exe"][..];
-        // (A crash during the push takes the browser along: `run_own` says why. "left": the hook leaves something else running.)
+        // (A crash during the push takes the browser along: `run_own` says why. "left": the hook leaves something else running. "slow": a fetch whose time was up before the end of the sign-in: its git goes on until the app quits.)
         let one = |how: &str, lives: &[&str]| {
             let (home, exe) = stand_ins(&format!("quit-{how}"), &["browser.exe"]);
             let me = std::env::current_exe().unwrap();
@@ -1296,7 +1304,7 @@ pub(crate) mod tests_pipe {
             assert!(ended && said.contains("the app ends"), "{how}: {said}");
             assert_eq!(left, lives, "{how}: {said}");
         };
-        std::thread::scope(|s| for (how, lives) in [("quit", web), ("fetch", web), ("over", web), ("crash", &[]), ("left", &[])] { s.spawn(move || one(how, lives)); });
+        std::thread::scope(|s| for (how, lives) in [("quit", web), ("fetch", web), ("slow", web), ("over", web), ("crash", &[]), ("left", &[])] { s.spawn(move || one(how, lives)); });
     }
     #[test]
     #[ignore = "started by a_sign_ins_browser_outlives_the_app, with a home of its own"]
@@ -1310,14 +1318,17 @@ pub(crate) mod tests_pipe {
         let (hook, opens) = (dir.join(".git/hooks/pre-push"), "\"$CATZ_ME\" --exact util::tests_pipe::opens_a_browser --ignored");
         let slow = fs::read_to_string(&hook).unwrap();
         fs::write(&hook, match how.as_str() { "over" => format!("#!/bin/sh\n{opens}\nexit 0\n"), "left" => "#!/bin/sh\nping -n 600 127.0.0.1 > /dev/null 2>&1 &\nexit 0\n".into(), _ => slow.replacen('\n', &format!("\n{opens}\n"), 1) }).unwrap();
-        if how == "fetch" {
+        if ["fetch", "slow"].contains(&how.as_str()) {
             let ssh = format!("{opens}; echo x > '{}'; sleep 60; false", dir.join(".git/looking").to_string_lossy().replace('\\', "/"));
             for (k, v) in [("remote.origin.url", "ssh://example.invalid/x"), ("core.sshCommand", &ssh)] { assert!(Command::new("git").args(["-C", &d, "config", k, v]).status().unwrap().success()); }
         }
-        b.git_run(&d, if how == "fetch" { GitOp::Fetch } else { GitOp::Push });
+        if how == "slow" {
+            let mut c = Command::new("git"); c.args(["-C", &d, "fetch"]);
+            assert_eq!(run_own(c, None, 3).unwrap(), (false, vec![], b"timed out".to_vec()));
+        } else { b.git_run(&d, if how == "fetch" { GitOp::Fetch } else { GitOp::Push }); }
         if ["over", "left"].contains(&how.as_str()) { while b.git_busy(&d).is_some() { std::thread::sleep(Duration::from_millis(20)); } } else { crate::git::tests::in_the_hook(&dir); }
         println!("{:?}", b.toasts.lock().unwrap().iter().map(|t| t.text.clone()).collect::<Vec<_>>());
-        if ["quit", "fetch"].contains(&how.as_str()) { let t = Instant::now(); b.shutdown(false); println!("shut down in {:?}", t.elapsed()); }
+        if ["quit", "fetch", "slow"].contains(&how.as_str()) { let t = Instant::now(); b.shutdown(false); println!("shut down in {:?}", t.elapsed()); }
         println!("the app ends");
         std::process::exit(0);
     }
