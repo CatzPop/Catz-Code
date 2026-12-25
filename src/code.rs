@@ -236,6 +236,8 @@ impl Parser {
         let mut runs = std::mem::take(&mut self.runs).into_iter();
         while from.elapsed() < time {
             let Some(mut run) = runs.next() else { break };
+            // (The last look goes by what the first one found.)
+            if run.late() && waiting.iter().any(|r: &ShellRun| r.id == run.id && !r.answered()) { waiting.push(run); continue; }
             let end = run.end;
             // (Its first look can have been a moment ago.)
             run.files.retain(|f| !brought.contains(&(run.id.clone(), key(&f.path))));
@@ -251,7 +253,7 @@ impl Parser {
             // A file the chat's own Edit wrote while a background command ran isn't that command's.
             more.files.retain(|f| !(f.patch.is_null() && self.edits.iter().any(|e| is_edit_tool(&e.tool) && e.state != State::Failed && e.ts_start.is_some_and(|t| t >= run.start && t <= run.end) && key(&e.path) == key(&f.path))));
             // Found when it went to the background, and again now that it is over; or before the user's yes to another folder it went into.
-            let shown = |f: &ShellFile| self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && key(&e.path) == key(&f.path));
+            let shown = |f: &ShellFile| self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && key(&e.path) == key(&f.path)) && !brought.contains(&(run.id.clone(), key(&f.path)));
             more.files.retain(|f| !(f.patch.is_null() && shown(f)));
             // (The last look finds the commits of the first one again, also when the first waited for the user's yes to one of its folders: only what neither listed nor counted.)
             let unlisted: Vec<&String> = more.rest.iter().filter(|p| !self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && key(&e.path) == key(p))).collect();
