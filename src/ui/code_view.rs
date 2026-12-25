@@ -107,7 +107,7 @@ impl Desk {
                 let k = norm_path(&p);
                 let Some(d) = self.docs.get_mut(&k) else { return };
                 let sent = d.saving.take();
-                let left = if let Saved::Left(_, name) = &s { Some(format!("Saved, but another program holds the version before it, so nobody could check it. It is beside the file as {name}, and goes by itself if it is let go within a minute and is the one you opened. If it is still there later, look into it before you delete it: somebody may have changed the file.")) } else { None };
+                let left = if let Saved::Left(_, name) = &s { Some(format!("Saved, but another program holds the version before it, so nobody could check it. It is beside the file as {name}, and goes by itself once it is let go, if it is the one you opened. If it stays, look into it before you delete it: somebody may have changed the file.")) } else { None };
                 // (Read before the save was done: it says nothing about the file as it is now.)
                 if matches!(s, Saved::Done(_) | Saved::Left(..)) { d.todo.retain(|t| matches!(t, Todo::Late(_))); d.tries = 0; }
                 match s {
@@ -843,6 +843,88 @@ mod tests {
         let (mut d, io) = (Desk::default(), Files::start(Arc::new(|| {}))); d.load(&v); wait(&mut d, &io, &|d| d.ed.is_some());
         assert!(d.docs[&k].unsaved() && d.docs[&k].clash.is_none()); io.ask(d.save(&k).unwrap()); wait(&mut d, &io, &|d| d.saving.is_none());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "// mine\r\nxone\r\ntwo\r\n"); let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// The tab with the app's own `Backend`: its files, its threads and what it does on quitting.
+    #[cfg(windows)]
+    #[test]
+    fn the_tab_with_the_real_backend() { in_a_home_of_its_own("ui::code_view::tests::the_tab_in_a_home_of_its_own"); }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by the_tab_with_the_real_backend, with a home of its own"]
+    fn the_tab_in_a_home_of_its_own() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some(home) = own_home() else { return };
+        let (kept, f, big) = (unsaved_file(), home.join("a.rs"), home.join("big.rs"));
+        assert!(kept.starts_with(&home));
+        let on_disk = || read_json(&kept).map(|v| v["files"].as_array().unwrap().iter().map(|f| f["raw"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+        std::fs::write(&f, "one\n").unwrap();
+        // The last run left unsaved text, and another program holds that file while the app starts.
+        let last = json!({ "files": [{ "path": f.to_string_lossy(), "base": null, "enc": 0, "raw": "last run\n" }] });
+        write_json(&kept, &last);
+        let held = hold_locked(&kept);
+        let ctx = egui::Context::default(); let mut fonts = egui::FontDefinitions::default(); let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
+        // A frame comes only when somebody asks for one, as in the app.
+        let (tx, wakes) = std::sync::mpsc::channel(); let tx = Mutex::new(tx);
+        ctx.set_request_repaint_callback(move |i| { let _ = tx.lock().unwrap().send(Instant::now() + i.delay); });
+        let b = Backend::new({ let c = ctx.clone(); Arc::new(move || c.request_repaint()) });
+        assert!(is_unread(&kept));
+        let mut st = CodeUi::default(); let snap = Snapshot::default();
+        let cwd = home.to_string_lossy().into_owned();
+        let mut frame = |st: &mut CodeUi| -> Duration {
+            let s = Instant::now(); st.tick(&ctx, &b, None); let t = s.elapsed();
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 600.0))), ..Default::default() };
+            let mut o = ctx.clone().run_ui(input, |ui| show(ui, &snap, st, "c", &cwd, None)); o.textures_delta.clear(); t
+        };
+        let mut run = |st: &mut CodeUi, what: &str, ok: &dyn Fn(&CodeUi) -> bool| {
+            let from = Instant::now(); let mut next = from;
+            while !ok(st) {
+                assert!(from.elapsed() < Duration::from_secs(20), "{what}");
+                while let Ok(t) = wakes.try_recv() { next = next.min(t); }
+                if Instant::now() < next { if let Ok(t) = wakes.recv_timeout(next - Instant::now()) { next = next.min(t); } continue; }
+                next = from + Duration::from_secs(60); frame(st);
+            }
+        };
+        let (k, kb) = (norm_path(&f.to_string_lossy()), norm_path(&big.to_string_lossy()));
+        let has = |st: &CodeUi, k: &str, p: &dyn Fn(&Doc) -> bool| st.real.lock().unwrap().docs.get(k).is_some_and(p);
+        let text = |st: &CodeUi, k: &str| st.real.lock().unwrap().docs[k].ed.as_ref().map(|e| e.text.raw()).unwrap_or_default();
+        let act = |st: &CodeUi, k: &str, f: &dyn Fn(&mut Text)| f(&mut st.real.lock().unwrap().docs.get_mut(k).unwrap().ed.as_mut().unwrap().text);
+        // Typed in before it can be read: it isn't written over.
+        st.pick.insert("c".into(), f.to_string_lossy().into_owned());
+        run(&mut st, "opened", &|s| has(s, &k, &|d| d.ed.is_some()));
+        act(&st, &k, &|t| t.type_text("new "));
+        let from = Instant::now(); run(&mut st, "a second goes by", &|_| from.elapsed() > Duration::from_millis(1200));
+        assert!(write_later_flush(Duration::from_secs(8)));
+        drop(held); assert_eq!(read_json(&kept), Some(last));
+        // Let go: the last run's text lies under the new one, and what is kept is what is on screen.
+        run(&mut st, "read late", &|s| has(s, &k, &|d| d.told.is_some()));
+        assert_eq!(text(&st, &k), "new one\n"); act(&st, &k, &|t| assert!(t.undo())); assert_eq!(text(&st, &k), "last run\n"); act(&st, &k, &|t| assert!(t.redo()));
+        run(&mut st, "written down", &|_| on_disk().is_some_and(|v| v == ["new one\n"]));
+        // Nothing is unsaved any more, but that can't be written: it is once the file is let go, without a change or a frame.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&kept).unwrap();
+        act(&st, &k, &|t| { while t.undo() {} }); while text(&st, &k) != "one\n" { act(&st, &k, &|t| assert!(t.redo())); }
+        let from = Instant::now(); run(&mut st, "a second goes by", &|_| from.elapsed() > Duration::from_millis(1200));
+        assert!(!has(&st, &k, &|d| d.unsaved())); assert_eq!(on_disk().unwrap(), ["new one\n"]);
+        drop(held);
+        let from = Instant::now(); while on_disk().is_none_or(|v| !v.is_empty()) { assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+        // A big file: opened, changed under unsaved text, and taken, all on threads that wake the app themselves.
+        let raw = |s: &str| format!("{s} 0123456789\n").repeat(40_000);
+        std::fs::write(&big, raw("a")).unwrap(); assert!(raw("a").len() > BIG);
+        st.pick.insert("c".into(), big.to_string_lossy().into_owned());
+        run(&mut st, "big: a thread opens it", &|s| has(s, &kb, &|d| d.working));
+        run(&mut st, "big: opened", &|s| has(s, &kb, &|d| d.ed.is_some())); assert_eq!(text(&st, &kb), raw("a"));
+        std::fs::write(&big, raw("b")).unwrap(); run(&mut st, "big: followed", &|s| has(s, &kb, &|d| d.ed.as_ref().is_some_and(|e| e.text.line(0).starts_with('b')))); assert_eq!(text(&st, &kb), raw("b"));
+        act(&st, &kb, &|t| t.type_text("mine ")); std::fs::write(&big, raw("c")).unwrap();
+        run(&mut st, "big: a clash", &|s| has(s, &kb, &|d| d.clash.is_some())); st.real.lock().unwrap().theirs(&kb, true); assert!(has(&st, &kb, &|d| d.working));
+        run(&mut st, "big: taken", &|s| has(s, &kb, &|d| d.clash.is_none())); assert_eq!(text(&st, &kb), raw("c"));
+        act(&st, &kb, &|t| assert!(t.undo())); assert_eq!(text(&st, &kb), format!("mine {}", raw("b")));
+        act(&st, &kb, &|t| assert!(t.redo())); assert!(!has(&st, &kb, &|d| d.unsaved()));
+        // Typed right before quitting: no frame comes any more.
+        run(&mut st, "nothing kept any more", &|_| on_disk().is_some_and(|v| v.is_empty()));
+        act(&st, &k, &|t| t.type_text("at the end "));
+        let sees = text(&st, &k); assert!(on_disk().unwrap().is_empty());
+        b.shutdown(false); assert!(write_later_flush(crate::backend::SETTINGS_WAIT)); assert_eq!(on_disk().unwrap(), [sees]);
+        println!("whole way: ok");
     }
     /// The tab itself, headless, on made-up files: typing and picking end the following, and the two buttons settle a clash.
     #[test]

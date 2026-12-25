@@ -469,6 +469,21 @@ fn big_value(ui: &mut egui::Ui, value: &str, unit: &str, size: f32) {
 }
 
 /// Rounded input box with the web's focus ring (CSS input:focus / .inputbox:focus-within).
+const USAGE_TIP: &str = "Tokens used in the last hour, day, week, month and year";
+const BOARD_TIP: &str = "Every project's plan as stages of tasks";
+const PAUSE_TIP: &str = "Stop every chat that is working right now";
+/// How wide a small `button` is.
+fn button_w(ui: &egui::Ui, text: &str) -> f32 { let w = |f| ui.painter().layout_no_wrap(text.to_string(), f, *TEXT).size().x; w(egui::FontId::proportional(12.5)).max(w(semibold(12.5))) + 20.0 }
+/// How a button of the home bar shows: with its whole name, a short one, or only in the ••• menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fit { Whole, Short, Menu }
+/// Buttons in `room`, the most important first: [whole, short] width with the gap beside it, 0 = it isn't there. All whole, or else as many short ones as fit.
+fn bar_fit<const N: usize>(room: f32, w: [[f32; 2]; N]) -> [Fit; N] {
+    if w.iter().map(|w| w[0]).sum::<f32>() <= room { return [Fit::Whole; N]; }
+    let mut left = room;
+    w.map(|[_, short]| if short <= left { left -= short; Fit::Short } else { Fit::Menu })
+}
+
 pub(crate) fn input_frame(focused: bool, radius: u8, margin: Margin) -> egui::Frame {
     let f = egui::Frame::new().fill(Color32::from_rgb(0x0b, 0x0c, 0x11)).corner_radius(CornerRadius::same(radius)).inner_margin(margin)
         .stroke(Stroke::new(1.0, if focused { alpha(*ACCENT, 0.7) } else { LINE2 }));
@@ -840,6 +855,9 @@ impl Ui {
         if c.close || c.mv != 0 || c.pop { self.pane_act = Some((panes::Pane::Slot(self.cur_pane), c)); }
     }
 
+    fn toggle_usage(&mut self) { match self.panes.find(&Sel::Usage) { Some(i) => self.close_or_show(i), None => self.select(Sel::Usage) } }
+    fn toggle_board(&mut self) { match self.panes.find(&Sel::Board(String::new())) { Some(i) => self.close_or_show(i), None => { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); } } }
+
     /// The home bar's left part: search box, All / Needs me / Working, and the project filter while one is set.
     fn home_filters(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -860,12 +878,27 @@ impl Ui {
         if seg_item(ui, "Working", self.filter == Filter::Busy, Some((busy, BUSY, false))).clicked() { self.filter = Filter::Busy; }
         // Only one project shown (picked in the ••• menu): say so here, a click shows all again.
         let cur = self.prefs.project.as_ref().and_then(|p| snap.projects.iter().find(|x| &x.path == p)).map(|p| p.name.clone());
-        if let Some(n) = cur { if button(ui, &format!("{n}  ✕"), Btn::Normal, true).on_hover_text("Only this project is shown. Click to show all projects").clicked() { self.prefs.project = None; self.prefs.save(); } }
+        if let Some(n) = cur {
+            // (As long as the bar's right part leaves it room: "+ New chat", ••• and "Update" are always there.)
+            let room = ui.available_width() - if crate::UPDATE_READY.load(SeqCst) { 225.0 } else { 150.0 };
+            let (mut label, mut short) = (format!("{n}  ✕"), n.clone());
+            while button_w(ui, &label) > room && short.pop().is_some() { label = if short.is_empty() { "✕".into() } else { format!("{}…  ✕", short.trim_end()) }; }
+            if button(ui, &label, Btn::Normal, true).on_hover_text(format!("Only {n} is shown. Click to show all projects")).clicked() { self.prefs.project = None; self.prefs.save(); } }
     }
 
     /// The home view's bar, right side (drawn right to left, so the first item ends up rightmost): a "•••" menu with the
     /// rarely used items, then Restart to update, Pause all, Usage, Dev board, and the slim plan meters (a click drops the full ones down).
+    /// In a narrow window the names get shorter, and what still has no room is in the menu.
     fn home_bar(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let (update, working) = (crate::UPDATE_READY.load(SeqCst), self.b.busy_chat_count());
+        let todo: usize = snap.boards.iter().filter(|(k, _)| !self.prefs.closed_boards.contains(*k)).map(|(_, b)| b.steps.len() - b.done()).sum();
+        let (pause, board) = (format!("Pause all · {working}"), if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() });
+        // The most important first.
+        let names = [if update { ["Restart to update", "Update"] } else { [""; 2] }, if working > 0 { [&pause, "Pause all"] } else { [""; 2] }, [&board, "Dev board"], ["Usage"; 2]];
+        let room = ui.available_width() - button_w(ui, "•••");
+        let gap = ui.spacing().item_spacing.x;
+        let [update_as, pause_as, board_as, usage_as] = bar_fit(room, names.map(|n| n.map(|s| if s.is_empty() { 0.0 } else { button_w(ui, s) + gap })));
+        let label = |i: usize, f: Fit| match f { Fit::Whole => names[i][0], _ => names[i][1] };
         let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("More: view options, settings, add a project, restart");
         // Rows with painted icons; the view switches flip in place and keep the menu open, the actions close it.
         let mid = egui::Id::new("home_more_menu");
@@ -873,6 +906,13 @@ impl Ui {
         egui::Popup::menu(&r).id(mid).align(egui::RectAlign::BOTTOM_END).gap(4.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(260.0);
             ui.spacing_mut().item_spacing.y = 1.0;
+            if [pause_as, board_as, usage_as].contains(&Fit::Menu) {
+                menu_caption(ui, "OPEN");
+                if board_as == Fit::Menu && menu_row(ui, MenuIcon::Rows, &board, MenuEnd::None).on_hover_text(BOARD_TIP).clicked() { self.toggle_board(); ui.close(); }
+                if usage_as == Fit::Menu && menu_row(ui, MenuIcon::Eye, "Usage", MenuEnd::None).on_hover_text(USAGE_TIP).clicked() { self.toggle_usage(); ui.close(); }
+                if pause_as == Fit::Menu && menu_row(ui, MenuIcon::Rows, &pause, MenuEnd::None).on_hover_text(PAUSE_TIP).clicked() { self.confirm_pause_all = true; ui.close(); }
+                ui.add_space(3.0); ui.separator(); ui.add_space(1.0);
+            }
             menu_caption(ui, "VIEW");
             // Group by: the sidebar as a tree of projects, or the chats in columns by status (was the bar's Tree / By status toggle).
             use crate::home_layout::Mode;
@@ -897,19 +937,14 @@ impl Ui {
             if menu_row(ui, MenuIcon::Plus, "Add a project…", MenuEnd::None).clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
             if menu_row(ui, MenuIcon::Restart, "Restart Catz Code", MenuEnd::None).on_hover_text("Running chats keep going and reconnect").clicked() { crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst); ui.close(); }
         });
-        if crate::UPDATE_READY.load(std::sync::atomic::Ordering::Relaxed) && button(ui, "Restart to update", Btn::Primary, true).on_hover_text("A newer build is ready. Running chats keep going and reconnect.").clicked() {
+        if update && update_as != Fit::Menu && button(ui, label(0, update_as), Btn::Primary, true).on_hover_text("A newer build is ready. Running chats keep going and reconnect.").clicked() {
             crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        let working = self.b.busy_chat_count();
-        if working > 0 && button(ui, &format!("Pause all · {working}"), Btn::Normal, true).on_hover_text("Stop every chat that is working right now").clicked() { self.confirm_pause_all = true; }
-        let on = self.panes.find(&Sel::Usage);
-        if button(ui, "Usage", if on.is_some_and(|i| !self.covered(i)) { Btn::On } else { Btn::Normal }, true).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() { match on { Some(i) => self.close_or_show(i), None => self.select(Sel::Usage) } }
-        let on = self.panes.find(&Sel::Board(String::new()));
-        let todo: usize = snap.boards.iter().filter(|(k, _)| !self.prefs.closed_boards.contains(*k)).map(|(_, b)| b.steps.len() - b.done()).sum();
-        let label = if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() };
-        if button(ui, &label, if on.is_some_and(|i| !self.covered(i)) { Btn::On } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
-            match on { Some(i) => self.close_or_show(i), None => { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); } }
-        }
+        if working > 0 && pause_as != Fit::Menu && button(ui, label(1, pause_as), Btn::Normal, true).on_hover_text(PAUSE_TIP).clicked() { self.confirm_pause_all = true; }
+        let lit = |on: Option<usize>| if on.is_some_and(|i| !self.covered(i)) { Btn::On } else { Btn::Normal };
+        let (on_usage, on_board) = (lit(self.panes.find(&Sel::Usage)), lit(self.panes.find(&Sel::Board(String::new()))));
+        if usage_as != Fit::Menu && button(ui, "Usage", on_usage, true).on_hover_text(USAGE_TIP).clicked() { self.toggle_usage(); }
+        if board_as != Fit::Menu && button(ui, label(2, board_as), on_board, true).on_hover_text(BOARD_TIP).clicked() { self.toggle_board(); }
         ui.add_space(6.0);
         // Slim plan meters (one thin bar and a percentage each); a click drops the full meters down: rings, tokens left, reset times.
         let lim = &snap.limits;
@@ -1159,9 +1194,44 @@ fn model_list(ui: &mut egui::Ui, cur: &str, dflt: &str) -> Option<String> {
 
 fn same_dir(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase(); n(a) == n(b) }
 
+/// Tests: run the ignored test `name` in a process of its own whose home is a temporary folder, as `Backend` and `Ui` read and write the user's files.
+/// It must print "whole way: ok" at its end.
+#[cfg(all(test, windows))]
+pub(crate) fn in_a_home_of_its_own(name: &str) {
+    use std::os::windows::process::CommandExt;
+    let home = std::env::temp_dir().join(format!("catz-home-{}-{}", name.rsplit("::").next().unwrap(), std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--ignored", "--nocapture"])
+        .env("CATZ_TEST_HOME", &home).env("USERPROFILE", &home).env_remove("CATZ_TEST_COPY").env("CLAUDE_BIN", home.join("no-claude.exe")).creation_flags(crate::util::CREATE_NO_WINDOW).output().unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed") && text.contains("whole way: ok"), "{text}");
+}
+/// The folder of `in_a_home_of_its_own`; None = the test was started by hand, and would run on the user's own files.
+#[cfg(all(test, windows))]
+pub(crate) fn own_home() -> Option<std::path::PathBuf> { let h = std::path::PathBuf::from(std::env::var_os("CATZ_TEST_HOME")?); assert_eq!(home(), h); Some(h) }
+
 #[cfg(test)]
 mod tests {
     use crate::home_layout::{SCALE_MAX, SCALE_MIN};
+    #[test]
+    fn the_bars_buttons_never_need_more_than_the_room() {
+        use super::{bar_fit, Fit::{self, *}};
+        // Update, Pause all, Dev board, Usage.
+        let (all, idle) = ([[140.0, 73.0], [103.0, 80.0], [115.0, 85.0], [62.0; 2]], [[0.0; 2], [0.0; 2], [115.0, 85.0], [62.0; 2]]);
+        assert_eq!(bar_fit(420.0, all), [Whole; 4]);
+        assert_eq!(bar_fit(419.0, all), [Short; 4]);
+        assert_eq!(bar_fit(250.0, all), [Short, Short, Short, Menu]);
+        assert_eq!(bar_fit(117.0, all), [Short, Menu, Menu, Menu]);
+        assert_eq!(bar_fit(177.0, idle)[2..], [Whole; 2]);
+        assert_eq!(bar_fit(117.0, idle)[2..], [Short, Menu]);
+        assert_eq!(bar_fit(-5.0, all), [Menu; 4]);
+        for room in 0..500 { for w in [all, idle] {
+            let used: f32 = bar_fit(room as f32, w).iter().zip(w).map(|(f, w)| match f { Fit::Whole => w[0], Fit::Short => w[1], Fit::Menu => 0.0 }).sum();
+            assert!(used <= room as f32, "{room}");
+        } }
+    }
     /// `ui-prefs.json` locked at the start: saves leave it alone, and once it is free only what this run changed goes in.
     #[test]
     fn locked_prefs_are_not_written_over() {

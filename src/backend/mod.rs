@@ -446,32 +446,73 @@ impl Watch {
 /// A thread with a name (a debugger, a profiler and a panic in the log show it).
 fn named(name: &str, f: impl FnOnce() + Send + 'static) { std::thread::Builder::new().name(name.into()).spawn(f).expect("start a thread"); }
 
-/// JSON files waiting to be written by one thread, in the order they were asked for; a newer value for a waiting file takes its place.
+/// JSON files waiting to be written by one thread, in the order they were asked for; a newer value for a waiting file takes its place. One that
+/// can't be written (another program holds it) waits for its next try, until it is.
 #[derive(Default)]
-struct WriteQueue { waiting: Mutex<(Vec<(PathBuf, Value)>, bool)>, moved: std::sync::Condvar } // the bool: a file is being written right now
+struct WriteQueue { waiting: Mutex<Waiting>, moved: std::sync::Condvar }
+#[derive(Default)]
+struct Waiting { list: Vec<ToWrite>, /** A file is being written right now. */ writing: bool, /** Somebody waits (`flush`): the next tries come soon. */ hurry: bool }
+/// `next` = when it is tried again (None: now), after `failed` tries.
+struct ToWrite { path: PathBuf, v: Value, failed: u32, next: Option<Instant> }
 impl WriteQueue {
     fn put(&self, path: PathBuf, v: Value) {
         let mut g = self.waiting.lock().unwrap();
-        match g.0.iter_mut().find(|w| w.0 == path) { Some(w) => w.1 = v, None => g.0.push((path, v)) }
+        match g.list.iter_mut().find(|w| w.path == path) { Some(w) => (w.v, w.failed, w.next) = (v, 0, None), None => g.list.push(ToWrite { path, v, failed: 0, next: None }) }
         self.moved.notify_all();
     }
-    /// The writer thread: never returns.
-    fn run(&self, write: impl Fn(&std::path::Path, &Value)) {
+    /// The writer thread: never returns. `write` says whether it is done with the file.
+    fn run(&self, write: impl Fn(&std::path::Path, &Value) -> bool) {
         loop {
-            let (path, v) = { let mut g = self.moved.wait_while(self.waiting.lock().unwrap(), |w| w.0.is_empty()).unwrap(); g.1 = true; g.0.remove(0) };
-            write(&path, &v);
-            self.waiting.lock().unwrap().1 = false;
+            let mut g = self.waiting.lock().unwrap();
+            let mut w = loop {
+                let now = Instant::now();
+                if let Some(i) = g.list.iter().position(|w| w.next.is_none_or(|t| t <= now)) { g.writing = true; break g.list.remove(i); }
+                g = match g.list.iter().filter_map(|w| w.next).min() { Some(t) => self.moved.wait_timeout(g, t - now).unwrap().0, None => self.moved.wait(g).unwrap() };
+            };
+            drop(g);
+            let done = write(&w.path, &w.v);
+            let mut g = self.waiting.lock().unwrap();
+            g.writing = false;
+            // (A newer value came meanwhile: that one is written.)
+            if !done && !g.list.iter().any(|x| x.path == w.path) {
+                w.next = Some(Instant::now() + if g.hurry { Duration::from_millis(100) } else { Duration::from_secs(1 << w.failed.min(5)) });
+                w.failed += 1;
+                g.list.push(w);
+            }
+            drop(g);
             self.moved.notify_all();
         }
     }
-    /// Wait until everything asked for is on the disk. false = it took longer than `max`.
-    fn flush(&self, max: Duration) -> bool { !self.moved.wait_timeout_while(self.waiting.lock().unwrap(), max, |w| w.1 || !w.0.is_empty()).unwrap().1.timed_out() }
+    /// Wait until everything asked for is on the disk. false = it took longer than `max`, or all that is left can't be written (`WRITE_TRIES`).
+    fn flush(&self, max: Duration) -> bool {
+        let from = Instant::now();
+        let mut g = self.waiting.lock().unwrap();
+        g.hurry = true;
+        for w in &mut g.list { (w.failed, w.next) = (0, None); }
+        self.moved.notify_all();
+        let ok = loop {
+            if !g.writing && g.list.is_empty() { break true; }
+            let t = from.elapsed();
+            if t >= max || (t >= WRITE_TRIES && !g.writing && g.list.iter().all(|w| w.failed > 0)) { break false; }
+            g = self.moved.wait_timeout(g, (max - t).min(Duration::from_millis(100))).unwrap().0;
+        };
+        g.hurry = false;
+        ok
+    }
 }
-static LATER: std::sync::LazyLock<Arc<WriteQueue>> = std::sync::LazyLock::new(|| { let q = Arc::new(WriteQueue::default()); let w = q.clone(); named("file-writer", move || w.run(write_json)); q });
+/// How long quitting goes on with a file that can't be written.
+const WRITE_TRIES: Duration = Duration::from_secs(3);
+/// `write_json` for the queue: false = try again later. (A file whose content isn't read yet is never written: whoever reads it writes it then.)
+fn write_now(path: &std::path::Path, v: &Value) -> bool {
+    if is_unread(path) { return true; }
+    let Ok(s) = serde_json::to_string_pretty(v) else { return true };
+    write_atomic(path, s.as_bytes()).map_err(|e| eprintln!("{} can't be written: {e}. It is tried again", path.display())).is_ok()
+}
+static LATER: std::sync::LazyLock<Arc<WriteQueue>> = std::sync::LazyLock::new(|| { let q = Arc::new(WriteQueue::default()); let w = q.clone(); named("file-writer", move || w.run(write_now)); q });
 /// How long quitting waits for the settings files: long, what isn't written then is lost. With the other waits of `shutdown` still under
 /// the 20 s a restarted copy gives this process to end.
 pub const SETTINGS_WAIT: Duration = Duration::from_secs(8);
-/// `write_json` on its own thread, for the UI thread (a flushed write takes 1-6 ms, more on a busy disk). `write_later_flush` before the app ends.
+/// `write_now` on its own thread, for the UI thread (a flushed write takes 1-6 ms, more on a busy disk). `write_later_flush` before the app ends.
 pub fn write_later(path: PathBuf, v: Value) { LATER.put(path, v); }
 pub fn write_later_flush(max: Duration) -> bool { LATER.flush(max) }
 
@@ -712,6 +753,7 @@ impl Backend {
         });
         b.clone().spawn_threads(rx, lrx, jrx);
         b.load_unread_files();
+        if !passive { files::tidy_left(); }
         // (Until the tab has taken it in, nothing is written over it.)
         if !passive && is_unread(&files::unsaved_file()) { let me = b.me.clone(); named("unsaved-code", move || { let v = load_when_readable(&files::unsaved_file(), false, Some); if let Some(b) = me.upgrade() { *b.unsaved_code.lock().unwrap() = Some(v.unwrap_or_else(|| json!({}))); (b.repaint)(); } }); }
         b
@@ -1180,7 +1222,7 @@ mod tests {
         let max = Duration::from_secs(20);
         assert!(q.flush(max), "nothing was asked for");
         let ((started_tx, started), (go, gate), (done_tx, done)) = (channel::<()>(), channel::<()>(), channel::<(String, i64)>());
-        { let q = q.clone(); std::thread::spawn(move || q.run(|p, v| { let _ = started_tx.send(()); let _ = gate.recv(); let _ = done_tx.send((p.to_string_lossy().into_owned(), v.as_i64().unwrap())); })); }
+        { let q = q.clone(); std::thread::spawn(move || q.run(|p, v| { let _ = started_tx.send(()); let _ = gate.recv(); let _ = done_tx.send((p.to_string_lossy().into_owned(), v.as_i64().unwrap())); true })); }
         q.put("a".into(), json!(1));
         started.recv_timeout(max).unwrap(); // a=1 is being written: too late to replace, and the queue is empty
         assert!(!q.flush(Duration::from_millis(20)), "a write in flight is not done");
@@ -1196,13 +1238,44 @@ mod tests {
         let _ = fs::remove_file(&f);
     }
 
+    /// A file somebody holds is written once it is let go, with the newest value, and holds up no other. Quitting tries at once, and not for ever.
+    #[test]
+    fn a_write_that_fails_is_tried_again() {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = std::env::temp_dir().join(format!("catz-write-again-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let (f, other) = (d.join("held.json"), d.join("other.json"));
+        fs::write(&f, r#"{"n":0}"#).unwrap();
+        let hold = || fs::OpenOptions::new().read(true).share_mode(1).open(&f).unwrap(); // (1 = others may read it, nobody may replace it)
+        let n = |f: &PathBuf| read_json(f).map(|v| v["n"].as_i64().unwrap());
+        let q = Arc::new(WriteQueue::default());
+        { let q = q.clone(); std::thread::spawn(move || q.run(write_now)); }
+        let until = |ok: &dyn Fn() -> bool| { let from = Instant::now(); while !ok() { assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(10)); } };
+        let held = hold();
+        q.put(f.clone(), json!({ "n": 1 })); q.put(other.clone(), json!({ "n": 1 }));
+        until(&|| n(&other) == Some(1) && q.waiting.lock().unwrap().list.iter().any(|w| w.failed > 0));
+        assert_eq!(n(&f), Some(0));
+        drop(held); until(&|| n(&f) == Some(1)); // by itself
+        let held = hold();
+        q.put(f.clone(), json!({ "n": 2 })); until(&|| q.waiting.lock().unwrap().list.iter().any(|w| w.failed > 0)); q.put(f.clone(), json!({ "n": 3 }));
+        let t = Instant::now(); assert!(!q.flush(SETTINGS_WAIT)); assert!(t.elapsed() >= WRITE_TRIES && t.elapsed() < SETTINGS_WAIT, "{:?}", t.elapsed());
+        let free = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); drop(held); });
+        assert!(q.flush(SETTINGS_WAIT)); assert_eq!(n(&f), Some(3));
+        free.join().unwrap();
+        // What isn't read yet isn't written over, now or later.
+        set_unread(&f, true); q.put(f.clone(), json!({ "n": 4 })); assert!(q.flush(SETTINGS_WAIT)); set_unread(&f, false); assert_eq!(n(&f), Some(3));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 2, "no temp file stays");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// Settings changed just before Quit get to the disk although it is so busy that one write takes over a second.
     #[test]
     fn quitting_waits_for_a_slow_settings_write() {
         use super::*;
         let q = Arc::new(WriteQueue::default());
         let (tx, done) = channel::<PathBuf>();
-        { let q = q.clone(); std::thread::spawn(move || q.run(|p, _| { std::thread::sleep(Duration::from_millis(700)); let _ = tx.send(p.to_path_buf()); })); }
+        { let q = q.clone(); std::thread::spawn(move || q.run(|p, _| { std::thread::sleep(Duration::from_millis(700)); let _ = tx.send(p.to_path_buf()); true })); }
         q.put("window".into(), json!(1));
         q.put("ui-prefs".into(), json!(1));
         assert!(q.flush(SETTINGS_WAIT));

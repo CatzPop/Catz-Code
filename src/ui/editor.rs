@@ -162,7 +162,17 @@ fn one(a: &Arc<Disk>, b: &Arc<Disk>) -> bool { Arc::ptr_eq(a, b) || (a.raw.is_em
 fn toss(t: impl Send + 'static) { let _ = std::thread::Builder::new().name("code-free".into()).spawn(move || drop(t)); }
 /// More lines, or bytes of undo, than this are freed by `toss`.
 const MANY: usize = 20_000;
+/// More lines than this that all became others, one for one, are one change: undone line by line they would hold the UI.
+const LONG: usize = 1000;
 fn bytes(p: &Piece) -> usize { p.iter().map(|(t, e)| t.len() + e.s().len()).sum() }
+
+/// Very many lines become as many others, each in its place and on a few threads: the UI waits for it.
+fn write_over(lines: &mut [Line], new: &Piece) {
+    fn go(lines: &mut [Line], new: &[(String, Eol)]) { for (l, (t, e)) in lines.iter_mut().zip(new) { l.text.clear(); l.text.push_str(t); l.eol = *e; l.measure(); } }
+    let per = lines.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()).min(8));
+    let all = std::thread::scope(|s| lines.chunks_mut(per).zip(new.chunks(per)).map(|(l, n)| std::thread::Builder::new().name("code-lines".into()).spawn_scoped(s, move || go(l, n)).is_ok()).fold(true, |a, b| a && b));
+    if !all { go(lines, new); }
+}
 
 /// One replaced stretch.
 #[derive(Clone, Debug)]
@@ -319,12 +329,23 @@ impl Text {
         self.note(a, b, new);
         if a.line == b.line && new.len() == 1 { let l = &mut self.lines[a.line]; l.text.replace_range(a.byte..b.byte, &new[0].0); l.measure(); return; }
         let (st, tail, eol) = (self.lines[a.line].st, self.lines[b.line].text[b.byte..].to_string(), self.lines[b.line].eol);
+        if new.len() > MANY {
+            // As many lines as there will be, and then each written over in its place.
+            let (head, end) = (self.lines[a.line].text[..a.byte].to_string(), a.line + new.len() - 1);
+            if end < b.line { toss(self.lines.drain(end + 1..=b.line).collect::<Vec<_>>()); }
+            if end > b.line { self.lines.splice(b.line + 1..b.line + 1, std::iter::repeat_with(|| Line::new(String::new(), Eol::Lf)).take(end - b.line)); }
+            write_over(&mut self.lines[a.line..=end], new);
+            let l = &mut self.lines[a.line]; l.text.insert_str(0, &head); l.measure();
+            let l = &mut self.lines[end]; l.text.push_str(&tail); l.eol = eol; l.measure();
+            return;
+        }
         let mut mid: Vec<Line> = new.iter().map(|(t, e)| Line::new(t.clone(), *e)).collect();
         mid[0].text.insert_str(0, &self.lines[a.line].text[..a.byte]);
         mid[0].measure(); mid[0].st = st;
         let l = mid.last_mut().unwrap();
         l.text.push_str(&tail); l.eol = eol; l.measure();
-        self.lines.splice(a.line..=b.line, mid);
+        let old: Vec<Line> = self.lines.splice(a.line..=b.line, mid).collect();
+        if old.len() > MANY { toss(old); }
     }
     /// Before `a..b` becomes `new`: all that is kept about the text but its lines.
     fn note(&mut self, a: Pos, b: Pos, new: &Piece) {
@@ -554,6 +575,7 @@ impl Text {
         // From the bottom up: the places above stay right.
         for (o, n) in diff.into_iter().rev() {
             let even = o.len() == n.len();
+            let long = even && o.len() > LONG;
             let parts: Vec<(Range<usize>, Range<usize>)> = if even { o.clone().zip(n.clone()).map(|(i, k)| (i..i + 1, k..k + 1)).rev().collect() } else { vec![(o.clone(), n.clone())] };
             for (o, n) in parts {
                 let (from, to, text) = if even && self.lines[o.start].eol == new[n.start].eol {
@@ -564,9 +586,17 @@ impl Text {
                     (Pos { line: o.start, byte: p }, Pos { line: o.start, byte: x.len() - s }, y[p..y.len() - s].to_string())
                 } else { (self.start(o.start), self.start(o.end), new[n].iter().map(|l| format!("{}{}", l.text, l.eol.s())).collect()) };
                 if from == to && text.is_empty() { continue; }
+                if long { moves.push((from, to, end_of(from, &pieces(&text)))); continue; }
                 let c = Change { at: from, old: self.between(from, to), new: pieces(&text) };
                 moves.push((from, to, end_of(from, &c.new)));
                 list.push((to, c));
+            }
+            // (The cursor still goes line by line.)
+            if long {
+                let (from, to) = (self.start(o.start), self.start(o.end));
+                let mut p: Piece = new[n.clone()].iter().map(|l| (l.text.clone(), l.eol)).collect();
+                if p.last().is_some_and(|l| l.1 != Eol::None) { p.push((String::new(), Eol::None)); }
+                list.push((to, Change { at: from, old: self.between(from, to), new: p }));
             }
             if !even { shifts.push(Shift { at: o.start, old: o.len(), new: n.len() }); }
         }
@@ -1781,6 +1811,43 @@ mod tests {
         // Ctrl+F and the first letters in one frame.
         r.mods = CTRL; r.frame(vec![Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: CTRL }, Event::Text("one".into())]); r.mods = NONE; r.frame(vec![]); assert_eq!((r.e.find.q.as_str(), r.e.text.dirty()), ("one", false));
     }
+    /// Every line another: one change, and still the cursor stays with its line and undo and redo give the very same text, line ends too.
+    #[test]
+    fn a_long_stretch_of_changed_lines_is_one_change() {
+        let eol = |i: usize| if i % 7 == 0 { "\r\n" } else { "\n" };
+        for (end, same, n) in [("last", 0, LONG), ("", 0, LONG), ("last", 5, LONG), ("", 5, LONG), ("last", 0, MANY), ("", 0, MANY), ("last", 5, MANY), ("", 5, MANY)] {
+            let n = n + 500;
+            let old: String = (0..n).map(|i| format!("line é {i}{}", eol(i))).collect::<String>() + end;
+            // (The first and the last lines stay as they were; line 700 gets another line end, too.)
+            let new: String = (0..n).map(|i| if i < same || i >= n - same { format!("line é {i}{}", eol(i)) } else { format!("// line é {i}{}", if i == 700 { "\r\n" } else { eol(i) }) }).collect::<String>() + if end.is_empty() || same > 0 { end } else { "// last" };
+            let mut t = Text::new("a.rs", disk(&old)); t.lex_to(n, usize::MAX);
+            t.select(Pos { line: 600, byte: 4 }, Pos { line: 650, byte: 5 }); let was = t.sel;
+            let shifts = t.reload("a.rs", disk(&new));
+            assert_eq!((t.raw(), shifts.len(), t.undo.back().unwrap().changes.len()), (new.clone(), 0, 1), "{end:?} {same}");
+            assert_eq!(t.sel, Sel { anchor: Pos { line: 600, byte: 7 }, head: Pos { line: 650, byte: 8 } });
+            for _ in 0..2 {
+                assert!(t.undo()); assert_eq!((t.raw(), t.sel, t.len), (old.clone(), was, old.len())); assert!(t.dirty());
+                assert!(t.redo()); assert_eq!((t.raw(), t.dirty(), t.len), (new.clone(), false, new.len()));
+            }
+        }
+    }
+    /// So many lines that they are written over in place: more, fewer or as many as there were, from the middle of a line to the middle of another.
+    #[test]
+    fn a_piece_of_very_many_lines() {
+        let lines = |what: &str, n: usize| (0..n).map(|i| format!("{what} é {i}{}", if i % 5 == 0 { "\r\n" } else { "\n" })).collect::<String>();
+        for (old, new) in [(3, MANY + 50), (MANY + 50, MANY + 9), (MANY + 9, MANY + 50), (MANY + 50, 2), (MANY + 50, MANY + 50)] {
+            for (from, to) in [("", ""), ("head ", " tail"), ("above\nhead ", " tail\nbelow"), ("", "\nbelow\r\n")] {
+                let (was, piece) = (format!("{from}{}{to}", lines("old", old)), format!("{}x", lines("new", new)));
+                let mut t = Text::new("a.rs", disk(&was));
+                let at = pieces(from); let a = Pos { line: at.len() - 1, byte: at.last().unwrap().0.len() };
+                let b = Pos { line: a.line + old, byte: 0 };
+                t.select(a, b); let sel = t.sel; t.replace(Kind::Other, a, b, &piece);
+                let now = format!("{from}{piece}{to}");
+                let same = |t: &Text, raw: &str| { let n = Text::new("a.rs", disk(raw)); assert!(t.raw() == raw && t.len == raw.len(), "{old} {new} {from:?}"); assert!(t.lines.len() == n.lines.len() && t.lines.iter().zip(&n.lines).all(|(a, b)| (&a.text, a.eol, a.plain, a.cols) == (&b.text, b.eol, b.plain, b.cols))); };
+                same(&t, &now); assert!(t.undo()); same(&t, &was); assert_eq!((t.sel, t.dirty()), (sel, false)); assert!(t.redo()); same(&t, &now);
+            }
+        }
+    }
     #[test]
     fn a_reload_keeps_what_is_on_screen() {
         let raw: String = (0..200).map(|i| format!("line {i}\n")).collect();
@@ -1865,24 +1932,13 @@ mod tests {
     /// home is a temporary folder, as `Backend` and `Ui` read the user's files.
     #[cfg(windows)]
     #[test]
-    fn the_apps_shortcuts_leave_the_editor_alone() {
-        use std::os::windows::process::CommandExt;
-        let home = std::env::temp_dir().join(format!("catz-editor-home-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "ui::editor::tests::shortcuts_in_a_home_of_their_own", "--ignored", "--nocapture"])
-            .env("CATZ_EDITOR_HOME", &home).env("USERPROFILE", &home).env("CLAUDE_BIN", home.join("no-claude.exe")).creation_flags(crate::util::CREATE_NO_WINDOW).output().unwrap();
-        let _ = std::fs::remove_dir_all(&home);
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && text.contains("1 passed") && text.contains("whole way: ok"), "{text}");
-    }
+    fn the_apps_shortcuts_leave_the_editor_alone() { crate::ui::in_a_home_of_its_own("ui::editor::tests::shortcuts_in_a_home_of_their_own"); }
     #[cfg(windows)]
     #[test]
     #[ignore = "started by the_apps_shortcuts_leave_the_editor_alone, with a home of its own"]
     fn shortcuts_in_a_home_of_their_own() {
         use crate::ui::{Sel, Ui};
-        let Some(home) = std::env::var_os("CATZ_EDITOR_HOME").map(std::path::PathBuf::from) else { return };
-        assert_eq!(crate::util::home(), home);
+        if crate::ui::own_home().is_none() { return; }
         crate::backend::PASSIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         let app = std::rc::Rc::new(std::cell::RefCell::new(Ui::new(crate::backend::Backend::new(Arc::new(|| {})))));
         let mut r = Rig::new("a.rs", &"one\n".repeat(300)); let hook = app.clone();

@@ -108,10 +108,52 @@ fn move_new(new: &Path, to: &Path) -> std::io::Result<()> {
     if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(n.as_ptr(), t.as_ptr(), 0) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+/// The old versions that saves had to leave beside their files (`Saved::Left`), each with the hash of what was opened: looked at again after a restart.
+fn left_file() -> PathBuf { crate::util::data_dir().join("code-left.json") }
+type Left = Vec<(PathBuf, u64)>;
+/// Change the list in `rec`, if it can be read; what it holds then. An empty one is no file.
+fn change_left(rec: &Path, f: impl FnOnce(&mut Left)) -> std::io::Result<Left> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let v = crate::util::load_saved(rec, crate::util::LOAD_TRIES, false).map_err(std::io::Error::other)?.unwrap_or_default();
+    let was: Left = v["files"].as_array().into_iter().flatten().filter_map(|f| Some((f["path"].as_str()?.into(), f["base"].as_u64()?))).collect();
+    let mut now = was.clone();
+    f(&mut now);
+    if now == was { return Ok(now); }
+    if now.is_empty() { std::fs::remove_file(rec)?; } else {
+        let list: Vec<_> = now.iter().map(|(p, b)| serde_json::json!({ "path": p.to_string_lossy(), "base": b })).collect();
+        crate::util::write_atomic(rec, serde_json::json!({ "files": list }).to_string().as_bytes())?;
+    }
+    Ok(now)
+}
+/// Delete an old version if it is what was opened; one that somebody changed stays for good. None = it is still held, false = its folder isn't there.
+fn tidy_one(aside: &Path, base: u64) -> Option<bool> {
+    match mark(aside) {
+        Some(m) if m == base => std::fs::remove_file(aside).ok().map(|_| true),
+        Some(_) => Some(true),
+        None if !matches!(aside.try_exists(), Ok(false)) => None,
+        None => Some(aside.parent().is_some_and(Path::exists)),
+    }
+}
+/// Look at them until each is let go: often for a minute, then now and then.
+fn tidy(mut list: Left, rec: &Path) {
+    for n in 0u32.. {
+        let mut done = vec![];
+        list.retain(|l| match tidy_one(&l.0, l.1) { Some(d) => { if d { done.push(l.clone()); } false } None => true });
+        if !done.is_empty() { if let Err(e) = change_left(rec, |l| l.retain(|x| !done.contains(x))) { eprintln!("{}: {e}", rec.display()); } }
+        if list.is_empty() { return; }
+        std::thread::sleep(if n < 120 { Duration::from_millis(500) } else { Duration::from_secs(30) });
+    }
+}
+/// At the start: what the last runs had to leave.
+pub(super) fn tidy_left() {
+    super::named("file-tidy", || { let rec = left_file(); match change_left(&rec, |_| ()) { Ok(l) => tidy(l, &rec), Err(e) => eprintln!("{}: {e}", rec.display()) } });
+}
+
 /// Write the text if the file still holds what was opened (`base`: its hash; None = there was no file).
-pub fn save(path: &Path, base: Option<u64>, raw: &str, enc: Enc) -> Saved { save_with(path, base, raw, enc, |_, _| ()) }
-/// `before(n, aside)` runs right before the n-th write to the file's name, and with 0 right after the first (tests).
-fn save_with(path: &Path, base: Option<u64>, raw: &str, enc: Enc, mut before: impl FnMut(u32, &Path)) -> Saved {
+pub fn save(path: &Path, base: Option<u64>, raw: &str, enc: Enc) -> Saved { save_in(&left_file(), path, base, raw, enc, |_, _| ()) }
+/// `rec` = `left_file`. `before(n, aside)` runs right before the n-th write to the file's name, and with 0 right after the first (tests).
+fn save_in(rec: &Path, path: &Path, base: Option<u64>, raw: &str, enc: Enc, mut before: impl FnMut(u32, &Path)) -> Saved {
     let data = match encode(raw, enc) { Ok(d) => d, Err(e) => return Saved::Failed(e) };
     // Through a link: the file it leads to is replaced, not the link. A file that isn't there: its folder's real path (Windows takes a long path only so).
     let real = std::fs::canonicalize(path).ok().or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)));
@@ -136,9 +178,12 @@ fn save_with(path: &Path, base: Option<u64>, raw: &str, enc: Enc, mut before: im
         again(|| { held = mark(&aside); held.is_some() });
         let Some(held) = held else {
             if n > 2 { break; }
-            // Our text is in. Somebody holds the old one: looked at again for a while, and deleted only if it is what was opened.
+            // Our text is in. Somebody holds the old one: looked at again until it is let go, also after a restart, and deleted only if it is what was opened.
             let name = aside.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            super::named("file-tidy", move || for _ in 0..120 { std::thread::sleep(Duration::from_millis(500)); match mark(&aside) { Some(m) if m == base => if std::fs::remove_file(&aside).is_ok() { return; }, Some(_) => return, None => {} } });
+            let one = (aside, base);
+            if let Err(e) = change_left(rec, |l| l.push(one.clone())) { eprintln!("{}: {e}", rec.display()); }
+            let rec = rec.to_path_buf();
+            super::named("file-tidy", move || tidy(vec![one], &rec));
             return Saved::Left(hash(&data), name);
         };
         if held == expect { let _ = again(|| std::fs::remove_file(&aside).is_ok()); return if n == 2 { Saved::Done(hash(&data)) } else { Saved::Clash(read(path)) }; }
@@ -291,6 +336,9 @@ mod tests {
     impl Tmp { fn new(tag: &str) -> Tmp { let d = std::env::temp_dir().join(format!("catz-files-{tag}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); Tmp(d) } }
     impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
     fn names(d: &Path) -> Vec<String> { let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect(); v.sort(); v }
+    /// The list of what is left, beside the test's folder.
+    fn rec(d: &Path) -> PathBuf { d.with_extension("left.json") }
+    fn save_with(path: &Path, base: Option<u64>, raw: &str, enc: Enc, before: impl FnMut(u32, &Path)) -> Saved { save_in(&rec(path.parent().unwrap()), path, base, raw, enc, before) }
     fn open(p: &Path) -> Arc<Disk> { match read(p) { Read::Text(d) => d, r => panic!("{r:?}") } }
 
     #[test]
@@ -358,6 +406,30 @@ mod tests {
         std::fs::remove_file(&f).unwrap();
         assert!(matches!(save(&f, None, "new", Enc::Utf8), Saved::Done(_))); has("new");
         assert_eq!(names(&t.0), ["a.rs"], "no temp file stays");
+    }
+
+    /// An old version that stays held is written down, and goes after a restart, but only if it is still what was opened.
+    #[test]
+    fn what_a_save_left_goes_later() {
+        let t = Tmp::new("left");
+        let (f, rec) = (t.0.join("a.rs"), rec(&t.0));
+        let _ = std::fs::remove_file(&rec);
+        let list = || change_left(&rec, |_| ()).unwrap();
+        std::fs::write(&f, "one").unwrap();
+        let (base, mut held) = (open(&f).hash, None);
+        assert!(matches!(save_with(&f, Some(base), "two", Enc::Utf8, |n, aside| if n == 0 { held = Some(crate::util::hold_locked(aside)) }), Saved::Left(..)));
+        let l = list(); assert!(l.len() == 1 && l[0].1 == base && l[0].0.exists(), "{l:?}");
+        assert_eq!(tidy_one(&l[0].0, base), None, "held");
+        drop(held);
+        let from = Instant::now(); while rec.exists() { assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+        assert_eq!(names(&t.0), ["a.rs"]);
+        // The next start: one as it was, one that somebody changed, one that is gone, and one whose drive isn't there.
+        let at = |n: &str| t.0.join(n);
+        std::fs::write(at("a.rs.tmp1-1"), "one").unwrap(); std::fs::write(at("a.rs.tmp1-2"), "one, and more").unwrap();
+        change_left(&rec, |l| l.extend([at("a.rs.tmp1-1"), at("a.rs.tmp1-2"), at("a.rs.tmp1-3"), at("no folder").join("b.tmp1-4")].map(|p| (p, base)))).unwrap();
+        tidy(list(), &rec);
+        assert_eq!(names(&t.0), ["a.rs", "a.rs.tmp1-2"]); assert_eq!(list(), [(at("no folder").join("b.tmp1-4"), base)]);
+        std::fs::remove_file(&rec).unwrap();
     }
 
     #[test]
