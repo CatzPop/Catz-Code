@@ -14,6 +14,8 @@ use std::sync::Mutex;
 pub struct CodeUi { pick: HashMap<String, String>, project: HashSet<String>, typed: HashMap<String, Typed>, /** Folders of the tree that are open. */ unfolded: HashSet<String>,
     /// Chats whose low pane shows the lists although a clash needs their room.
     listed: HashSet<String>,
+    /// A chat Claude gave a new id (`renamed`): the id its widgets were made with, and keep, so the keyboard and the scroll stay.
+    ids: HashMap<String, String>,
     real: Arc<Mutex<Desk>>,
     /// Demo and public mode: made-up files, and nothing asks for the disk (`files` is None).
     fake: Option<(String, Arc<Mutex<Desk>>)>,
@@ -307,6 +309,21 @@ fn cut_tail(code: &str, hide: usize) -> &str {
 }
 
 impl CodeUi {
+    /// Claude reported a new id for the chat `old`: what the user picked goes with it. (What was picked under `new` already stays.)
+    pub fn renamed(&mut self, old: &str, new: &str) {
+        if let Some(p) = self.pick.remove(old) { self.pick.entry(new.into()).or_insert(p); }
+        if let Some(t) = self.typed.remove(old) { self.typed.entry(new.into()).or_insert(t); }
+        for s in [&mut self.project, &mut self.listed] { if s.remove(old) { s.insert(new.into()); } }
+        let id = self.ids.get(old).cloned().unwrap_or_else(|| old.into());
+        self.ids.entry(new.into()).or_insert(id);
+    }
+
+    #[cfg(test)]
+    pub fn pick_file(&mut self, chat: &str, path: &str) { self.pick.insert(chat.into(), path.into()); }
+    /// The text of an open file, by its normalised path.
+    #[cfg(test)]
+    pub fn text_of(&self, k: &str) -> Option<String> { self.real.lock().unwrap().docs.get(k)?.ed.as_ref().map(|e| e.text.raw()) }
+
     /// Drop a chat's typing state once its live call is gone (the next call types from the start).
     pub fn forget_typed(&mut self, chat: &str) { self.typed.remove(chat); }
 
@@ -407,6 +424,7 @@ fn words(ui: &egui::Ui, r: egui::Rect, s: &str) { let g = ui.painter().layout(s.
 
 pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd: &str, live: Option<&crate::chat::LiveView>) {
     let edits = snap.code.get(chat).cloned().unwrap_or_default();
+    let wid = st.ids.get(chat).cloned().unwrap_or_else(|| chat.to_string()); // (for the ids of the widgets only)
     let full = |p: &str| full_path(p, cwd);
     let live = live.filter(|l| writes_file(l)).and_then(|l| l.path.as_deref()).map(full);
     let mut files: Vec<FileSum> = crate::code::files(&edits).into_iter().map(|f| FileSum { path: full(&f.path), ..f }).collect();
@@ -441,7 +459,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     for (i, label) in [format!("Edited {}", files.len()), "Project".to_string()].into_iter().enumerate() {
         let w = (left.width() - 4.0) / 2.0;
         let r = egui::Rect::from_min_size(left.min + Vec2::new(i as f32 * (w + 4.0), 0.0), Vec2::new(w, 28.0));
-        let (on, resp) = (st.project.contains(chat) == (i == 1), ui.interact(r, ui.make_persistent_id(("code-list", chat, i)), Sense::click()));
+        let (on, resp) = (st.project.contains(chat) == (i == 1), ui.interact(r, ui.make_persistent_id(("code-list", &wid, i)), Sense::click()));
         if on { ui.painter().rect_filled(r, 7.0, PANEL3); } else if resp.hovered() { ui.painter().rect_filled(r, 7.0, PANEL2); }
         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.5), if on { *TEXT } else { *DIM });
         if resp.clicked() { if i == 1 { st.project.insert(chat.into()); } else { st.project.remove(chat); } }
@@ -454,7 +472,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let say = |ui: &mut egui::Ui, s: &str| { ui.add_space(4.0); ui.label(RichText::new(s).size(13.0).color(DIM2)); };
-        let scroll = egui::ScrollArea::vertical().id_salt(("code-files", chat, project)).auto_shrink([false, false]);
+        let scroll = egui::ScrollArea::vertical().id_salt(("code-files", &wid, project)).auto_shrink([false, false]);
         if !project {
             if files.is_empty() { return say(ui, "Nothing yet"); }
             scroll.show_rows(ui, FILE_H, files.len(), |ui, range| for f in &files[range] {
@@ -501,7 +519,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         let r = egui::Rect::from_min_size(egui::pos2(x - g.size().x - 26.0, right.top() + 9.0), Vec2::new(g.size().x + 26.0, 30.0));
         if !follow {
             ui.painter().rect_filled(r, 8.0, ACCENT);
-            if ui.interact(r, ui.make_persistent_id(("code-follow", chat)), Sense::click()).on_hover_text("Go with Claude from file to file again").clicked() { st.pick.remove(chat); ui.ctx().request_repaint(); }
+            if ui.interact(r, ui.make_persistent_id(("code-follow", &wid)), Sense::click()).on_hover_text("Go with Claude from file to file again").clicked() { st.pick.remove(chat); ui.ctx().request_repaint(); }
         }
         ui.painter().galley(egui::pos2(r.left() + 13.0, r.center().y - g.size().y / 2.0), g, OK);
         x = r.left() - 10.0;
@@ -527,7 +545,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     head.galley(np, ng, c);
     if !note.is_empty() {
         let told = d.err.is_none() && d.told.is_some();
-        let r = ui.interact(nr, ui.make_persistent_id(("code-note", chat)), if told { Sense::click() } else { Sense::hover() });
+        let r = ui.interact(nr, ui.make_persistent_id(("code-note", &wid)), if told { Sense::click() } else { Sense::hover() });
         if r.on_hover_text(if told { format!("{note}\n\nClick: hide this note") } else { note }).clicked() { d.told = None; }
     }
     let Some(e) = &mut d.ed else {
@@ -562,11 +580,11 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         let under = |h: egui::Rect| egui::Rect::from_min_max(h.min + Vec2::new(1.0, 38.0), h.max);
         mine = under(halves.0);
         let other = under(halves.1);
-        let id = ui.make_persistent_id(("code-theirs", chat, &k));
+        let id = ui.make_persistent_id(("code-theirs", &wid, &k));
         if c.there { looked = ui.scope_builder(egui::UiBuilder::new().max_rect(other), |ui| editor::show(ui, &mut c.ed, id, true)).inner.touched; }
         }
     }
-    let id = ui.make_persistent_id(("code-mine", chat, &k));
+    let id = ui.make_persistent_id(("code-mine", &wid, &k));
     let out = ui.scope_builder(egui::UiBuilder::new().max_rect(mine), |ui| editor::show(ui, e, id, false)).inner;
     if out.edited { d.err = None; }
     // Whoever looks around in a file stays with it: Claude's next one doesn't take its place under the cursor.
@@ -969,6 +987,26 @@ mod tests {
         high.set(220.0); for x in [120.0, 330.0] { let mut st = new(); click(&mut st, 200.0, 5.0); assert!(st.pick.is_empty()); click(&mut st, x, 160.0); assert!(st.pick.contains_key("c") && !settled(&st), "{x}: a text is there"); }
         high.set(150.0); let mut st = new(); for y in (50..150).step_by(6) { for x in [150.0, 350.0] { click(&mut st, x, y as f32); } } assert!(!settled(&st), "too low for the texts: no buttons"); high.set(300.0);
         let mut st = new(); click(&mut st, 5.0, 295.0); desk(&st).lock().unwrap().read(&k, Read::No("Too big".into())); click(&mut st, 300.0, 24.0); assert!(st.project.contains("c"), "nothing to pick: the lists stay");
+    }
+    #[test]
+    fn what_was_picked_goes_with_a_new_chat_id() {
+        let mut st = CodeUi::default(); st.pick.insert("a".into(), "C:\\demo\\a.rs".into()); st.project.insert("a".into()); st.listed.insert("a".into());
+        st.renamed("a", "b"); st.renamed("b", "c");
+        assert_eq!((st.pick.len(), st.pick["c"].as_str(), st.ids["c"].as_str()), (1, "C:\\demo\\a.rs", "a")); assert_eq!((&st.project, &st.listed), (&["c".to_string()].into(), &["c".to_string()].into()));
+        st.pick.insert("d".into(), "C:\\demo\\d.rs".into()); st.renamed("c", "d"); assert_eq!((st.pick.len(), st.pick["d"].as_str()), (1, "C:\\demo\\d.rs"), "picked under the new id already");
+    }
+    /// Public mode: every chat's file has a text, also when another chat of the same project was open before it, and stays when that one is shown again.
+    #[test]
+    fn public_chats_of_one_project_all_have_their_text() {
+        let (mut d, _) = crate::home_demo::demo_by_name("home").unwrap(); public_code(&mut d);
+        let mut desk = Desk::default(); let mut later = 0;
+        for _ in 0..2 { for s in &d.sessions {
+            let files: Vec<_> = crate::code::files(&d.code[&s.session_id]).into_iter().map(|f| FileSum { path: full_path(&f.path, &s.cwd), ..f }).collect();
+            if desk.trees.contains_key(&norm_path(&s.cwd)) && files.iter().any(|f| !desk.docs.contains_key(&norm_path(&f.path))) { later += 1; }
+            fake_fill(&mut desk, "public", &s.cwd, &files);
+            for f in &files { assert!(desk.docs[&norm_path(&f.path)].ed.is_some(), "{}", f.path); }
+        } }
+        assert!(later > 0, "no second chat with a file of its own: the demo shows nothing here");
     }
     #[test]
     fn a_file_picked_before_the_folder_was_known() {

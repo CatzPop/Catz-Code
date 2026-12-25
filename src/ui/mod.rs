@@ -330,6 +330,8 @@ pub struct Ui {
     drag: Option<dock::Drag>,
     /// The tab each chat pane shows in place of its feed (slot -> tab; no entry = the chat itself). Memory only.
     chat_tab: HashMap<usize, crate::home_layout::Tab>,
+    /// The new chat ids (`Backend::phone_remap`) the panes have taken over: old -> new (`follow_ids`).
+    followed: HashMap<String, String>,
     /// Since when the dock differs from the saved one (ui-prefs is written once it has been still for a moment).
     panes_dirty: Option<Instant>,
 }
@@ -538,7 +540,7 @@ impl Ui {
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
-        Ui { b, docked_prev: 0, home_page: false, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
+        Ui { b, docked_prev: 0, followed: HashMap::new(), home_page: false, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, confirm_close: None, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
@@ -587,8 +589,39 @@ impl Ui {
     /// The backend builds a feed for each chat a pane shows.
     fn sync_feeds(&self) { self.b.select(self.panes.views.iter().filter_map(|v| if let Sel::Session(id) = v { Some(id.clone()) } else { None }).collect()); }
 
+    /// The chats Claude gave a new id that the panes don't follow yet: old id -> the newest one.
+    fn new_ids(&self) -> HashMap<String, String> {
+        let all = self.b.phone_remap.lock().unwrap();
+        let new: HashMap<&String, &String> = all.iter().filter(|(old, id)| self.followed.get(*old) != Some(*id)).collect();
+        new.iter().map(|(old, id)| { let mut id = *id; for _ in 0..new.len() { match new.get(id) { Some(n) => id = n, None => break } } ((*old).clone(), id.clone()) }).collect()
+    }
+    /// A chat's new id, taken over by all that shows the chat, in one go and once: whoever opens the old chat again gets the old one. Not before the
+    /// snapshot has the new id: until then its pane would say the chat is gone, and an editor that isn't drawn loses the keyboard.
+    fn follow_ids(&mut self) {
+        let new = self.new_ids();
+        if new.is_empty() { return; }
+        let snap = self.b.snapshot.read().unwrap().clone();
+        let all = self.b.phone_remap.lock().unwrap().clone();
+        let mut order: Vec<_> = new.iter().filter(|(old, id)| old != id && snap.sessions.iter().any(|s| s.session_id == **id)).collect();
+        order.sort_by_key(|(old, _)| all.values().any(|id| id == *old)); // (of two renames in a row the first one's chat is the one on screen)
+        for (old, id) in order {
+            self.home.state().code.renamed(old, id);
+            if self.home.state().sel_chat.as_ref() == Some(old) { self.home.state().sel_chat = Some(id.clone()); }
+            for i in self.panes.open() {
+                let v = match &self.panes.views[i] { Sel::Session(x) if x == old => Sel::Session(id.clone()), Sel::Tab(x, t) if x == old => Sel::Tab(id.clone(), *t), _ => continue };
+                // Not `set_pane`: nobody clicked, so the Home page, the tab in front and the keyboard stay as they are.
+                let composer = self.focus_composer || (self.text_focus_prev && self.panes.last == i && matches!(v, Sel::Session(_)) && !self.chat_tab.contains_key(&i));
+                self.edit_panes(|p| { if let Some(o) = p.find(&v) { p.set(o, Sel::None); } p.views[i] = v; });
+                self.focus_composer = composer;
+            }
+        }
+        self.followed.retain(|old, _| all.contains_key(old));
+        for (old, id) in &new { if let Some(n) = all.get(old).filter(|_| snap.sessions.iter().any(|s| s.session_id == *id)) { self.followed.insert(old.clone(), n.clone()); } }
+    }
+
     /// Runs every repaint, even while the window is hidden (from App::logic): picks up what the backend handed back.
     pub fn poll(&mut self) {
+        self.follow_ids();
         self.attention = attention(&self.b.snapshot.read().unwrap());
         for (key, text, mut images) in self.b.take_failed_sends() {
             // Never lose typed text or attached images: put them back, before anything added since.
@@ -600,9 +633,10 @@ impl Ui {
         }
         if let Some(id) = self.b.take_select() {
             if self.starting { self.new_dirs.clear(); }
-            // A chat whose id was remapped stays in its pane; anything else opens by the usual rules.
-            let remap = self.b.phone_remap.lock().unwrap().clone();
-            match self.panes.open().into_iter().find(|&i| matches!(&self.panes.views[i], Sel::Session(old) if remap.get(old) == Some(&id))) { Some(i) => self.edit_panes(|p| p.set(i, Sel::Session(id))) /* not `set_pane`: nobody clicked, so the Home page stays */, None => self.select(Sel::Session(id)) }
+            // A chat whose id was remapped stays in its pane (`follow_ids`, now or once the snapshot has it); anything else opens by the usual rules.
+            let new = self.new_ids();
+            let followed = |v: &str| v == id && self.followed.values().any(|n| *n == id);
+            if !self.panes.open().into_iter().any(|i| matches!(&self.panes.views[i], Sel::Session(v) if new.get(v) == Some(&id) || followed(v))) { self.select(Sel::Session(id)); }
         }
         while let Ok((target, picked)) = self.dir_rx.try_recv() {
             let add = |list: &mut Vec<String>, cwd: &str| for d in &picked { if !same_dir(d, cwd) && !list.iter().any(|x| same_dir(x, d)) { list.push(d.clone()); } };
@@ -1215,6 +1249,72 @@ pub(crate) fn own_home() -> Option<std::path::PathBuf> { let h = std::path::Path
 #[cfg(test)]
 mod tests {
     use crate::home_layout::{SCALE_MAX, SCALE_MIN};
+    /// The whole window, headless, while Claude gives the chats in it new ids.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_chat_id_keeps_the_picked_file() { super::in_a_home_of_its_own("ui::tests::new_ids_in_a_home_of_their_own"); }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by a_new_chat_id_keeps_the_picked_file, with a home of its own"]
+    fn new_ids_in_a_home_of_their_own() {
+        use super::*;
+        use crate::home_layout::Tab;
+        let Some(home) = own_home() else { return };
+        crate::backend::PASSIVE.store(true, SeqCst);
+        let dir = home.join("demo"); std::fs::create_dir_all(&dir).unwrap();
+        for f in ["mine-false.rs", "claude-false.rs", "mine-true.rs", "claude-true.rs"] { std::fs::write(dir.join(f), "one\n").unwrap(); }
+        let cwd = dir.to_string_lossy().into_owned();
+        let ctx = egui::Context::default(); let mut fonts = egui::FontDefinitions::default(); let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
+        let b = Backend::new(Arc::new(|| {}));
+        let mut app = Ui::new(b.clone());
+        // What the backend found: these chats, in which Claude edited `claude`.
+        let demo = crate::home_demo::demo_by_name("home").unwrap().0;
+        let found = |ids: &[&str], claude: &str| { let mut s = Snapshot { projects: demo.projects[..1].to_vec(), ..Default::default() }; s.projects[0].path = cwd.clone();
+            s.sessions = ids.iter().map(|id| SessionView { session_id: id.to_string(), cwd: cwd.clone(), live: true, level: Level::Busy, ..demo.sessions[0].clone() }).collect();
+            s.code = Arc::new(ids.iter().map(|id| (id.to_string(), Arc::new(vec![crate::code::Edit { tool: "Edit".into(), path: dir.join(claude).to_string_lossy().into_owned(), ..Default::default() }]))).collect()); Arc::new(s) };
+        // (The backend's own threads look for chats, too, and find none here: each frame gets its snapshot anew.)
+        let frame = |app: &mut Ui, s: &Arc<Snapshot>, events: Vec<egui::Event>| {
+            let put = || *b.snapshot.write().unwrap() = s.clone();
+            put(); app.poll();
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400.0, 800.0))), events, ..Default::default() };
+            let mut o = ctx.clone().run_ui(input, |ui| { put(); app.draw(ui); }); o.textures_delta.clear();
+        };
+        let key = |f: &str| norm_path(&dir.join(f).to_string_lossy());
+        let text = |app: &mut Ui, f: &str| app.home.state().code.text_of(&key(f));
+        let kind = |s: &str| vec![egui::Event::Text(s.into())];
+        for tab in [false, true] {
+            let (a, c, d) = (format!("a{tab}"), format!("c{tab}"), format!("d{tab}"));
+            let view = |id: &str| if tab { Sel::Tab(id.into(), Tab::Code) } else { Sel::Session(id.into()) };
+            let (mine, claude) = (format!("mine-{tab}.rs"), format!("claude-{tab}.rs"));
+            let s = found(&[&a], &claude);
+            app.select(view(&a)); if !tab { app.show_chat_tab(Tab::Code); }
+            app.home.state().code.pick_file(&a, &dir.join(&mine).to_string_lossy());
+            let from = Instant::now(); while text(&mut app, &mine).is_none() { assert!(from.elapsed() < Duration::from_secs(5)); frame(&mut app, &s, vec![]); std::thread::sleep(Duration::from_millis(10)); }
+            let was = text(&mut app, &mine).unwrap();
+            // A click into the text: the first spot from the right that takes the keyboard.
+            for x in (400..1300).rev().step_by(50) {
+                let (pos, on) = (egui::pos2(x as f32, 400.0), |pressed| egui::Event::PointerButton { pos: egui::pos2(x as f32, 400.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+                frame(&mut app, &s, vec![egui::Event::PointerMoved(pos)]); frame(&mut app, &s, vec![on(true)]); frame(&mut app, &s, vec![on(false)]);
+                if editor::focused(&ctx) { break; }
+            }
+            assert!(editor::focused(&ctx)); frame(&mut app, &s, kind("x")); assert_ne!(text(&mut app, &mine).unwrap(), was);
+            app.focus_composer = false;
+            // The new id is known before the snapshot has it, and its "show it" is there first; then it comes; then a second one, two at once.
+            let wants = |app: &Ui, id: &str| assert!(app.panes.open().iter().any(|&i| app.panes.views[i] == view(id)) && app.panes.open().len() == 1, "{id}: {:?}", app.panes.views);
+            b.phone_remap.lock().unwrap().insert(a.clone(), format!("b{tab}")); frame(&mut app, &s, kind("y")); wants(&app, &a);
+            b.phone_remap.lock().unwrap().insert(format!("b{tab}"), c.clone());
+            let s = found(&[&c, &a], &claude); for t in ["z", "!"] { frame(&mut app, &s, kind(t)); wants(&app, &c); assert!(editor::focused(&ctx), "{t}"); }
+            b.phone_remap.lock().unwrap().insert(c.clone(), d.clone());
+            let s = found(&[&d, &a], &claude); for t in ["1", "2"] { frame(&mut app, &s, kind(t)); wants(&app, &d); }
+            let now = text(&mut app, &mine).unwrap(); assert!(now.contains("xyz!12"), "{now:?}");
+            assert_eq!(text(&mut app, &claude), None, "the tab never went to Claude's file"); assert!(!app.focus_composer);
+            // The old chat is still in the list: opened again it is itself, with nothing picked.
+            app.select(view(&a)); frame(&mut app, &s, vec![]); frame(&mut app, &s, vec![]); assert!(app.panes.find(&view(&a)).is_some());
+            for i in app.panes.open() { app.set_pane(i, Sel::None); }
+        }
+        println!("whole way: ok");
+    }
     #[test]
     fn the_bars_buttons_never_need_more_than_the_room() {
         use super::{bar_fit, Fit::{self, *}};
