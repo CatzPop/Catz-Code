@@ -46,7 +46,9 @@ const POLL: Duration = Duration::from_millis(15);
 const SETTLE: Duration = Duration::from_millis(80);
 /// How long the shell gets to start a silent program after it read the line: Git Bash loses a Ctrl+C that comes in between.
 const STARTING: Duration = Duration::from_millis(500);
-/// The most `interrupt` waits for the shell to take in the typed line and start the command, and the next command for the shell's answer to a Ctrl+C.
+/// The most `interrupt` waits for the shell to take in the typed line: a PC that stalls can need seconds for it.
+const ECHO_WAIT: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 10 });
+/// The most `interrupt` waits for the command to start after that, and the next command for the shell's answer to a Ctrl+C.
 const CTRL_C_WAIT: Duration = Duration::from_secs(3);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -249,6 +251,9 @@ fn looks_like_prompt(shell: Shell, left: &str) -> bool {
     }
 }
 
+/// Is `left` (the row up to the cursor) the prompt that stood there before (`prompt`), or one that reads like it?
+fn is_prompt(shell: Shell, left: &str, prompt: &str) -> bool { let l = left.trim_end(); !l.is_empty() && (l == prompt.trim_end() || looks_like_prompt(shell, l)) }
+
 fn new_nonce() -> String {
     use std::hash::{BuildHasher, Hasher};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -360,6 +365,10 @@ struct Pending {
     checked_seq: AtomicU64,
     /// The complete echo was on the screen once (the command may have cleared it since).
     echoed: AtomicBool,
+    /// The row left of the cursor when the command was typed.
+    prompt: String,
+    /// When a Ctrl+C went out although the echo was not complete: the terminal threw the rest of the typed line away, so its end never shows.
+    wiped: Mutex<Option<Instant>>,
 }
 
 struct View { lines: Vec<String>, echo_end: Option<usize>, cursor_line: usize, left: String, cursor_col: usize, cut: bool }
@@ -380,6 +389,10 @@ impl Pending {
         for l in logical(&g.rows) {
             if let Some((_, code)) = find_marker(&l.text, &self.nonce) { return Some(Ended::Marker(code)); }
             if l.text.contains(&self.tail) { self.echoed.store(true, Ordering::Relaxed); }
+        }
+        if let Some(at) = lock(&self.wiped).filter(|_| !self.echoed.load(Ordering::Relaxed)) {
+            let quiet = self.watch.quiet_for();
+            if quiet >= PROMPT_QUIET && (quiet < at.elapsed() || at.elapsed() >= CTRL_C_WAIT) && is_prompt(self.shell, &g.left, &self.prompt) { return Some(Ended::PromptBack); }
         }
         let seq = self.watch.seq.load(Ordering::Relaxed);
         if self.watch.quiet_for() >= PROMPT_QUIET && self.checked_seq.swap(seq, Ordering::Relaxed) != seq && self.prompt_back() { return Some(Ended::PromptBack); }
@@ -424,6 +437,7 @@ impl Pending {
                 };
                 Outcome::Finished { output, exit: Some(code), cut }
             }
+            Ended::PromptBack if v.echo_end.is_none() && !self.echoed.load(Ordering::Relaxed) => Outcome::Finished { output: String::new(), exit: None, cut: false }, // wiped before it ran
             Ended::PromptBack => {
                 let (output, cut) = build_output(&v.lines, start, v.cursor_line, None, v.cut);
                 Outcome::Finished { output, exit: None, cut }
@@ -469,12 +483,13 @@ impl Exec {
     }
 
     /// Ctrl+C. If a command was running, wait up to `wait` for it to end and say how it went (`Running` = it did not stop); None = nothing was running.
-    /// A command typed a moment ago is first left to start (up to `CTRL_C_WAIT` more).
+    /// A command typed a moment ago is first left to start (up to `ECHO_WAIT` more).
     pub fn interrupt(&self, wait: Duration) -> Option<Outcome> {
         let p = lock(&self.state).clone();
         if let Some(p) = &p {
             let t = Instant::now();
-            while self.session.alive() && !p.started() && t.elapsed() < CTRL_C_WAIT { std::thread::sleep(POLL); }
+            while self.session.alive() && !p.started() && t.elapsed() < if p.echoed.load(Ordering::Relaxed) { CTRL_C_WAIT } else { ECHO_WAIT } { std::thread::sleep(POLL); }
+            if !p.echoed.load(Ordering::Relaxed) { *lock(&p.wiped) = Some(Instant::now()); }
         }
         *lock(&self.ctrl_c) = Some(Instant::now());
         self.session.send(b"\x03");
@@ -490,9 +505,7 @@ impl Exec {
     /// Does the cursor's row read like the prompt the last command was typed at?
     fn at_prompt(&self) -> bool {
         let (_tap, watch) = self.session.tap(|state, cols, rows| (Arc::new(|_: &[u8]| {}) as super::TapFn, Watch::new(cols, rows, state)));
-        let left = watch.left();
-        let (left, prompt) = (left.trim_end(), lock(&self.prompt));
-        !left.is_empty() && (left == prompt.trim_end() || looks_like_prompt(self.shell, left))
+        is_prompt(self.shell, &watch.left(), &lock(&self.prompt))
     }
 
     fn ensure_ready(&self) -> Result<(), ExecError> {
@@ -522,8 +535,9 @@ impl Exec {
                 (Arc::new(move |b: &[u8]| w2.feed(b)) as super::TapFn, watch)
             });
             let baseline = watch.cursor_row();
-            *lock(&self.prompt) = watch.left();
-            let p = Arc::new(Pending { watch, _tap: tap, shell: self.shell, nonce, tail: w.tail.clone(), echo_lines: w.lines.len(), first: w.first.clone(), baseline, checked_seq: AtomicU64::new(u64::MAX), echoed: AtomicBool::new(false) });
+            let prompt = watch.left();
+            *lock(&self.prompt) = prompt.clone();
+            let p = Arc::new(Pending { watch, _tap: tap, shell: self.shell, nonce, tail: w.tail.clone(), echo_lines: w.lines.len(), first: w.first.clone(), baseline, checked_seq: AtomicU64::new(u64::MAX), echoed: AtomicBool::new(false), prompt, wiped: Mutex::new(None) });
             *st = Some(p.clone());
             self.session.send(&w.bytes);
             p
@@ -751,6 +765,16 @@ mod tests {
         x.interrupt(Duration::ZERO);
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert_eq!(*lock(&f.typed), b"\x03");
+    }
+
+    #[test]
+    fn a_line_the_ctrl_c_wiped_does_not_stay_busy() {
+        let x = Exec::new(Session::fake(PROMPT.as_bytes(), 100, 30), Shell::Bash); // a shell that never gets to read the line
+        x.ready.store(true, Ordering::SeqCst);
+        assert!(matches!(x.run("sleep 30", Duration::from_millis(50)), Ok(Outcome::Running { .. })));
+        assert!(x.busy(), "no Ctrl+C yet: it may still be read");
+        assert_eq!(x.interrupt(T), Some(Outcome::Finished { output: String::new(), exit: None, cut: false }));
+        assert!(!x.busy());
     }
 
     #[test]
