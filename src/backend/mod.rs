@@ -404,7 +404,7 @@ impl<T> std::ops::DerefMut for BoardGuard<'_, T> { fn deref_mut(&mut self) -> &m
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stuck { /** the state thread: no board is looked at */ Look, /** the job worker: no chat starts, no check's result counts */ Job }
 
-/// `merging` = the job is a finished step's merge, `git` = the Git pane commits, merges or pulls. Git ends with the app, so a restart would leave
+/// `merging` = the job is a finished step's merge, `git` = the Git pane commits, merges, pulls or pushes. Git ends with the app, so a restart would leave
 /// either half-done: a slow hook of the repo takes minutes and is no hang.
 fn stuck_words(what: Stuck, mins: u32, merging: bool, git: bool) -> String {
     let why = match what {
@@ -412,7 +412,8 @@ fn stuck_words(what: Stuck, mins: u32, merging: bool, git: bool) -> String {
         Stuck::Job if merging => "git is still merging a finished step's branch (a git hook may be running), and all else waits for it, also messages you send",
         Stuck::Job => "one job (a chat's start or a check's result) isn't finished, and the next ones wait for it, also messages you send",
     };
-    let then = if merging || git { "Don't restart the dashboard while git is at work: that would cut it off halfway." } else { "If it stays like this, restart the dashboard from the tray." };
+    let then = if merging && what == Stuck::Job { "Don't restart the dashboard while git is at work: that would cut it off halfway. If the hook itself hangs, end the hook in the Task Manager, not git: the board then goes on." }
+        else if merging || git { "Don't restart the dashboard while git is at work: that would cut it off halfway." } else { "If it stays like this, restart the dashboard from the tray." };
     format!("The boards have stood still for {mins} min: {why}. Running chats go on. {then}")
 }
 
@@ -961,7 +962,7 @@ impl Backend {
     /// The boards have stood still for some minutes: why, in words, for the board and the phone.
     pub fn stuck_note(&self) -> Option<String> {
         let (what, mins) = (*self.stuck.lock().unwrap())?;
-        Some(stuck_words(what, mins, self.merging.load(Ordering::Relaxed), self.git_busy.lock().unwrap().values().any(|g| ["Committing…", "Merging…", "Pulling…"].contains(&g.0))))
+        Some(stuck_words(what, mins, self.merging.load(Ordering::Relaxed), self.git_busy.lock().unwrap().values().any(|g| ["Committing…", "Merging…", "Pulling…", "Pushing…"].contains(&g.0))))
     }
     /// `--demo board-stuck` / `board-stuck-git`, and `CATZ_DEMO_STUCK` for the phone page: the note with nothing wrong.
     pub fn demo_stuck(&self, git: bool) { self.merging.store(git, Ordering::Relaxed); *self.stuck.lock().unwrap() = Some((if git { Stuck::Job } else { Stuck::Look }, 4)); }

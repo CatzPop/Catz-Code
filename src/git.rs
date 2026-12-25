@@ -1068,7 +1068,9 @@ pub fn draft_material(dir: &str, paths: &[String], files: &[String], max_chars: 
 }
 
 /// Push the current branch to the branch it tracks. Never forces.
-pub fn push(dir: &str) -> Result<(), String> { let mut c = git(dir, false); c.arg("push"); run(c, NO_LIMIT).map(|_| ()) }
+/// It waits for a `pre-push` as long as that takes (`NO_LIMIT`), but a server that stopped answering ends it: git gives up on a transfer that has stood
+/// still for 10 minutes. (The hook's time isn't in that. Over ssh only the system's own limits end it.)
+pub fn push(dir: &str) -> Result<(), String> { let mut c = git(dir, false); c.args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=600", "push"]); run(c, NO_LIMIT).map(|_| ()) }
 
 /// Fetch, then move the branch forward to the remote's. Fails (changing nothing) when the two have diverged.
 pub fn pull(dir: &str) -> Result<(), String> {
@@ -1234,8 +1236,7 @@ pub fn merge_branch(dir: &str, from: &str, into: &str, current: &str, push_after
     let conflict = |e: &str| format!("Merging {from} into {into} has conflicts, so it was undone; merge it by hand or ask a chat. {}", e.lines().next().unwrap_or(""));
     let tail = |work: &str| -> String {
         if !push_after { return format!("Merged {from} into {into}"); }
-        let mut p = git(work, false); p.arg("push");
-        match run(p, NO_LIMIT) { Ok(_) => format!("Merged {from} into {into} and pushed it"), Err(e) => format!("Merged {from} into {into}, but the push failed: {}", e.lines().next().unwrap_or("")) }
+        match push(work) { Ok(_) => format!("Merged {from} into {into} and pushed it"), Err(e) => format!("Merged {from} into {into}, but the push failed: {}", e.lines().next().unwrap_or("")) }
     };
     if into == current {
         return merge_here(dir, from, conflict).map(|_| tail(dir));
