@@ -152,8 +152,13 @@ pub(super) fn step_dir(project: &str, step: &crate::board::Step) -> Result<Strin
 /// Where step `id`'s check runs and its fixes go: the worktree of a `Worktree: yes` step that has one, else the project folder.
 /// `board` = what `step_board` says. `Err` = another folder is in the worktree's place (`worktree::own`): nothing runs there, nor in the project instead.
 pub(super) fn step_run_dir(project: &str, board: &Result<Option<crate::board::Board>, String>, id: u32) -> Result<String, String> { step_dir_by(project, board, id, crate::worktree::own) }
-/// `step_run_dir` for a message to the step's chat (a fix, "Retry"): a worktree that is gone is made again when its branch isn't merged.
-fn step_chat_dir(project: &str, board: &Result<Option<crate::board::Board>, String>, id: u32) -> Result<String, String> { step_dir_by(project, board, id, crate::worktree::own_again) }
+/// `step_run_dir` for a message to the step's chat (a fix, "Retry"): a worktree that is gone is made again when its branch isn't merged. Not for a chat
+/// that ran outside it (`cwd`; None = a new chat, or not known): a "Resolve" chat that was started without one (`resolve_dir`) has its session in the project folder.
+fn step_chat_dir(project: &str, board: &Result<Option<crate::board::Board>, String>, id: u32, cwd: Option<&str>) -> Result<String, String> {
+    let at = std::path::Path::new(project);
+    if cwd.is_some_and(|c| crate::worktree::project_of(std::path::Path::new(c), id).is_none()) && !crate::worktree::dir(at, id).exists() { return Ok(project.to_string()); }
+    step_dir_by(project, board, id, crate::worktree::own_again)
+}
 fn step_dir_by(project: &str, board: &Result<Option<crate::board::Board>, String>, id: u32, find: fn(&std::path::Path, u32) -> Result<Option<PathBuf>, String>) -> Result<String, String> {
     // (No telling: a worktree that is there was made for the step.)
     let own = match board { Ok(b) => b.as_ref().and_then(|b| b.step(id)).is_some_and(|s| s.worktree), Err(_) => true };
@@ -212,7 +217,9 @@ fn carry_on_text(board: &crate::board::Board, step: &crate::board::Step) -> Stri
 fn resolve_text(board: &crate::board::Board, step: &crate::board::Step, project: &str, in_wt: bool) -> String {
     let rel = crate::board::REL_PATH;
     let finish = if step.worktree && !in_wt { format!("When the step is truly done, change its heading in {rel} to {}.", heading_text(board, step.id, 'x')) } else { done_clause(board, step.id) };
-    let main = if in_wt { format!("\n\nThe main project folder is {project}; its board file ({rel}) is there, not here.") } else { String::new() };
+    let main = if in_wt { format!("\n\nThe main project folder is {project}; its board file ({rel}) is there, not here.") }
+        else if step.worktree { format!("\n\nThis step had a git worktree of its own, which isn't there. If its branch {0} still exists and isn't merged, the step's work is on it, and the step's check is refused while that is so: merge {0} here before you change the heading, or, when the work here replaces it, rename it (`git branch -m {0} old/{0}`).", crate::worktree::branch_name(step.id)) }
+        else { String::new() };
     format!("Resolve board step {}: {}\n\n{}\n\n---\nThis step of the project board ({rel}) is stuck or half done, and another chat may still be working on it. \
         Your job is to get it resolved: look at the repo (git status, git log, the files this step names) and check what is really finished. \
         If another chat is editing the same files right now, don't undo its work: finish only what is missing. Complete what is left and verify it. {} {}{main}",
@@ -1232,6 +1239,9 @@ impl Backend {
         step_run_dir(project, &self.board_of(project, id), id).is_ok_and(|dir| new_work(&log, since, &dir, &sid, &mut repos))
     }
 
+    /// The folder a listed chat runs in.
+    fn chat_folder(&self, sid: &str) -> Option<String> { self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == sid).map(|s| s.cwd.clone()) }
+
     /// `step_board` with the snapshot's copy.
     fn board_of(&self, project: &str, id: u32) -> Result<Option<crate::board::Board>, String> {
         let copy = self.snapshot.read().unwrap().boards.get(project).cloned();
@@ -1401,7 +1411,7 @@ impl Backend {
         use crate::{board::Status, gate::Action as A};
         let board = match gate_board(project, id) { Ok(Some(b)) => b, Ok(None) => return None, Err(e) => return Some((merged, e)) };
         let step = board.step(id)?;
-        let chat_dir = || step_chat_dir(project, &Ok(Some(board.clone())), id);
+        let chat_dir = |sid: Option<&str>| step_chat_dir(project, &Ok(Some(board.clone())), id, sid.and_then(|s| self.chat_folder(s)).as_deref());
         // The plan limit holds every new start and every message the gate would send: the step waits for the user instead.
         if matches!(action, A::Fix { .. } | A::Ask { .. } | A::Resume | A::Retry { .. }) && self.board_pause_now().is_some() {
             // (A doubt that was never sent isn't used up: "Re-run check" asks the chat then.)
@@ -1470,7 +1480,7 @@ impl Backend {
                 // out: a chat seen working on a step that still reads [x] counts as a follow-up, which the reviewer doesn't read.
                 if step.status != Status::Working { if let Err(e) = crate::board::set_status(project, id, Status::Working) { return Some((merged, e)); } }
                 let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
-                match session.map(|sid| chat_dir().and_then(|d| self.chat_send_now(Some(&sid), &prompt, &[], Some(&d), None, None, vec![], None, false))) {
+                match session.map(|sid| chat_dir(Some(&sid)).and_then(|d| self.chat_send_now(Some(&sid), &prompt, &[], Some(&d), None, None, vec![], None, false))) {
                     None => self.board_gate_pause(project, &board, id, "its chat isn't listed any more, so there is nobody to send the fix to"),
                     Some(Err(e)) => self.board_gate_pause(project, &board, id, &format!("the fix could not be sent: {e}")),
                     Some(Ok(_)) => {}
@@ -1479,7 +1489,7 @@ impl Backend {
             // An API error ended its turn: the same chat goes on, with what "Retry" on the board would send it.
             A::Resume => {
                 let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
-                match session.map(|sid| chat_dir().and_then(|d| self.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&d), None, None, vec![], None, false))) {
+                match session.map(|sid| chat_dir(Some(&sid)).and_then(|d| self.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&d), None, None, vec![], None, false))) {
                     None => self.board_gate_pause(project, &board, id, "its chat stopped on an API error and isn't listed any more, so there is nobody to tell to carry on"),
                     Some(Err(e)) => self.board_gate_pause(project, &board, id, &format!("its chat stopped on an API error and could not be told to carry on: {e}")),
                     Some(Ok(_)) => {}
@@ -1498,7 +1508,7 @@ impl Backend {
                     Some((cmd, Some(r))) if !r.passed() => format!("An earlier attempt at this step did not pass its check `{cmd}`. Start from what is in the repo (git status, git diff) and don't redo finished work. Last check output:\n```\n{}\n```{}", r.tail, self.loose_note(project, id)),
                     _ => "An earlier attempt at this step stopped early. Start from what is in the repo (git status, git diff) and don't redo finished work.".to_string(),
                 };
-                if let Err(e) = chat_dir().and_then(|_| self.board_start_now_e(project, &board, step, mode, model.or(auto_model), false, Some(effort), Some(&extra))) {
+                if let Err(e) = chat_dir(None).and_then(|_| self.board_start_now_e(project, &board, step, mode, model.or(auto_model), false, Some(effort), Some(&extra))) {
                     let stop = self.board_mem.lock().unwrap().get_mut(project).and_then(|m| m.retry_failed(id, &e));
                     match stop { Some(why) => self.board_gate_pause(project, &board, id, &why), None => return Some((merged, format!("the retry could not be started: {}", clip(&e, 400)))) }
                 }
@@ -1767,10 +1777,10 @@ impl Backend {
         self.job(move |b| {
             // (It only reads the step: a limit continue is sent once, so a locked file must not lose it.)
             let seen = b.board_of(&project, id);
-            let dir = step_chat_dir(&project, &seen, id);
+            let session = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
+            let dir = step_chat_dir(&project, &seen, id, session.as_deref().and_then(|s| b.chat_folder(s)).as_deref());
             let board = match seen { Ok(Some(bd)) => bd, Ok(None) => { b.toast(format!("Step {} isn't on the board any more", sref(id)), true); return } Err(e) => { b.toast(e, true); return } };
             let Some(step) = board.step(id) else { return };
-            let session = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
             match session {
                 Some(sid) => {
                     match dir.and_then(|d| b.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&d), None, None, vec![], None, false)) {
@@ -2678,6 +2688,11 @@ mod tests {
         chat_meta_set("typed-2", json!({ "boardStep": 1 }));
         let e = typed("typed-2", &tree); assert!(e.contains("git worktree add"), "{e}");
         assert_eq!(resolve_dir(&lost, gate_board(&lost, 1).unwrap().unwrap().step(1).unwrap()), Ok((lost.clone(), false)), "a resolve chat looks from the project folder");
+        let seen = Ok(gate_board(&lost, 1).unwrap());
+        assert_eq!(step_chat_dir(&lost, &seen, 1, Some(&lost)), Ok(lost.clone()), "that chat goes on where its session is"); assert!(!tree.exists());
+        // (As that chat is told: with the branch out of the way the check runs in the project folder again.)
+        crate::git::by_hand(lp, &["branch", "-m", "board/1", "old/board/1"]); assert_eq!(step_run_dir(&lost, &seen, 1), Ok(lost.clone()));
+        crate::git::by_hand(lp, &["branch", "-m", "old/board/1", "board/1"]); assert!(step_run_dir(&lost, &seen, 1).is_err());
         b.board_retry(&lost, 1, None, None);
         until("the worktree is back", &|| tree.join("work.txt").exists() && crate::worktree::own(lp, 1) == Ok(Some(tree.clone())));
 
@@ -2817,7 +2832,7 @@ mod tests {
         let t = resolve_text(&b, b.step(7002).unwrap(), "C:/demo", true);
         assert!(t.contains("This folder is a git worktree") && t.ends_with("The main project folder is C:/demo; its board file (BOARD.md) is there, not here."), "{t}");
         let t = resolve_text(&b, b.step(7002).unwrap(), "C:/demo", false);
-        assert!(!t.contains("This folder is a git worktree") && t.contains("change its heading in BOARD.md to `## [x] 2.`"), "its worktree is gone: {t}");
+        assert!(!t.contains("This folder is a git worktree") && t.contains("change its heading in BOARD.md to `## [x] 2.`") && t.contains("merge board/7002 here before you change the heading"), "its worktree is gone: {t}");
         let p = plan_text("Quick replies", true);
         assert!(p.contains("add the plan as a new `# Feature` after them, its steps numbered from 1") && !p.contains("highest step number"), "{p}");
         assert!(plan_text("Quick replies", false).ends_with("Create BOARD.md."));
