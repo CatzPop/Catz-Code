@@ -598,7 +598,7 @@ impl Tok {
     }
 }
 
-/// What a line begins inside of: `host` only in HTML and Markdown, `kind` 0 = code, 1 = block comment (`n` deep), 2 = the `n`-th of `multi`, 3 = a Rust raw string with `n` #, 4 / 5 = a Lua string / comment in brackets with `n` =.
+/// What a line begins inside of: `host` only in HTML and Markdown, `kind` 0 = code, 1 = block comment (`n` deep), 2 = the `n`-th of `multi`, 3 = a Rust raw string with `n` #, 4 / 5 = a Lua string / comment in brackets with `n` =, 6 = a string in the quote `n` that PHP interrupts (it ends with its line).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct St { host: u8, kind: u8, n: u8, /** What PHP interrupted: host, kind, n. */ back: (u8, u8, u8) }
 
@@ -662,7 +662,7 @@ fn lex(lang: &Lang, t: &str, st: St, out: &mut Toks) -> St {
     match lang.r.how {
         How::Html | How::Php => html(t, st, out),
         How::Md => markdown(t, st, out),
-        _ => { let (kind, n) = code(lang, t, 0, (st.kind, st.n), out); St { kind, n, ..St::default() } }
+        _ => { let (kind, n) = match code(lang, t, 0, (st.kind, st.n), out) { (6, _) => (0, 0), s => s }; St { kind, n, ..St::default() } }
     }
 }
 fn at(b: &[u8], i: usize, s: &str) -> bool { !s.is_empty() && b[i.min(b.len())..].starts_with(s.as_bytes()) }
@@ -702,6 +702,7 @@ fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8,
         1 => { let (e, deep) = block(0, st.1, &mut put); if deep > 0 { return (1, deep); } i = e; }
         2 => if let Some(m) = r.multi.get(st.1 as usize) { let (e, done) = string(0, m.1, m.2, &mut put); if !done { return st; } i = e; },
         3 => { let (e, done) = string(0, &raw_end(st.1), false, &mut put); if !done { return st; } i = e; }
+        6 => { let (e, done) = string(0, if st.1 == b'"' { "\"" } else { "'" }, true, &mut put); if !done { return st; } i = e; }
         4 | 5 => match long(0, st.1, &mut put, if st.0 == 4 { Tok::Str } else { Tok::Note }) { Some(e) => i = e, None => return st },
         _ => {}
     }
@@ -739,7 +740,7 @@ fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8,
             let q = if c == b'"' { "\"" } else { "'" };
             // A key in JSON: the string before a `:`.
             if r.how == How::Json { let mut e = i + 1; while e < n && b[e] != b'"' { e += if b[e] == b'\\' { 2 } else { 1 }; } if t.get(e + 1..).is_some_and(|x| x.trim_start().starts_with(':')) { put(e + 1, Tok::Name); i = e + 1; last = c; continue; } }
-            i = string(i + 1, q, !matches!(r.how, How::Yaml | How::Toml) || c == b'"', &mut put).0; last = c; continue;
+            let (e, done) = string(i + 1, q, !matches!(r.how, How::Yaml | How::Toml) || c == b'"', &mut put); if !done { return (6, c); } i = e; last = c; continue;
         }
         if r.how == How::Rust && c == b'\'' {
             // 'a' is a letter, 'a a lifetime.
@@ -793,9 +794,11 @@ fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8,
 fn html(t: &str, st: St, out: &mut Toks) -> St {
     let (b, n, mut st, mut i) = (t.as_bytes(), t.len(), st, 0);
     let find = |s: &str, from: usize| t[from..].find(s).map(|x| x + from);
+    let mut next = php_at(t, 0, n);
     while i < n {
         // PHP goes anywhere but into a comment, and what it interrupted goes on behind it.
-        let php = if st.host < 6 { php_at(t, i, n) } else { None };
+        if next.is_some_and(|p| p.0 < i) { next = php_at(t, i, n); }
+        let php = next.filter(|_| st.host < 6);
         let to = php.map_or(n, |p| p.0);
         if let Some((_, behind)) = php.filter(|p| p.0 == i) { push(out, behind, Tok::Word); i = behind; st = St { host: 7, back: (st.host, st.kind, st.n), ..St::default() }; continue; }
         match st.host {
@@ -836,6 +839,7 @@ fn html(t: &str, st: St, out: &mut Toks) -> St {
             }
         }
     }
+    if st.kind == 6 { (st.kind, st.n) = (0, 0); }
     st
 }
 
@@ -944,7 +948,7 @@ impl Editor {
     /// To the next hit (`back`: the one before); `from` = where to look from, else the selection.
     fn next(&mut self, back: bool, from: Option<Pos>) {
         let (a, b) = self.text.sel.span();
-        if let Some((a, b)) = self.text.find(&self.query(), from.unwrap_or(if back { a } else { b }), back) { self.text.select(a, b); self.reveal = Some(true); }
+        if let Some((a, b)) = self.text.find(&self.query(), self.text.clamp(from.unwrap_or(if back { a } else { b })), back) { self.text.select(a, b); self.reveal = Some(true); }
     }
     /// Count the hits, a part each frame. True = there is more to do.
     fn count(&mut self) -> bool {
@@ -1011,10 +1015,12 @@ impl Editor {
 }
 
 /// A scroll bar in `track`: moves `at` (0..=`max`; `page` of it is on screen). Gives back its thumb and how strongly to draw it.
-fn bar(ui: &egui::Ui, id: Id, track: Rect, axis: usize, at: &mut f64, max: f64, page: f64, touched: &mut bool) -> Option<(Rect, f32)> {
+fn bar(ui: &egui::Ui, id: Id, of: Id, track: Rect, axis: usize, at: &mut f64, max: f64, page: f64, touched: &mut bool) -> Option<(Rect, f32)> {
     let len = track.size()[axis];
     if max <= 0.0 || len < 40.0 { return None; }
     let r = ui.interact(track, id, Sense::click_and_drag());
+    // (A click beside a widget takes its keyboard away.)
+    if r.clicked() { ui.memory_mut(|m| m.request_focus(of)); }
     let long = (len as f64 * page / (page + max)).max(30.0) as f32;
     let place = |at: f64| track.min[axis] + (at / max) as f32 * (len - long);
     let held = r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
@@ -1047,7 +1053,7 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
     let max = limit(e);
     let tracks = [Rect::from_min_max(pos2(view.left(), area.bottom() - BAR), pos2(area.right() - BAR, area.bottom())), Rect::from_min_max(pos2(area.right() - BAR, area.top()), area.max)];
     let mut bars = [None; 2];
-    for a in 0..2 { bars[a] = bar(ui, id.with(("bar", a)), tracks[a], a, &mut e.scroll[a], max[a], page[a], &mut out.touched); }
+    for a in 0..2 { bars[a] = bar(ui, id.with(("bar", a)), id, tracks[a], a, &mut e.scroll[a], max[a], page[a], &mut out.touched); }
     let find_id = id.with("find-text");
     let find_rect = { let w = (area.width() - 2.0 * BAR).min(400.0); Rect::from_min_size(pos2(area.right() - BAR - 6.0 - w, area.top() + 6.0), vec2(w, 42.0)) };
     if e.find.open { ui.interact(find_rect, id.with("find"), Sense::click_and_drag()); }
@@ -1105,7 +1111,7 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
     } else { e.preedit.clear(); }
     if e.find.open && ctx.memory(|m| m.has_focus(find_id)) {
         let ctrl = egui::Modifiers::CTRL;
-        let (save, back, next, again) = ui.input_mut(|i| (i.consume_key(ctrl, Key::S), i.consume_key(egui::Modifiers::SHIFT, Key::F3), i.consume_key(egui::Modifiers::NONE, Key::F3), i.consume_key(ctrl, Key::F)));
+        let (save, back, next, again) = ui.input_mut(|i| if i.modifiers.alt { (false, false, false, false) } else { (i.consume_key(ctrl, Key::S), i.consume_key(egui::Modifiers::SHIFT, Key::F3), i.consume_key(egui::Modifiers::NONE, Key::F3), i.consume_key(ctrl, Key::F)) });
         if save && !ro { e.text.seal(); out.save = true; }
         if back || next { e.next(back, None); }
         e.find.grab |= again;
@@ -1245,6 +1251,7 @@ fn find_bar(ui: &mut egui::Ui, e: &mut Editor, id: Id, box_id: Id, rect: Rect, o
     let (enter, esc, shift) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape), i.modifiers.shift));
     let r = ui.add(egui::TextEdit::singleline(&mut e.find.q).id(box_id).font(FontId::monospace(13.0)).hint_text("Find").desired_width((rect.width() - 240.0).max(40.0)));
     if r.changed() { e.next(false, Some(e.find.from)); }
+    if r.clicked_elsewhere() && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| rect.contains(p)) { r.request_focus(); }
     let mut step = (r.lost_focus() && enter).then_some(shift);
     if step.is_some() { r.request_focus(); }
     let mut close = r.lost_focus() && esc;
@@ -1581,5 +1588,24 @@ mod tests {
         let raw: String = (0..200).map(|i| format!("line {i}\n")).collect();
         let mut r = Rig::new("a.rs", &raw); r.e.scroll[1] = 100.0 * ROW as f64 + 5.0; r.frame(vec![]);
         r.e.reload("a.rs", disk(&raw.replace("line 3\n", "line 3\nnew\nnew\n").replace("line 150\n", ""))); assert_eq!(r.e.scroll[1], 102.0 * ROW as f64 + 5.0);
+    }
+    /// What the review of the widget found.
+    #[test]
+    fn find_after_the_text_got_shorter() {
+        let mut r = Rig::new("a.rs", &"one\n".repeat(300)); let at = spot(&r, 20, 1.0); r.click(at); r.key(Key::F, CTRL); r.frame(vec![]); r.click(at); r.key(Key::A, CTRL); typed(&mut r, "é one");
+        let b = pos2(800.0 - 16.0 - 400.0 + 40.0, 27.0); r.click(b); typed(&mut r, "o"); assert_eq!(r.e.text.selected(), "o");
+    }
+    #[test]
+    fn bars_and_arrows_leave_the_keyboard() {
+        let mut r = Rig::new("a.rs", &"one\n".repeat(300)); let at = spot(&r, 2, 1.0); r.click(at); r.click(pos2(795.0, 400.0)); r.frame(vec![]); assert!(r.e.scroll[1] > 1000.0 && focused(&r.ctx));
+        r.key(Key::F, CTRL); typed(&mut r, "one"); r.frame(vec![]);
+        for x in 0..28 { r.click(pos2(640.0 + x as f32 * 4.0, 27.0)); r.frame(vec![]); assert!(r.ctx.text_edit_focused(), "{x}"); }
+        r.key(Key::S, egui::Modifiers { alt: true, ..CTRL }); assert!(!r.out.save, "AltGr+S is a letter in the box too");
+    }
+    #[test]
+    fn php_in_a_quoted_string_and_long_lines() {
+        let v = toks("a.php", "<script>var a = '<?= $x ?>'; let b = 1;</script>"); assert!(v.iter().any(|x| x.0 == "let" && x.1 == Tok::Word), "{v:?}");
+        let v = toks("a.js", "a = 'x\nlet b"); assert!(v.iter().any(|x| x.0 == "let" && x.1 == Tok::Word), "an open quote ends with its line: {v:?}");
+        let (l, mut out) = ("<b> ".repeat(4900), vec![]); let s = std::time::Instant::now(); for _ in 0..20 { lex(lang_of("a.html").unwrap(), &l, St::default(), &mut out); } assert!(s.elapsed().as_millis() < 700, "{:?}", s.elapsed());
     }
 }
