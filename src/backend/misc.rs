@@ -103,14 +103,22 @@ impl Backend {
         })));
     }
 
+    /// A program that is the user's from here on: it shows Windows' error boxes ("a DLL is missing") again, which this app has off (`error_boxes`).
+    fn users_program(exe: &str, flags: u32) -> std::process::Command {
+        const CREATE_DEFAULT_ERROR_MODE: u32 = 0x0400_0000;
+        let mut c = std::process::Command::new(exe);
+        #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(flags | CREATE_DEFAULT_ERROR_MODE); }
+        c
+    }
+
     pub fn open_terminal(&self, cwd: &str, args: &[String], title: &str) {
         let title: String = title.replace([';', '"'], " ");
         let args: Vec<String> = args.iter().map(|a| a.replace(';', ",")).collect();
         let bin = claude_bin().to_string_lossy().into_owned();
-        let mut wt = std::process::Command::new("wt.exe");
+        let mut wt = Self::users_program("wt.exe", 0);
         wt.args(["-w", "claude-dash", "nt", "--title", if title.trim().is_empty() { "Claude" } else { &title }, "-d", cwd, &bin]).args(&args);
         if wt.spawn().is_err() {
-            let mut c = std::process::Command::new("cmd.exe");
+            let mut c = Self::users_program("cmd.exe", 0);
             c.args(["/c", "start", "\"Claude\"", "/D", cwd, &bin]).args(&args);
             if let Err(e) = c.spawn() { self.toast(format!("Couldn't open a terminal: {e}"), true); }
         }
@@ -139,20 +147,18 @@ impl Backend {
 
     pub fn open_folder(&self, cwd: &str) {
         if !is_dir(cwd) { return self.toast("Folder not found", true); }
-        let _ = std::process::Command::new("explorer.exe").arg(cwd).spawn();
+        let _ = Self::users_program("explorer.exe", 0).arg(cwd).spawn();
     }
 
     /// Open a file in its default app (the board in your editor).
     pub fn open_file(&self, path: &str) {
         if !std::path::Path::new(path).is_file() { return self.toast("File not found", true); }
-        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+        let _ = Self::users_program("explorer.exe", 0).arg(path).spawn();
     }
 
     pub fn open_url(&self, url: &str) {
         if !url.starts_with("https://") { return; }
-        let mut c = std::process::Command::new("cmd.exe");
-        #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(CREATE_NO_WINDOW); }
-        let _ = c.args(["/c", "start", "", url]).spawn();
+        let _ = Self::users_program("cmd.exe", CREATE_NO_WINDOW).args(["/c", "start", "", url]).spawn();
     }
 
     /// The project list to change and save back; None (with a toast) when the file can't be read now: nothing is changed then.
