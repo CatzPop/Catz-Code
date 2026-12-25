@@ -338,8 +338,8 @@ pub const RESTART_TRIES: u32 = 2;
 pub const STOPPED: &str = "you stopped its check; use \"Re-run check\" to run it again";
 /// A check that never gave a result (`AutoMem::reclaim_lost_run`, `reclaim_lost_solos`).
 pub const LOST: &str = "its check never reported back; use \"Re-run check\" to run it again";
-/// It passed in its worktree while git was off in the project folder (`AutoMem::merge_wait`). (Not "merging": `worktree_merge` reads that as a failed merge.)
-pub const MERGE_WAITS: &str = "it passed, but git is off in the project folder (its Git pane says why); its work goes into the main tree by itself once git is on there";
+/// It passed in its worktree while git was off in the project folder, or the Git pane at work there (`AutoMem::merge_wait`). (Not "merging": `worktree_merge` reads that as a failed merge.)
+pub const MERGE_WAITS: &str = "it passed, but git is off or busy in the project folder (its Git pane says why); its work goes into the main tree by itself after that";
 /// Its chat stopped early at a fix, and nothing goes on by itself (`gate_look`).
 pub const CHAT_ENDED: &str = "its chat stopped early, so nothing was checked again; tell the chat to go on, or use \"Re-run check\"";
 /// How long past its time limit a check may take before it counts as lost (seconds).
@@ -664,7 +664,7 @@ impl AutoMem {
     fn folder_off(&self, id: u32) -> bool { self.untrusted || self.far.contains_key(&id) || self.unlooked.contains(&id) }
     /// The check of step `id` that has just begun speaks for this commit of its branch.
     pub fn check_tip(&mut self, id: u32, commit: String) { self.tips.insert(id, commit); }
-    /// Step `id` passed in its worktree, but git is off in the project folder, so it can't be merged now. True = it waits from now on (tell the user); false = it did already, or its gate is gone.
+    /// Step `id` passed in its worktree, but git is off or busy in the project folder, so it can't be merged now. True = it waits from now on (tell the user); false = it did already, or its gate is gone.
     pub fn merge_wait(&mut self, id: u32, now: f64) -> bool {
         if self.merge_stands(id) { return false; }
         let Some(g) = self.gates.get_mut(&id) else { return false };
@@ -1058,6 +1058,8 @@ impl AutoMem {
             let Some(at) = self.gates.get(&id).map(|g| g.at) else { continue };
             if let Some((action, merged)) = o.action { self.undone.insert(id, Undone { action, merged, at, next: 0.0, wait: UNDONE_MS }); }
             if o.reopen { self.reopen.insert(id, (0.0, UNDONE_MS)); }
+            // (Saved with the words of an older version, it is the same wait.)
+            if o.merge.is_some() && let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(MERGE_WAITS.into()); }
             if let Some(commit) = o.merge { self.merges.insert(id, MergeWait { commit, at, next: 0.0 }); }
         }
         for id in o.starts { self.starts.entry(id).or_insert(StartMark { next: 0.0, wait: UNDONE_MS, written: false }); }

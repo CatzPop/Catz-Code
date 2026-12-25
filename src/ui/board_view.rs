@@ -177,7 +177,7 @@ impl Ui {
                 T::Running => vec![("Open chat", Btn::Normal, Act::Open, "The chat working on this step")],
                 T::NeedsYou => vec![("Answer", Btn::You, Act::Open, "Open its chat: it's waiting for you")],
                 T::Failed => vec![("Retry", Btn::You, Act::Retry, "Tell the same chat to carry on from where it stopped"), ("Open chat", Btn::Normal, Act::Open, "See what went wrong")],
-                T::Check if merge(id) => vec![("Open chat", Btn::Normal, Act::Open, "It passed; the dashboard merges its work once git is on in the project folder")],
+                T::Check if merge(id) => vec![("Open chat", Btn::Normal, Act::Open, "It passed; the dashboard merges its work once git is on and free in the project folder")],
                 T::Check if pending(id) => vec![("Open chat", Btn::Normal, Act::Open, "Its check or review is under way; the dashboard ticks the step off itself")],
                 T::Check => vec![("Review", Btn::You, Act::Open, "Open its chat and see how far it got")],
                 T::Paused => vec![("Continue", Btn::You, Act::Retry, "Tell the same chat to carry on from where it stopped"), ("Open chat", Btn::Normal, Act::Open, "The chat that worked on this step")],

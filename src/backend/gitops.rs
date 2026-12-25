@@ -150,7 +150,7 @@ impl Backend {
         }
     }
 
-    fn git_refresh(&self, project: &str) {
+    pub(super) fn git_refresh(&self, project: &str) {
         let s = self.git_status_of(project);
         let p = project.to_string();
         self.git_publish(move |m| { match s { Some(s) => { m.insert(p, s); } None => { m.remove(&p); } } });
@@ -367,16 +367,17 @@ impl Backend {
         Ok(())
     }
     /// The same for a board's merge, until the hold is dropped.
-    pub(super) fn git_hold(&self, project: &str) -> Result<GitHold<'_>, &'static str> { self.git_take(project, "Merging…").map(|_| GitHold { b: self, project: project.to_string() }) }
+    pub(super) fn git_hold(&self, project: &str) -> Option<GitHold<'_>> { self.git_take(project, "Merging…").ok().map(|_| GitHold { b: self, project: project.to_string() }) }
 
     /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project, a board's merge counted
-    /// (`git_hold`): one that is refused says so ("Push" on Home doesn't show that git is at work).
-    pub fn git_run(&self, project: &str, op: GitOp) {
-        if PASSIVE.load(Ordering::Relaxed) { return; }
+    /// (`git_hold`): one that is refused says so ("Push" on Home doesn't show that git is at work). True = it was begun.
+    pub fn git_run(&self, project: &str, op: GitOp) -> bool {
+        if PASSIVE.load(Ordering::Relaxed) { return false; }
         let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit { .. } | GitOp::CommitPaths { .. } | GitOp::CommitPush(_) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
-        if let Err(has) = self.git_take(project, label) { return self.toast(format!("Git is still at work in this project ({has}). Try again when it is done"), false); }
+        if let Err(has) = self.git_take(project, label) { self.toast(format!("Git is still at work in this project ({has}). Try again when it is done"), false); return false; }
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || me.git_work(&p, &op));
+        true
     }
     /// `git_run`'s thread.
     fn git_work(&self, p: &str, op: &GitOp) {

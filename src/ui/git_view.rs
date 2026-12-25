@@ -840,8 +840,9 @@ impl Ui {
     fn git_apply(&mut self, project: &str, st: &Status, demo: bool, op: Option<GitOp>, go: Option<String>) {
         if let Some(p) = go { self.select(Sel::Git(p)); }
         if let Some(op) = op {
-            if matches!(op, GitOp::Commit { .. } | GitOp::CommitPaths { .. } | GitOp::CommitPush(_)) { self.git.spent.extend(st.files.iter().filter(|f| f.ends_with('/')).map(|f| (tkey(project, f), Instant::now()))); if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
-            if !demo { self.b.git_run(project, op); }
+            let commit = matches!(op, GitOp::Commit { .. } | GitOp::CommitPaths { .. } | GitOp::CommitPush(_));
+            // (Refused, a board's merge came first: the summary stays.)
+            if (demo || self.b.git_run(project, op)) && commit { self.git.spent.extend(st.files.iter().filter(|f| f.ends_with('/')).map(|f| (tkey(project, f), Instant::now()))); if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
         }
     }
 

@@ -143,9 +143,6 @@ pub(super) fn run_parts(ids: &[u32], owners: &[u32], triage: &HashMap<u32, crate
     }
 }
 
-/// Why a step's merge isn't begun yet: the Git pane has the project's repo (`Backend::git_hold`).
-const GIT_PANE_FIRST: &str = "its merge waits for the Git pane, which is at work in this project";
-
 /// Where step `step`'s chat runs: its git worktree for a `Worktree: yes` step (made if it isn't there yet), else the project folder.
 pub(super) fn step_dir(project: &str, step: &crate::board::Step) -> Result<String, String> {
     if !step.worktree { return Ok(project.to_string()); }
@@ -1397,15 +1394,15 @@ impl Backend {
         self.toast(format!("Board step {} needs you: {why}", step_name(board, id)), true);
     }
 
-    /// Carry out what `gate::decide` said about step `id` (job worker). What can't be done now (BOARD.md locked or malformed, the Git pane at work where
-    /// a merge goes, a retry whose chat doesn't start) is kept, and `board_auto_tick` hands it out again until it works (`AutoMem::keep_undone`; a retry: `START_TRIES`).
+    /// Carry out what `gate::decide` said about step `id` (job worker). What can't be done now (BOARD.md locked or malformed, a retry
+    /// whose chat doesn't start) is kept, and `board_auto_tick` hands it out again until it works (`AutoMem::keep_undone`; a retry: `START_TRIES`).
     pub(super) fn board_gate_apply(&self, project: &str, id: u32, action: crate::gate::Action) {
         let before = self.board_owed(project);
         let (at, merged) = self.board_mem.lock().unwrap().get(project).map_or((None, false), |m| m.try_begin(id));
         let left = self.board_gate_try(project, id, action.clone(), merged);
         // (No memory of the project any more: it was removed, there is nothing to carry it out on.)
         let tell = self.board_mem.lock().unwrap().get_mut(project).and_then(|m| { let why = left.as_ref().map(|l| l.1.clone()); m.try_end(id, action, at, left.map(|l| l.0), now_ms()).then_some(why).flatten() });
-        if let Some(why) = tell { self.toast(format!("Board step {}: {why}. The dashboard keeps trying", sref(id)), !why.starts_with(GIT_PANE_FIRST)); }
+        if let Some(why) = tell { self.toast(format!("Board step {}: {why}. The dashboard keeps trying", sref(id)), true); }
         if self.board_owed(project) != before { self.board_checks_write(); }
         self.poke();
         self.wake();
@@ -1434,21 +1431,20 @@ impl Backend {
                     // (A finished step whose worktree and branch were removed after its merge has nothing left to merge: "Re-run check" must not reopen it.)
                     self.merging.store(true, Ordering::Relaxed);
                     // Git is off in the project folder, which its check didn't have to wait for: the merge does, and nothing starts from a tree without its work.
-                    if step.worktree && gitops::git_far_now(project).is_some() {
+                    // The same while the Git pane is at work there. One git at a time: a commit made from the pane during the merge would take its staged files.
+                    let off = step.worktree && gitops::git_far_now(project).is_some();
+                    let hold = if off { None } else { self.git_hold(project) };
+                    let Some(hold) = hold else {
                         self.merging.store(false, Ordering::Relaxed);
                         let (new, follow) = self.board_mem.lock().unwrap().get_mut(project).map_or((false, false), |m| (m.merge_wait(id, now_ms()), m.follow_up(id)));
                         if new {
-                            self.board_pause_tell(&board, id, crate::board::MERGE_WAITS);
+                            // (A busy git is no work for the user.)
+                            if off { self.board_pause_tell(&board, id, crate::board::MERGE_WAITS); } else { self.board_checks_save(); self.toast(format!("Step {}: {}", step_name(&board, id), crate::board::MERGE_WAITS), false); }
                             // Once, so a [x] the user makes meanwhile stands. (A follow-up in a step that was through leaves it done, as in `board_gate_result_n`; what depends on it waits all the same, `auto_step`.)
                             if own_run_dir(project, id).is_none() { if step.status == Status::Done && let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.was_through(id); } } // (merged and cleaned up long ago)
                             else if !(follow && step.status == Status::Done) { self.board_reopen(project, &[id]); }
                         }
                         return None;
-                    }
-                    // One git at a time in the folder: a commit made from the Git pane meanwhile would take the merge's staged files, and its push or switch would have the tree change under it.
-                    let hold = match self.git_hold(project) {
-                        Ok(h) => h,
-                        Err(has) => { self.merging.store(false, Ordering::Relaxed); return Some((false, format!("{GIT_PANE_FIRST} ({has})"))); }
                     };
                     // It waited for that: only the commit that was checked goes in. (With its `Worktree:` line taken out meanwhile it is checked in the project folder.)
                     let mut checked = None;
@@ -1463,6 +1459,7 @@ impl Backend {
                     }
                     let merge = crate::worktree::merge_finished(std::path::Path::new(project), id, &board.step_ref(id), step.status == Status::Done, checked.as_deref());
                     self.merging.store(false, Ordering::Relaxed);
+                    self.git_refresh(project); // (first, as in `git_work`: the pane may have read the merge's files as changed)
                     drop(hold);
                     // (A commit that came on the branch in that moment isn't in: it is checked, and goes in after that.)
                     if merge.as_ref().is_ok_and(|m| !matches!(m, crate::worktree::Merged::Conflict(_))) && checked.is_some() && branch_tip(project, id).is_some_and(|t| Some(t) != checked) {
@@ -1559,7 +1556,7 @@ impl Backend {
             // It passed and waits for its merge: that looks by itself whether there is something new to check, and a new wait would take off a [x] the user made.
             if step.worktree && b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.merge_stands(id)) {
                 if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.tries_back(id); }
-                if gitops::git_far_now(&project).is_some() { b.toast(format!("Step {}: {}", step_name(&board, id), crate::board::MERGE_WAITS), false); }
+                if gitops::git_far_now(&project).is_some() || b.git_busy(&project).is_some() { b.toast(format!("Step {}: {}", step_name(&board, id), crate::board::MERGE_WAITS), false); }
                 else if !b.board_merge_due(&project, id) { b.toast(format!("Step {} passed; its work goes into the main tree once its chat has stopped", step_name(&board, id)), false); }
                 return;
             }
@@ -2837,7 +2834,7 @@ mod tests {
         // The merge stays in this hook until the test lets it go.
         fs::create_dir_all(d.join(".git/hooks")).unwrap();
         fs::write(d.join(".git/hooks/pre-merge-commit"), "#!/bin/sh\necho x > .git/looking\nfor i in $(seq 120); do [ -e .git/go ] && exit 0; sleep 1; done\nexit 1\n").unwrap();
-        fs::write(crate::board::path_for(&p), "# Board: t\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nFiles: b.txt\n").unwrap();
+        fs::write(crate::board::path_for(&p), "# Board: t\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nCheck: echo ran>> ..\\ran.txt\nFiles: b.txt\n").unwrap();
         fs::write(projects_file(), projects_to_json(&[Project { name: "one".into(), path: p.clone() }]).to_string()).unwrap();
         let b = Backend::new(Arc::new(|| {}));
         let until = |what: &str, f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(90), "{what}: {:?}", b.board_mem.lock().unwrap().get(&p).map(|m| m.gates.clone())); b.poke(); std::thread::sleep(Duration::from_millis(50)); } };
@@ -2848,22 +2845,27 @@ mod tests {
         // The Git pane is at work: the merge isn't begun, and other jobs go on.
         b.git_busy.lock().unwrap().insert(p.clone(), ("Pushing…", Instant::now()));
         b.board_check_rerun(&p, 1);
-        until("the merge waits", &|| { assert!(!d.join(".git/looking").exists(), "it was begun"); b.board_mem.lock().unwrap().get(&p).is_some_and(|m| m.undone_stands(1)) });
+        until("the merge waits", &|| { assert!(!d.join(".git/looking").exists(), "it was begun"); b.board_mem.lock().unwrap().get(&p).is_some_and(|m| m.merge_stands(1)) });
         let (tx, rx) = std::sync::mpsc::channel(); b.job(move |_| { let _ = tx.send(()); });
         rx.recv_timeout(Duration::from_secs(5)).expect("the job worker is free");
-        assert!(said("its merge waits") && !b.merging.load(Ordering::Relaxed) && b.git_busy(&p) == Some("Pushing…") && !log().contains("Merge board"));
+        assert!(said(crate::board::MERGE_WAITS) && b.git_busy(&p) == Some("Pushing…") && !log().contains("Merge board"));
+
+        // What its chat commits meanwhile isn't merged unchecked.
+        let runs = || fs::read_to_string(d.join(".worktrees/ran.txt")).unwrap().lines().count();
+        assert_eq!(runs(), 1);
+        fs::write(tree.join("late.txt"), "late").unwrap(); by_hand(&tree, &["add", "."]); by_hand(&tree, &["commit", "-qm", "late"]);
 
         // Its turn: now the pane's commit is refused, and says so.
         b.git_busy.lock().unwrap().remove(&p);
         until("the merge is in its hook", &|| d.join(".git/looking").exists());
-        assert!(b.git_busy(&p).is_some_and(|l| l.starts_with("Merging…")), "{:?}", b.git_busy(&p));
-        b.git_run(&p, GitOp::CommitPaths { msg: "mine".into(), paths: vec!["b.txt".into()], out: vec![] });
+        assert!(b.git_busy(&p).is_some_and(|l| l.starts_with("Merging…")) && runs() == 2, "{:?}, checked {} times", b.git_busy(&p), runs());
+        assert!(!b.git_run(&p, GitOp::CommitPaths { msg: "mine".into(), paths: vec!["b.txt".into()], out: vec![] }));
         assert!(b.git_busy(&p).is_some_and(|l| l.starts_with("Merging…")) && said("Git is still at work"));
         std::thread::sleep(Duration::from_secs(2));
         assert!(log().starts_with("main moved"), "{}", log());
         fs::write(d.join(".git/go"), "").unwrap();
         until("the step is through", &|| fs::read_to_string(crate::board::path_for(&p)).unwrap().contains("## [x] 1."));
-        assert!(log().starts_with("Merge board step 1") && !log().contains("mine") && d.join("b.txt").exists() && b.git_busy(&p).is_none(), "{}", log());
+        assert!(log().starts_with("Merge board step 1") && !log().contains("mine") && d.join("b.txt").exists() && d.join("late.txt").exists() && b.git_busy(&p).is_none(), "{}", log());
         println!("both turns: ok");
     }
 

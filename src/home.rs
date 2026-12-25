@@ -244,7 +244,7 @@ pub fn step_to_retry(tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, 
 fn run_page(b: &Backend, snap: &Snapshot, a: &PageAct, mode: &Option<String>, model: &Option<String>) {
     match a {
         PageAct::Start(project, id) => b.board_start(project, *id, mode.clone(), model.clone()),
-        PageAct::Push(project) => b.git_run(project, crate::backend::GitOp::Push),
+        PageAct::Push(project) => { b.git_run(project, crate::backend::GitOp::Push); }
         PageAct::Continue(chat) => match step_to_retry(&snap.board_tasks, chat) {
             Some((project, id)) => b.board_retry(&project, id, None, None),
             None => run(b, snap, HomeAction::SendReply { chat: chat.clone(), text: "Continue from where you stopped.".into() }),
