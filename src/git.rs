@@ -1099,8 +1099,7 @@ fn merge_here(dir: &str, from: &str, conflict: impl Fn(&str) -> String) -> Resul
     Err(conflict(&e))
 }
 /// In a partial clone: have git fetch, from the project's own remote, every file that either side of a merge changed, as it was and as it is. A
-/// diff of two commits does that, all at once, and stays out of submodules. Without git's clean-up after each fetch: that one goes on by itself, and
-/// a merge that starts while it packs can miss a file that is there.
+/// diff of two commits does that, all at once, and stays out of submodules.
 fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
     let mut k = git(dir, true); k.args(["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"]);
     if run_or_none(k).is_empty() { return Ok(()); }
@@ -1112,10 +1111,17 @@ fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
         // (None: it fails without a word, and git refuses such a merge itself.)
         let out = match run(b, 180) { Err(e) if !e.is_empty() => return Err(failed(e)), r => r.unwrap_or_default() };
         let bases: Vec<String> = out.lines().rev().map(String::from).collect();
-        for (base, side) in bases.iter().flat_map(|b| sides.iter().map(move |s| (b, s))) {
+        // Several bases: git merges them into one, and that is often the very file an earlier merge of them made. Git writes it, but where a folder of
+        // `.git/objects` was read before that it takes the file for missing (its id says which folder: by chance), and stops. So those are fetched too.
+        let mut made = vec![];
+        if bases.len() > 1 {
+            let mut m = git(dir, true); m.args(["rev-list", "--merges", "--max-count=30"]).args(&sides).arg("--not").args(&bases);
+            made = run(m, 180).map_err(failed)?.lines().map(String::from).collect();
+        }
+        for (base, side) in bases.iter().flat_map(|b| sides.iter().map(move |s| (b, s))).chain(made.iter().map(|m| (&bases[0], m))) {
             if !seen.insert((base.clone(), side.clone())) { continue; }
             if seen.len() > 60 { return Ok(()); } // (a history like that: what is missing then stops the merge)
-            let mut c = git(dir, false); c.args(NO_CLEAN_UP).args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([base, side, "--"]);
+            let mut c = git(dir, false); c.args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([base, side, "--"]);
             run(c, 180).map_err(failed)?;
         }
         todo.extend((1..bases.len()).map(|i| bases[..=i].iter().rev().cloned().collect()));
@@ -2161,7 +2167,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let dir = base.to_string_lossy().into_owned();
-        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"], &["config", "commit.gpgsign", "false"], &["config", "maintenance.auto", "false"]] { g(&dir, a); }
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"], &["config", "commit.gpgsign", "false"]] { g(&dir, a); }
         for f in files { put(&base, f, &format!("{f}\nsome lines\nthat stay\n")); }
         g(&dir, &["add", "-A"]); g(&dir, &["commit", "-q", "-m", "first"]);
         (base, dir)
@@ -2315,7 +2321,7 @@ mod tests {
     #[test]
     fn a_partial_commit_holds_the_index() {
         let (base, dir) = repo_of("lock", &["a.txt", "b.txt", "run.sh"]);
-        g(&dir, &["config", "core.fileMode", "false"]);
+        g(&dir, &["config", "core.fileMode", "false"]); g(&dir, &["config", "maintenance.auto", "false"]); // (one that still reads the index would keep it from being put in place)
         put(&base, "a.txt", "edited\n"); put(&base, "b.txt", "edited\n"); put(&base, "new.sh", "x\n"); put(&base, "intent.txt", "x\n");
         g(&dir, &["update-index", "--chmod=+x", "run.sh"]); g(&dir, &["add", "--chmod=+x", "new.sh"]); g(&dir, &["add", "-N", "intent.txt"]);
         put(&base, ".git/hooks/pre-commit", "#!/bin/sh\ntest -f .git/index.lock && touch .git/was-locked\n");
@@ -2358,7 +2364,7 @@ mod tests {
         std::fs::rename(base.join(".git/index"), base.join(format!(".git/catz-index-after-{pid}"))).unwrap(); std::fs::rename(base.join("old-index"), base.join(".git/index")).unwrap();
         assert_eq!(st(&dir).files, ["a.txt"], "the old index: the commit's reverse is staged");
         put(&base, ".git/index.lock", &format!("{LOCK_MARK}{pid} {was}")); free_index(&base.join(".git"));
-        assert!(st(&dir).files.is_empty() && !base.join(".git/index.lock").exists());
+        assert!(st(&dir).files.is_empty() && !base.join(".git/index.lock").exists(), "lock there: {}, index for after it there: {}, process alive: {}", own.join("index.lock").exists(), own.join(format!("catz-index-after-{pid}")).exists(), crate::util::pid_alive(pid));
         // The same with a hook that changed, added and deleted files: the index made ready before it has them as they were.
         let was = head();
         put(&base, "a.txt", "fourth\n"); put(&base, "run.sh", "fourth\n"); g(&dir, &["add", "a.txt", "run.sh"]);
@@ -2712,13 +2718,10 @@ mod tests {
         let r = merge_branch(&t, "origin/old", "main", "main", false);
         std::fs::rename(base.join("away"), &dir).unwrap();
         r.unwrap();
-        // The fetches before a merge start no clean-up, which would still be packing when the merge looks for a file. (Here it would pack each time, and be waited for.)
-        for (k, v) in [("maintenance.geometric-repack.auto", "-1"), ("maintenance.autoDetach", "false")] { by_hand(&two, &["config", k, v]); }
-        let packs = || std::fs::read_dir(two.join(".git/objects/pack")).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "pack")).count();
-        let before = packs();
         let sub = two.join("sub").to_string_lossy().into_owned();
         get_files_for_merge(&sub, "origin/y").unwrap();
-        assert!(packs() > before, "fetched, and not packed into one: {before} -> {}", packs());
+        // What the two merged bases make is what the merge before made. (Not fetched, the merge below stopped now and then: with a commit id that starts like this file's.)
+        g(&t, &["cat-file", "-e", "HEAD~1:c.txt"]);
         merge_branch(&sub, "origin/y", "main", "main", false).unwrap();
         assert_eq!(std::fs::read_to_string(two.join("c.txt")).unwrap(), text(&[1, 10, 20, 30]));
         let _ = std::fs::remove_dir_all(&base);
