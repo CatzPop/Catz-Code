@@ -133,7 +133,8 @@ impl Ui {
         let held: &[u32] = auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         let at_or_in = |ts: f64| { let w = crate::util::clock_or_in(ts); if w.starts_with("in ") { w } else { format!("at {w}") } };
         // A finished chat whose check or review is still under way: waits on the dashboard, not the user.
-        let pending = |id: u32| crate::board::check_pending(state(id), auto.checks.get(&p.path).and_then(|c| c.get(&id)));
+        let pending = |id: u32| super::board_kanban::pending(snap, p, state(id), id);
+        let merge = |id: u32| super::board_kanban::merge_waits(snap, p, id);
         let lead = b.current_stage().unwrap_or(n);
         // The plan picked in the list of boards (None = all of them): only its steps are drawn.
         let feat = self.board_plan_of(&p.path, b);
@@ -151,6 +152,7 @@ impl Ui {
             let (note, note_col): (String, Color32) = match ts {
                 T::Failed => (sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat stopped on an error".into()), BAD),
                 T::NeedsYou => (sess.map(|s| s.last_activity.clone().unwrap_or_else(|| s.label.clone())).unwrap_or_else(|| "Its chat is waiting for you".into()), YOU),
+                T::Check if merge(id) => (MERGE_SAYS.into(), *DIM),
                 // The reviewer's reason when it is what stopped the step.
                 T::Check if sid.is_none() => (match auto.checks.get(&p.path).and_then(|c| c.get(&id)).map(|c| &c.phase) { Some(crate::board::CheckPhase::Paused(w)) => format!("Stuck: no board chat is on it ({w}). \"Resolve\" opens a new chat that finishes it"), _ => "Stuck: no board chat is on it".into() }, YOU),
                 T::Check => (match auto.checks.get(&p.path).and_then(|c| c.get(&id)).map(|c| &c.phase) {
@@ -175,6 +177,7 @@ impl Ui {
                 T::Running => vec![("Open chat", Btn::Normal, Act::Open, "The chat working on this step")],
                 T::NeedsYou => vec![("Answer", Btn::You, Act::Open, "Open its chat: it's waiting for you")],
                 T::Failed => vec![("Retry", Btn::You, Act::Retry, "Tell the same chat to carry on from where it stopped"), ("Open chat", Btn::Normal, Act::Open, "See what went wrong")],
+                T::Check if merge(id) => vec![("Open chat", Btn::Normal, Act::Open, "It passed; the dashboard merges its work once git is on in the project folder")],
                 T::Check if pending(id) => vec![("Open chat", Btn::Normal, Act::Open, "Its check or review is under way; the dashboard ticks the step off itself")],
                 T::Check => vec![("Review", Btn::You, Act::Open, "Open its chat and see how far it got")],
                 T::Paused => vec![("Continue", Btn::You, Act::Retry, "Tell the same chat to carry on from where it stopped"), ("Open chat", Btn::Normal, Act::Open, "The chat that worked on this step")],
@@ -194,7 +197,7 @@ impl Ui {
                     let mut w = format!("Worktree board/{id} · {m}"); if !files.is_empty() { w += &format!(" in {}", files.join(", ")); }
                     (if note.is_empty() { w } else { format!("{note} · {w}") }, if matches!(m, "merge conflict" | "merge failed") { BAD } else { note_col }) }
                 None => (note, note_col) };
-            if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) && !pending(id) { acts.push(("Resolve", if ts == T::Check && sid.is_none() { Btn::You } else { Btn::Normal }, Act::Resolve, "Open a new chat that checks what's really finished, completes the rest and ticks the step off. Works even while another chat is on it")); }
+            if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) && !pending(id) && !merge(id) { acts.push(("Resolve", if ts == T::Check && sid.is_none() { Btn::You } else { Btn::Normal }, Act::Resolve, "Open a new chat that checks what's really finished, completes the rest and ticks the step off. Works even while another chat is on it")); }
             acts.push(if ts == T::Done { ("Mark not done", Btn::Ghost, Act::Set(Status::Todo), "Put this step back to do") } else { ("Mark done", Btn::Ghost, Act::Set(Status::Done), "Tick this step off yourself") });
             acts.push(("Delete", Btn::Ghost, Act::Delete, "Take this step off the board (removes it from BOARD.md)"));
             (note, note_col, acts)
@@ -237,7 +240,7 @@ impl Ui {
                 if writable && auto_on {
                     // Stuck while running by itself (a restart, a check paused): ready steps nobody started, checks that wait for you.
                     let stuck: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| state(*id) == T::Ready && !held.contains(id)).collect();
-                    let mut paused: Vec<u32> = auto.checks.get(&p.path).map(|m| m.iter().filter(|(_, c)| matches!(c.phase, crate::board::CheckPhase::Paused(_))).map(|(id, _)| *id).collect()).unwrap_or_default();
+                    let mut paused: Vec<u32> = auto.checks.get(&p.path).map(|m| m.iter().filter(|(_, c)| matches!(c.phase, crate::board::CheckPhase::Paused(_))).map(|(id, _)| *id).filter(|id| !merge(*id)).collect()).unwrap_or_default();
                     paused.sort();
                     if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: a step starts by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full or Windows is low on memory.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
                     if auto.pause.is_none() && auto.low_mem.is_none() && (!stuck.is_empty() || !paused.is_empty()) && button(ui, "Resume", Btn::Primary, true).on_hover_text("Starts every ready step that hasn't started now (the board starts them by itself within a minute, but not one whose start didn't take, whose old chat stopped, or that sits in a stage with a failed or to-check step) and runs paused checks again.").clicked() {
@@ -463,7 +466,7 @@ impl Ui {
         use egui::{pos2, vec2, Pos2, Shape};
         let held: &[u32] = snap.board_auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         // A finished chat whose check or review is under way draws as running: it waits on the dashboard, not the user.
-        let pending = |id: u32| crate::board::check_pending(state(id), snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)));
+        let pending = |id: u32| super::board_kanban::pending(snap, p, state(id), id);
         use crate::board_metro::FOLD;
         // The finished steps are one "N done" station (a finished step the user clicked stays beside it); a click on it shows them.
         let fold_id = done_shown_id(&p.path);
@@ -582,7 +585,7 @@ impl Ui {
                 let mut right_w = 0.0;
                 let rx = pr.right() - 13.0;
                 let stuck = ts == T::Check && snap.board_tasks.get(&p.path).and_then(|t| t.get(&n.id)).is_some_and(|t| t.session.is_none());
-                let (word, wc, font) = state_word(b, n.id, ts, unv.is_some(), pending(n.id), stuck, held.contains(&n.id), spent, parts, today, &|t, f| painter.layout_no_wrap(t.into(), f, *DIM).size().x <= pr.width() * 0.42);
+                let (word, wc, font) = state_word(b, n.id, ts, unv.is_some(), pending(n.id), super::board_kanban::merge_waits(snap, p, n.id), stuck, held.contains(&n.id), spent, parts, today, &|t, f| painter.layout_no_wrap(t.into(), f, *DIM).size().x <= pr.width() * 0.42);
                 if !word.is_empty() {
                     let gl = painter.layout_no_wrap(word, font, d(wc));
                     right_w = gl.size().x + 10.0;
@@ -608,7 +611,8 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn board_detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, st: &crate::board::Step, ts: crate::board::TaskState, note: &str, note_col: Color32, acts: &[StepAct], writable: bool, hit: &mut Option<(u32, BoardAct)>) {
         use {crate::board::TaskState as T, BoardAct as Act};
-        let pending = |id: u32| crate::board::check_pending(ts, snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)));
+        let pending = |id: u32| super::board_kanban::pending(snap, p, ts, id);
+        let merge = super::board_kanban::merge_waits(snap, p, st.id);
         let bd = snap.boards.get(&p.path).map(|b| b.as_ref());
         let sref = |id: u32| bd.map_or_else(|| id.to_string(), |b| b.step_ref(id));
         let recap = snap.board_tasks.get(&p.path).and_then(|t| t.get(&st.id)).and_then(|t| t.session.as_ref()).and_then(|sid| snap.sessions.iter().find(|s| s.session_id == *sid)).and_then(|s| s.recap.clone());
@@ -626,7 +630,7 @@ impl Ui {
                 let num = bd.map_or_else(|| st.id.to_string(), |b| b.step_ref(st.id));
                 ui.label(RichText::new(format!("{num}  {}", st.title)).font(semibold(14.5)).color(TEXT));
                 let stuck = ts == T::Check && snap.board_tasks.get(&p.path).and_then(|t| t.get(&st.id)).is_some_and(|t| t.session.is_none());
-                if pending(st.id) { pill(ui, "checking", BUSY, true); } else if stuck { pill(ui, "stuck", YOU, true); } else if bd.is_some_and(|b| b.needs_ok(st.id, crate::board::local_today())) { pill(ui, "needs your OK", *DIM, false); } else { pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting)); }
+                if ts == T::Check && merge { pill(ui, "waits for git", BUSY, true); } else if pending(st.id) { pill(ui, "checking", BUSY, true); } else if stuck { pill(ui, "stuck", YOU, true); } else if bd.is_some_and(|b| b.needs_ok(st.id, crate::board::local_today())) { pill(ui, "needs your OK", *DIM, false); } else { pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting)); }
                 // "Quick replies 2/5": the place of a step in a `# Feature`.
                 if let Some(f) = bd.and_then(|b| feature_line(b, st.id)) { ui.label(RichText::new(f).size(12.0).color(DIM2)); }
             };
@@ -706,7 +710,7 @@ impl Ui {
             enum Tab { Prompt, Turn, Check, Wrap }
             let mut tabs: Vec<(Tab, &str, Option<Color32>)> = vec![(Tab::Prompt, "Prompt", None)];
             if recap.is_some() { tabs.push((Tab::Turn, "Last turn", None)); }
-            let check_col = check.map(|g| match &g.phase { P::Running | P::Queued | P::Reviewing => BUSY, P::Passed => OK, P::Paused(w) if w.starts_with(crate::gate::REVIEW_SAYS) => YOU, P::Paused(_) => BAD, _ => YOU });
+            let check_col = check.map(|g| match &g.phase { P::Running | P::Queued | P::Reviewing => BUSY, P::Paused(_) if merge => BUSY, P::Passed => OK, P::Paused(w) if w.starts_with(crate::gate::REVIEW_SAYS) => YOU, P::Paused(_) => BAD, _ => YOU });
             if let Some(c) = check_col { tabs.push((Tab::Check, "Check", Some(c))); }
             if wrap.is_some() { tabs.push((Tab::Wrap, "Stage wrap-up", None)); }
             let tab_id = ui.id().with("tab");
@@ -751,7 +755,7 @@ impl Ui {
                     let run = snap.board_auto.runs.get(&p.path);
                     let mine = snap.board_auto.run_of(&p.path, st.id).filter(|_| g.phase == P::Running);
                     let (word, col) = match &g.phase { P::Running => ("Check running", BUSY), P::Queued => ("Check waiting its turn", BUSY), P::Reviewing => ("Reviewer is reading how its chat ended", BUSY), P::Passed if plain => ("Reviewed: done", OK), P::Passed => ("Check passed", OK), P::Fixing if g.runs_again() && plain => ("Its chat worked on, the reviewer reads it again when it is done", BUSY), P::Fixing if g.runs_again() => ("Its chat worked on, the check runs again when it is done", BUSY), P::Fixing if g.result.is_some() && !failed => ("Reviewer objected, its chat is on it", YOU), P::Fixing => ("Check failed, fix sent to the chat", YOU), P::Retrying if g.attempt.resumes > 0 => ("Its chat stopped on an API error and was told to carry on", YOU), P::Retrying => ("Check failed, started again one level up", YOU), P::Waiting => ("Check failed outside this step's files, waiting for other chats", YOU),
-                        P::Paused(w) if w.starts_with(crate::gate::REVIEW_SAYS) => ("Needs review", YOU), P::Paused(_) if plain => ("Review needs you", BAD), P::Paused(_) => ("Check needs you", BAD) };
+                        P::Paused(_) if merge => (MERGE_SAYS, BUSY), P::Paused(w) if w.starts_with(crate::gate::REVIEW_SAYS) => ("Needs review", YOU), P::Paused(_) if plain => ("Review needs you", BAD), P::Paused(_) => ("Check needs you", BAD) };
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(RichText::new(word).font(semibold(12.5)).color(col));
@@ -759,7 +763,7 @@ impl Ui {
                         ui.label(RichText::new(att).size(12.0).color(DIM));
                         if !g.command.is_empty() { ui.label(RichText::new(&g.command).size(12.0).color(DIM2).monospace()); }
                     });
-                    if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(col)); }
+                    if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(if merge { *DIM } else { col })); }
                     if let (P::Queued, Some(why)) = (&g.phase, snap.board_auto.trust_waits.get(&p.path).and_then(|w| w.get(&st.id))) { ui.label(RichText::new(why.as_deref().unwrap_or(TRUST_WAIT)).size(12.0).color(YOU)); }
                     if let (P::Queued, Some(low)) = (&g.phase, snap.board_auto.low_mem) { ui.label(RichText::new(format!("Waits for memory: Windows has {} left", low.words())).size(12.0).color(DIM)); }
                     if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms(), &sref)).size(12.0).color(if r.overdue { YOU } else { *DIM })); }
@@ -777,7 +781,7 @@ impl Ui {
                         }
                     }
                     // Only the buttons that can be clicked now: Stop while a run stands for this step, else Fix it / Re-run once it ended.
-                    let idle = writable && !matches!(g.phase, P::Running | P::Queued | P::Reviewing);
+                    let idle = writable && !merge && !matches!(g.phase, P::Running | P::Queued | P::Reviewing);
                     if idle || mine.is_some() {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -804,6 +808,8 @@ fn chat_to_follow(views: &[Sel], last: usize, cur: &str) -> Option<String> {
 
 /// A slim tinted line with a bar on its left edge in `col`: the board's notices (paused, one chat at a time, BOARD.md problem,
 /// clear / delete confirms) and the check box in a step's card.
+/// A step whose merge waits (`board::merge_waits`), here and on the phone.
+pub const MERGE_SAYS: &str = "Passed, its merge waits for git";
 /// Why a board's checks don't begin (`BoardAuto::trust_waits`).
 const TRUST_WAIT: &str = "Checks don't run here while git is off in this folder. Its Git pane says why.";
 
@@ -934,7 +940,7 @@ pub(super) fn unverified<'a>(snap: &'a Snapshot, path: &str, id: u32) -> Option<
 /// The quiet word at the right end of a step's pill or row, with its colour and font (done: its tokens, or "unverified"). `stuck` = the
 /// board stopped on it and no chat is on it. `fits` = the text has room.
 #[allow(clippy::too_many_arguments)]
-fn state_word(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, unverified: bool, pending: bool, stuck: bool, held: bool, spent: u64, parts: &Parts, today: u32, fits: &dyn Fn(&str, egui::FontId) -> bool) -> (String, Color32, egui::FontId) {
+fn state_word(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, unverified: bool, pending: bool, merge: bool, stuck: bool, held: bool, spent: u64, parts: &Parts, today: u32, fits: &dyn Fn(&str, egui::FontId) -> bool) -> (String, Color32, egui::FontId) {
     use crate::board::TaskState as T;
     let (plain, strong) = (egui::FontId::proportional(12.0), semibold(12.0));
     match ts {
@@ -942,6 +948,7 @@ fn state_word(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, unv
         T::Done => (if spent > 0 { crate::util::fmt_tokens(spent) } else { String::new() }, *DIM2, plain),
         T::Waiting => (wait_words(b, id, parts.waits.get(&id).map_or(&[], |w| w.as_slice()), today, &|t| fits(t, plain.clone())), *DIM, plain),
         T::Ready => (if held { "held up" } else { "ready" }.into(), *DIM, plain),
+        T::Check if merge => ("waits for git".into(), BUSY, strong),
         T::Check if pending => ("checking".into(), BUSY, strong),
         T::Check if stuck => ("stuck".into(), YOU, strong),
         T::NeedsYou => ("asks you".into(), task_color(ts), strong),
@@ -951,9 +958,10 @@ fn state_word(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, unv
 }
 
 /// The first line under a card's name: what a step you act on or that is being worked on says, and its colour.
-pub(super) fn state_say(ts: crate::board::TaskState, pending: bool, stuck: bool) -> (&'static str, Color32) {
+pub(super) fn state_say(ts: crate::board::TaskState, pending: bool, merge: bool, stuck: bool) -> (&'static str, Color32) {
     use crate::board::TaskState as T;
     match ts {
+        T::Check if merge => (MERGE_SAYS, BUSY),
         _ if pending => ("Being checked", BUSY),
         T::Running => ("", BUSY), // its chat's last action goes here (`kanban_col`)
         T::NeedsYou => ("Its chat asks you something", YOU),
@@ -1002,7 +1010,7 @@ fn after_words(b: &crate::board::Board, id: u32, parts: &Parts) -> Option<String
 /// How a step stands, which decides its column (`board_kanban::columns`): "Your turn" and "Ready to start" are the ones with a button.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Sect { Turn, Start, Now, Next, Later, Ok, Done }
-/// `pending` = its check or review is under way; `startable` = the user would have to start it (nothing starts it by itself now);
+/// `pending` = its check, review or merge is the dashboard's (`board::waits_on_dashboard`); `startable` = the user would have to start it (nothing starts it by itself now);
 /// `ok` = it is held for the user's word (`Board::needs_ok`).
 pub(super) fn section(ts: crate::board::TaskState, pending: bool, startable: bool, ok: bool, part: u8) -> Sect {
     use crate::board::TaskState as T;
@@ -1230,6 +1238,28 @@ mod tests {
         assert_eq!(super::wait_note_on(&b, 1003, 20270103), "Waits on 1.1");
     }
 
+    /// The step whose chat ended and the one without a chat both read as waiting: no turn of the user's, no red, on the PC and on the phone.
+    #[test]
+    fn a_waiting_merge_is_nobodys_turn() {
+        use crate::board::TaskState as T;
+        use super::super::board_kanban::{merge_waits, pending};
+        let mut snap = crate::backend::Snapshot::default();
+        super::super::demo::demo_phone_board(&mut snap, "board-merge");
+        let p = snap.projects[0].clone();
+        let v = crate::ui::phone_view::board(&snap, &p, &snap.boards[&p.path]);
+        for id in [1002, 2001] {
+            assert!(merge_waits(&snap, &p, id) && pending(&snap, &p, T::Check, id) && !pending(&snap, &p, T::Failed, id), "{id}");
+            let c = &v["cards"][id.to_string()];
+            assert_eq!((c["say"].as_str(), c["tone"].as_str(), c["edge"].as_str(), c["sect"].as_str()), (Some(super::MERGE_SAYS), Some("busy"), Some("busy"), Some("now")), "{id}");
+        }
+        let you = |snap: &crate::backend::Snapshot| super::super::board_nav::end_of(snap, &p.path, &snap.boards[&p.path], &|id| [1002, 2001].contains(&id));
+        assert!(!matches!(you(&snap), super::super::board_nav::End::You(_)));
+        // Its `Worktree:` line taken out: a chat may take it over, so it is the user's turn again.
+        let mut b = (*snap.boards[&p.path]).clone();
+        for s in &mut b.steps { s.worktree = false; }
+        snap.boards.insert(p.path.clone(), std::sync::Arc::new(b));
+        assert!(!merge_waits(&snap, &p, 1002) && you(&snap) == super::super::board_nav::End::You(2));
+    }
     #[test]
     fn worktree_merge_states() {
         use crate::board::{parse, CheckPhase as P, StepCheck};

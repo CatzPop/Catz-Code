@@ -170,6 +170,14 @@ Rules:
 
 /// The reviewer is in use: a key is saved and the small jobs are set to use it (the API key menu's switch). Never in a read-only copy.
 pub(super) fn judge_on() -> bool { !PASSIVE.load(Ordering::Relaxed) && cached(&JUDGE_ON, crate::anthropic::use_api) }
+/// For a test in a process with a home of its own (`home`, checked): the reviewer counts as in use, with a made-up key and a cap of $0 set before it, so every call is refused before it is sent.
+#[cfg(test)]
+pub(super) fn reviewer_on_that_sends_nothing(home: &std::path::Path) {
+    assert!(crate::util::home() == home && home.starts_with(std::env::temp_dir()) && !crate::anthropic::has_key());
+    crate::anthropic::set_cap(0.0).unwrap();
+    crate::anthropic::save_key("sk-ant-made-up-key-for-a-test-0000").unwrap();
+    assert!(crate::anthropic::cap_reached());
+}
 /// The switches are small files read on every state pass: one read every few seconds is enough.
 static JUDGE_ON: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 static NEAR_CAP: Mutex<Option<(Instant, bool)>> = Mutex::new(None);

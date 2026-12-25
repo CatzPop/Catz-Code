@@ -311,6 +311,8 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     if let Some(secs) = std::env::var("PHONE_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
         // CATZ_DEMO_STUCK=1|git: with the note that the boards stand still.
         if let Ok(v) = std::env::var("CATZ_DEMO_STUCK") { b2.demo_stuck(v == "git"); }
+        // CATZ_DEMO_BOARD=<name>: made-up projects, the first with that demo board (`board-merge`, ...).
+        if let Ok(v) = std::env::var("CATZ_DEMO_BOARD") { let _ = DEMO_BOARD.set(v); }
         println!("serving http://127.0.0.1:{port}/?t={t} for {secs}s");
         std::thread::sleep(Duration::from_secs(secs.min(600)));
     }

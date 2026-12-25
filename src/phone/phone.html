@@ -1069,7 +1069,7 @@ function stepCard(ctx, s, colIx) {
   if (ck) {
     const res = ck.result, failed = res && !res.passed, live = ["running", "queued", "reviewing"].includes(ck.phase);
     const att = [ck.model, ck.effort].filter(Boolean).join(" · ") + (ck.fixes ? " · fix round " + ck.fixes : "") + (ck.retries ? " · retried " + ck.retries + "×" : "");
-    const cl = el("div", "sub"); cl.append(el("span", "pill " + (ck.phase === "passed" ? "done" : live ? "running" : ck.phase === "resumed" ? "" : failed || ck.phase === "paused" ? "failed" : ""), "Check " + (CHK[ck.phase] || ck.phase)), document.createTextNode(att ? "  " + att : "")); d.append(cl);
+    const cl = el("div", "sub"); cl.append(el("span", "pill " + (ck.phase === "passed" ? "done" : live || s.mergeWaits ? "running" : ck.phase === "resumed" ? "" : failed || ck.phase === "paused" ? "failed" : ""), s.mergeWaits || "Check " + (CHK[ck.phase] || ck.phase)), document.createTextNode(att ? "  " + att : "")); d.append(cl);
     const crun = ck.phase === "running" && (b.runs || []).find(r => r.steps.includes(s.id)); if (crun) sub(runTxt(crun));
     if (ck.phase === "queued" && b.trustWaits && s.id in b.trustWaits) sub(b.trustWaits[s.id] || "Waits until git is on in this folder: its Git pane on the PC says why it's off", "var(--you)");
     if (ck.phase === "queued" && state.lowMem) sub("Waits for memory: the PC has " + state.lowMem + " left");
@@ -1084,9 +1084,9 @@ function stepCard(ctx, s, colIx) {
   if (main) row.append(mk(main));
   if (s.session) row.append(mk(["Open chat", "", openChat]));
   if (s.state === "check" && !stuck && !s.pending) row.append(mk(["Carry on", "", op("retry", "Carrying on with step " + ref)]));
-  if (s.hasCheck && (s.status === "working" || (ck && s.status !== "done")) && !b.bad && !(ck && ["running", "queued", "reviewing"].includes(ck.phase))) row.append(mk(["Re-run check", "", op("recheck", b.shared ? "Check queued" : "Check started")]));
+  if (s.hasCheck && !s.mergeWaits && (s.status === "working" || (ck && s.status !== "done")) && !b.bad && !(ck && ["running", "queued", "reviewing"].includes(ck.phase))) row.append(mk(["Re-run check", "", op("recheck", b.shared ? "Check queued" : "Check started")]));
   if (!b.bad) {
-    if (s.status === "working" && !s.pending && !stuck) row.append(mk(["Resolve", "", resolve]));
+    if (s.status === "working" && !s.pending && !s.mergeWaits && !stuck) row.append(mk(["Resolve", "", resolve]));
     const done = s.status === "done"; row.append(mk([done ? "Mark not done" : "Mark done", "", (btn) => { if (confirm(done ? "Put step " + ref + " back to do?" : "Mark step " + ref + " as done?")) op("set", "Step " + ref + (done ? " is to do again" : " marked done"), { status: done ? "todo" : "done" })(btn); }]));
   }
   d.append(row); c.append(d); return c;

@@ -221,8 +221,8 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
     let pending = state.is_some_and(|s| crate::board::check_pending(s, snap.board_auto.checks.get(&key).and_then(|c| c.get(&id))));
     if pending && (op == "retry" || op == "resolve") { return Err(bad("That step's check or review is under way; the dashboard ticks it off when it passes")); }
     // It passed and waits for its merge: the dashboard starts no chat and no check for it (a toast there would be on the PC only).
-    let merge_waits = step.worktree && snap.board_auto.checks.get(&key).and_then(|c| c.get(&id)).is_some_and(|c| matches!(&c.phase, crate::board::CheckPhase::Paused(w) if w == crate::board::MERGE_WAITS));
-    if merge_waits && (op == "resolve" || op == "recheck") { return Err(bad(format!("Nothing to do: {}", crate::board::MERGE_WAITS))); }
+    let merge_waits = crate::board::merge_waits(Some(step), snap.board_auto.checks.get(&key).and_then(|c| c.get(&id)));
+    if merge_waits && (op == "resolve" || op == "recheck" || op == "retry" && state == Some(TaskState::Check)) { return Err(bad(format!("Nothing to do: {}", crate::board::MERGE_WAITS))); }
     match op {
         "start" => {
             if step.status != Status::Todo { return Err(bad("That step is already started or done")); }

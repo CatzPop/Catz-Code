@@ -17,9 +17,10 @@ pub(super) fn end_of(snap: &Snapshot, path: &str, b: &Board, only: &dyn Fn(u32) 
     let (mut you, mut run) = (0, 0);
     for (id, x) in snap.board_tasks.get(path).into_iter().flatten().filter(|(id, _)| only(**id)) {
         let c = checks.and_then(|c| c.get(id));
-        match crate::board::shown_state(x, c) {
+        let ts = crate::board::shown_state(x, c);
+        match ts {
             T::Running => run += 1,
-            T::NeedsYou | T::Failed | T::Check if !crate::board::check_pending(x.state, c) => you += 1,
+            T::NeedsYou | T::Failed | T::Check if !crate::board::waits_on_dashboard(ts, b.step(*id), c) => you += 1,
             _ => {}
         }
     }

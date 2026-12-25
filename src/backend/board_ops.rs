@@ -2689,6 +2689,16 @@ mod tests {
         for id in [1, 2] { let g = gate(&three, id).unwrap(); assert!(g.phase == P::Fixing && g.result.is_none() && (g.attempt.fixes, g.attempt.asks) == (0, 0) && !ticked(&three, id), "{id}: {g:?}"); }
         assert!(b.board_mem.lock().unwrap()[&three].saved_look().worked == [1, 2]);
         assert!(gate(&three, 3).unwrap().phase == P::Passed && ticked(&three, 3), "a mere question leaves the pass alone");
+
+        // A follow-up in a step that was ticked off isn't the reviewer's: no call for it, and its gate doesn't move on to "reviewing". Any other turn is.
+        super::super::reviewer_on_that_sends_nothing(&home);
+        until("the reviewer is in use", &super::super::judge_on);
+        for (follow, phase) in [(true, P::Running), (false, P::Reviewing)] {
+            { let mut mem = b.board_mem.lock().unwrap(); let m = mem.get_mut(&three).unwrap(); m.gate_reset(2); if follow { m.was_through(2); } m.gate_begin(2, &GateCtx { effort: None, model: None, files: None, command: "x" }, now_ms()); }
+            crate::board::set_status(&three, 2, crate::board::Status::Done).unwrap();
+            assert!(b.board_review(&three, 2, "x", &result(0)).is_none(), "vouched for by its check");
+            assert!(gate(&three, 2).unwrap().phase == phase, "follow-up: {follow}");
+        }
         println!("whole way: ok");
     }
 

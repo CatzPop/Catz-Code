@@ -72,6 +72,7 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
 /// `--demo board`: sample boards for `--shot --view board` (never touches real files). The first project gets a staged
 /// board with every problem state; `board-plain` = one without stages (folds), `board-bad` = a file that doesn't parse,
 /// `board-none` = no boards at all, `board-memory` = the first one while Windows is low on memory instead of the limit pause, `board-trust` = its checks wait until the folder is trusted,
+/// `board-merge` = steps 1.2 (its chat ended; the map opens on it) and 2.1 (no chat) passed in their worktrees, and their merge waits for git,
 /// `board-stuck` / `board-stuck-git` = the first one with the note that nothing moves (`Backend::demo_stuck`).
 pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     use crate::board::{parse, Task, TaskState as T};
@@ -80,7 +81,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     snap.board_unverified.clear();
     if which == "board-none" { return; }
     let Some(p) = snap.projects.first().map(|p| p.path.clone()) else { return };
-    let (full, memory) = (matches!(which, "board" | "board-memory" | "board-trust" | "board-stuck" | "board-stuck-git"), which == "board-memory");
+    let (full, memory) = (matches!(which, "board" | "board-memory" | "board-trust" | "board-merge" | "board-stuck" | "board-stuck-git"), which == "board-memory");
     let raw = match which {
         "board-plain" => "# Board: Website relaunch\nMove the site to the new design.\n\n## [x] 1. Audit the old pages\nList every page and what links to it.\n\n## [x] 2. New layout and navigation\nHeader, footer, mobile menu.\n\n## [x] 3. Port the blog\nMarkdown posts with the old URLs kept.\n\n## [~] 4. Contact form that sends mail and survives a spam wave\nServer-side checks and a rate limit.\n\n## [ ] 5. Image pipeline\nResize on build, lazy-load.\n\n## [ ] 6. Redirects from the old URLs\nEvery old link keeps working.\n\n## [ ] 7. Launch checklist\nDNS, analytics, a rollback plan.\n",
         "board-bad" => "# Board: Space shooter\n\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [ ] 2. Player ship\nWASD movement, screen bounds.\n\n## [ ] 2. Shooting\nSpace fires bullets.\n\n## [?] 3. Enemies\nWaves.\n",
@@ -90,7 +91,9 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     // `board-long`: the real-life case of a long board planned one step per stage.
     let long: String = std::iter::once("# Board: Space trader\nA long board, planned one step per stage.\n".to_string()).chain((1..=30).map(|i| format!("\n# Stage {i}: Part {i}\n## [{}] {i}. Step number {i} of the plan\nWhat a fresh chat needs for step {i}.\n", if i <= 22 { 'x' } else if i == 23 { '~' } else { ' ' }))).collect();
     let raw = if which == "board-long" { long.as_str() } else { raw };
-    let b = parse(raw);
+    let merge = which == "board-merge";
+    let own_trees = raw.replace("Spawn enemies in", "Worktree: yes\nSpawn enemies in").replace("Files: server/\n", "Files: server/\nWorktree: yes\n");
+    let b = parse(if merge { &own_trees } else { raw });
     let mut tasks = b.tasks(|_| None);
     if which == "board-long" { tasks.insert(23, Task { state: T::Running, session: Some("demo-23".into()) }); }
     // The demo sessions keep their old names (demo-4 = step 1.2): `--demo many` fills in sessions demo-0..20.
@@ -122,7 +125,12 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
             (2001, mk(P::Paused("the retry could not be started".into()), "high", 0, 1, None)),
             // `Checks: shared`: one run under way that stands for steps 1.2 and 1.10; step 1.11's check (another command) waits its turn.
             (1010, mk(P::Running, "medium", 0, 0, None)), (1011, StepCheck { command: "cargo clippy".into(), ..mk(P::Queued, "low", 0, 0, None) })]));
-        snap.board_auto.runs.insert(p.clone(), CheckRun { steps: vec![1002, 1010], started: now_ms() - 6.3 * 60e3, usual: Some(8 * 60), limit: 25 * 60, overdue: false });
+        if merge {
+            snap.board_tasks.get_mut(&p).unwrap().insert(1002, Task { state: T::Check, session: Some("demo-4".into()) });
+            for id in [1002, 2001] { snap.board_auto.checks.get_mut(&p).unwrap().insert(id, mk(P::Paused(crate::board::MERGE_WAITS.into()), "medium", 0, 0, None)); }
+            snap.board_auto.trust_waits.insert(p.clone(), [(1002, None), (2001, None)].into());
+        }
+        snap.board_auto.runs.insert(p.clone(), CheckRun { steps: if merge { vec![1010] } else { vec![1002, 1010] }, started: now_ms() - 6.3 * 60e3, usual: Some(8 * 60), limit: 25 * 60, overdue: false });
     }
     snap.agents.insert(p.clone(), vec!["code-reviewer".into(), "game-designer".into()]);
     snap.boards.insert(p, Arc::new(b));
@@ -132,6 +140,9 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
         snap.boards.insert(p2, Arc::new(b));
     }
 }
+
+/// The phone page's boards on made-up projects (`phone::read::DEMO_BOARD`).
+pub fn demo_phone_board(snap: &mut Snapshot, which: &str) { demo_sessions(snap); demo_board(snap, which); }
 
 /// `--shot --demo many` only: replaces the session list with ~20 fake sessions across the projects, in mixed
 /// states, to check how the list and overview hold up with lots of tasks running. Drawn only, never acted on.

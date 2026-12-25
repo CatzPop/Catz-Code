@@ -513,6 +513,17 @@ impl CheckPhase {
 /// so the board doesn't count it as needing the user or offer "Resolve" or "Carry on" on it (a tap there started duplicate chats).
 pub fn check_pending(state: TaskState, check: Option<&StepCheck>) -> bool { state == TaskState::Check && check.is_some_and(|c| c.phase.pending()) }
 
+/// The step passed in its worktree and waits for git to be on in the project folder; its merge goes on by itself then (`AutoMem::merge_wait`). Nothing to
+/// resolve or run again. (Not with its `Worktree:` line taken out meanwhile: a chat may take it over then, `Backend::board_resolve`.)
+pub fn merge_waits(step: Option<&Step>, check: Option<&StepCheck>) -> bool {
+    step.is_some_and(|s| s.worktree) && check.is_some_and(|c| matches!(&c.phase, CheckPhase::Paused(w) if w == MERGE_WAITS))
+}
+
+/// How a step in the state `shown` (`shown_state`) is drawn: it waits on the dashboard, not the user. `check_pending`, or its merge waits.
+pub fn waits_on_dashboard(shown: TaskState, step: Option<&Step>, check: Option<&StepCheck>) -> bool {
+    check_pending(shown, check) || shown == TaskState::Check && merge_waits(step, check)
+}
+
 /// The state a step is shown in (PC board and phone). A [~] step without a chat counts as running, but when the board stopped on it
 /// (its check is paused, its retry didn't start) nobody works on it: it is shown as waiting for the user. Display only: the automation
 /// goes by `Task::state`.

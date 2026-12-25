@@ -224,12 +224,18 @@ pub(super) fn card_say(snap: &Snapshot, p: &Project, id: u32, which: Sect, ts: T
     let pend = pending(snap, p, ts, id);
     if which == Sect::Ok { return ("Needs your OK".into(), *TEXT); }
     if ts == TaskState::Done && unverified(snap, &p.path, id).is_some() { return ("Not verified".into(), YOU); }
-    let (say, col) = state_say(ts, pend, ts == TaskState::Check && chat.is_none());
+    let (say, col) = state_say(ts, pend, merge_waits(snap, p, id), ts == TaskState::Check && chat.is_none());
     if ts == TaskState::Running && !pend { return (chat.and_then(|c| snap.last_action.get(c)).map(|a| cut(a, 60)).unwrap_or_default(), col); }
     (say.to_string(), col)
 }
 
-pub(super) fn pending(snap: &Snapshot, p: &Project, ts: TaskState, id: u32) -> bool { crate::board::check_pending(ts, snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id))) }
+/// Step `id`, shown in the state `ts`, waits on the dashboard and not the user.
+pub(super) fn pending(snap: &Snapshot, p: &Project, ts: TaskState, id: u32) -> bool { let (st, c) = step_check(snap, p, id); crate::board::waits_on_dashboard(ts, st, c) }
+/// It passed, and its merge waits for git (`board::merge_waits`).
+pub(super) fn merge_waits(snap: &Snapshot, p: &Project, id: u32) -> bool { let (st, c) = step_check(snap, p, id); crate::board::merge_waits(st, c) }
+fn step_check<'a>(snap: &'a Snapshot, p: &Project, id: u32) -> (Option<&'a crate::board::Step>, Option<&'a crate::board::StepCheck>) {
+    (snap.boards.get(&p.path).and_then(|b| b.step(id)), snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)))
+}
 
 fn col_color(c: usize) -> Color32 { match c { DONE => OK, WORKING => BUSY, NEXT => *TEXT, _ => *DIM2 } }
 
