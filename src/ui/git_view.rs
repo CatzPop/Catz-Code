@@ -1164,6 +1164,11 @@ mod tests {
         g.tick("C:/p", "a.rs", false);
         assert_eq!(commit_op("m", &st, &on(&g)), GitOp::CommitPaths { msg: "m".into(), paths: v(&["b.rs", "new.rs"]), out: v(&["a.rs", "shots/"]) });
         assert_eq!(new_left_out(&st, &[2, 3]), None);
+        let squash = Status { files: v(&["a.rs", "theirs.rs", "mine.rs", "new.rs"]), untracked: 1, added: 2, squash: 1, ..Default::default() };
+        let g = GitUi::default();
+        let on: Vec<usize> = (0..4).filter(|&i| g.on("C:/p", &squash, i)).collect();
+        assert_eq!((&on[..], new_left_out(&squash, &on).as_deref()), (&[0, 1][..], Some("2 new files aren't ticked")), "a squash's new file starts ticked");
+        assert_eq!(commit_op("m", &squash, &[0, 1, 2]), GitOp::Commit { msg: "m".into(), new: v(&["theirs.rs", "mine.rs"]), out: v(&["new.rs"]) }, "and is named in the commit");
         let only_new = Status { files: v(&["x", "y"]), untracked: 2, ..Default::default() };
         assert_eq!(commit_op("m", &only_new, &[0]), GitOp::Commit { msg: "m".into(), new: v(&["x"]), out: v(&["y"]) });
     }
