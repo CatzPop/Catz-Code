@@ -638,13 +638,13 @@ pub fn run_timeout(mut cmd: std::process::Command, stdin_data: Option<String>, s
     let mut child = cmd.spawn().ok()?;
     #[cfg(windows)]
     adopt_child(&child);
+    let deadline = Instant::now().checked_add(Duration::from_secs(secs)); // (None: `NO_LIMIT`)
     if let (Some(data), Some(mut si)) = (stdin_data, child.stdin.take()) {
-        // (On a thread: a program that answers while it reads would wait for us as we wait for it.)
+        // (On a thread: a program that answers while it reads would wait for us as we wait for it, and one that never reads would hold us past the deadline.)
         std::thread::spawn(move || { let _ = si.write_all(data.as_bytes()); });
     }
     let pipes: Vec<Box<dyn OutPipe>> = vec![Box::new(child.stdout.take()?), Box::new(child.stderr.take()?)];
     let (mut out, mut err) = (vec![], vec![]);
-    let deadline = Instant::now().checked_add(Duration::from_secs(secs)); // (None: `NO_LIMIT`)
     let (status, whole) = drain_child(&mut child, pipes, || deadline.is_some_and(|d| Instant::now() >= d), |c| { let _ = c.kill(); wait_at_most(c, GONE_WAIT); },
         |i, b| if i == 0 { out.extend_from_slice(b) } else { err.extend_from_slice(b) });
     Some(match status {
@@ -805,6 +805,28 @@ pub(crate) mod tests_pipe {
         let (ok, out, _) = run_timeout(cmd(&format!("type \"{}\"", f.display())), None, 600).unwrap();
         let _ = fs::remove_file(&f);
         assert!(ok && out == text.as_bytes(), "{ok}, {} of {} bytes", out.len(), text.len());
+    }
+
+    /// A command that never reads what it is given (more than the pipe holds) is stopped at its limit like any other.
+    #[test]
+    fn a_command_that_never_reads_its_stdin_is_stopped() {
+        // (ping itself, not through cmd: only the process started here is stopped. It ends by itself, so a write that waits for it fails the test and doesn't hang it.)
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("ping.exe");
+        c.args(["-n", "120", "127.0.0.1"]).creation_flags(CREATE_NO_WINDOW);
+        let t = Instant::now();
+        let (ok, _, err) = run_timeout(c, Some("x".repeat(1 << 20)), 2).unwrap();
+        assert!(!ok && err == b"timed out" && t.elapsed() >= Duration::from_secs(2), "{ok} {:?} after {:?}", String::from_utf8_lossy(&err), t.elapsed());
+    }
+
+    /// Stdin arrives whole and ends, a short one and one so long that the command answers before it has read it all.
+    #[test]
+    fn a_command_gets_all_of_its_stdin() {
+        for lines in [1, 150_000] {
+            let text: String = (0..lines).map(|i| format!("{i}\r\n")).collect();
+            let (ok, out, _) = run_timeout(cmd("findstr ."), Some(text.clone()), 600).unwrap();
+            assert!(ok && out == text.as_bytes(), "{ok}, {} of {} bytes", out.len(), text.len());
+        }
     }
 
     #[test]
