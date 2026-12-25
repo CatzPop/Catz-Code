@@ -616,7 +616,7 @@ impl Ui {
         if self.demo.as_deref() == Some("max") { let mut s = (*snap).clone(); demo_max(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("empty") { let mut s = (*snap).clone(); s.projects.clear(); s.sessions.clear(); s.boards.clear(); s.board_tasks.clear(); snap = Arc::new(s); }
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }
-        if matches!(self.demo.as_deref(), Some("git" | "git-history" | "git-merge" | "git-gone" | "git-busy" | "git-ask")) { let mut s = (*snap).clone(); demo_git(&mut s, self.demo.as_deref() == Some("git-gone")); if self.demo.as_deref() == Some("git-ask") { demo_git_ask(&mut s); } snap = Arc::new(s); }
+        if matches!(self.demo.as_deref(), Some("git" | "git-history" | "git-merge" | "git-gone" | "git-busy" | "git-ask" | "git-far")) { let mut s = (*snap).clone(); demo_git(&mut s, self.demo.as_deref() == Some("git-gone")); if let Some(d @ ("git-ask" | "git-far")) = self.demo.as_deref() { demo_git_ask(&mut s, d == "git-far"); } snap = Arc::new(s); }
         if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); demo_usage(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("meters") { let mut s = (*snap).clone(); demo_limits(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("code") { let mut s = (*snap).clone(); s.code = Arc::new(s.sessions.iter().map(|x| (x.session_id.clone(), demo_code(&x.cwd))).collect()); snap = Arc::new(s); self.home.state().code.demo.get_or_insert_with(code_view::demo_editor); }

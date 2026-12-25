@@ -37,6 +37,7 @@ On Windows, stopping <code>git</code> ends only the small starter program; the r
 <li>Projects that were in your list before this rule came count as trusted.</li>
 <li>Board checks in that project wait for the same yes, since a board can name any command.</li>
 <li>Repositories inside a repository are left alone unless they are your own submodules.</li>
+<li>If a file in the project would send git to another PC, git is off in the whole project, even one you trust. The Git pane names the file and where it leads, and you can say yes to the repository it belongs to.</li>
 </ul>
 <div class="why"><span class="tag">Why ask at all</span>
 The app looks at every project by itself, all the time. Without the question, unpacking someone's archive into a listed project would be enough to run their program, without a click.

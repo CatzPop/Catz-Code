@@ -164,7 +164,7 @@ pub struct Header { pub label: String, pub pos: Pos2, pub count: Option<usize>, 
 
 /// The git line of a project box (`git.rs`): what the repo needs.
 #[derive(Clone, Debug, PartialEq)]
-pub struct GitLine { pub branch: String, pub changed: usize, pub ahead: u32, pub behind: u32, /** false = the branch tracks no remote */ pub upstream: bool, /** its remote branch isn't there (`git::Status::gone`): everything on it is still to push, uncounted */ pub gone: bool, /** git is off here until the user trusts the folder (`git::Status::ask`) */ pub ask: bool }
+pub struct GitLine { pub branch: String, pub changed: usize, pub ahead: u32, pub behind: u32, /** false = the branch tracks no remote */ pub upstream: bool, /** its remote branch isn't there (`git::Status::gone`): everything on it is still to push, uncounted */ pub gone: bool, /** git is off here until the user trusts the folder (`git::Status::ask`) */ pub ask: bool, /** with `ask`: not for that, but for a file in there (`git::Status::far`) */ pub far: bool }
 impl GitLine {
     /// Width the git words of this line ("6 files ↑1 ↓3", a check when in sync, a dash with no remote, an arrow alone when `gone`) need at the right end of a project row (an estimate, a little generous: the painter measures the real text).
     pub fn zone_w(&self) -> f32 {
@@ -971,7 +971,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             }
         }
         set_row_models(&mut l.chats[first_chat..]);
-        let git = c.snap.git.get(key).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream, gone: g.gone, ask: g.ask });
+        let git = c.snap.git.get(key).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream, gone: g.gone, ask: g.ask, far: g.far.is_some() });
         let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: (y - (C_STEP - C_H) * k).max(prect.max.y), needs, working, waiting, finished, planned: n_planned, quiet: false, unseen: items.iter().filter(|it| c.st.unseen.contains(&it.s.session_id)).count(), selected, folded, git, scale: k };
         if !key.is_empty() { l.news.push(NewBox { project: key.clone(), rect: pb.new_chat_rect() }); }
         l.projects.push(pb);
@@ -1265,7 +1265,7 @@ mod tests {
         assert!(l.projects.iter().any(|p| p.git.is_some()));
         // the widest git line there can be, and none at all, next to the demo's
         let mut wide = l.projects[0].clone();
-        wide.git = Some(GitLine { branch: "main".into(), changed: 123, ahead: 12, behind: 34, upstream: true, gone: false, ask: false });
+        wide.git = Some(GitLine { branch: "main".into(), changed: 123, ahead: 12, behind: 34, upstream: true, gone: false, ask: false, far: false });
         let mut bare = l.projects[0].clone();
         bare.git = None;
         for p in l.projects.iter().chain([&wide, &bare]) {

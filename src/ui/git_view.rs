@@ -107,6 +107,20 @@ fn trust_buttons(ui: &mut egui::Ui, project: &str, st: &Status) -> Option<String
     });
     hit
 }
+/// The page where a file keeps git off (`git::Far`): its heading, its lines (the last one says what to do), and the repo a yes is offered for.
+fn far_say(f: &crate::git::Far, project: &str) -> (&'static str, Vec<String>, Option<String>) {
+    if f.file.is_empty() { return ("Git can't look here right now", vec![project.into(), format!("{}. It is tried again by itself.", f.why.trim_end_matches('.'))], None); }
+    let rel = |p: &str| crate::code::short_path(p, project).replace('/', "\\");
+    let mut lines = vec![project.to_string(), format!("File: {}", rel(&f.file))];
+    if !f.to.is_empty() { lines.push(format!("Leads to: {}", f.to)); }
+    let yes = (!f.repo.is_empty()).then(|| rel(&f.repo));
+    let why = if f.to.is_empty() { "It could send git to another PC, where Windows signs in with your account." } else { "Git would go there, and Windows would sign in with your account." };
+    lines.push(format!("{why} So git is off in this whole project. {}", match &yes {
+        Some(n) => format!("If {n} is yours and you know this place, say yes: git then goes there, and the settings in {n} can start programs on this PC. If not, delete {n}, and git comes back by itself."),
+        None => "Take that link away, and git comes back by itself.".into(),
+    }));
+    (if f.to.is_empty() { "A file here can't be checked" } else { "A file here leads to another PC" }, lines, yes)
+}
 /// Changes a commit takes out of the way of a merge or a switch. Not where git is kept out of a repo inside this one: that stops both anyway
 /// (`git::stay_out`), and one git can't read stays in the list after every commit.
 fn commit_first(s: &Status) -> bool { s.tracked() > 0 && s.closed.is_empty() }
@@ -183,7 +197,7 @@ pub(super) fn commit_block(st: Option<&Status>, project: &str, worktree: bool, p
     match st {
         _ if worktree => Some("This chat works in its own git worktree, which the Git pane doesn't show"),
         None => Some("This chat's folder is not in a git repository"),
-        Some(st) if !st.far.is_empty() => Some("Git is off here: a file in this folder leads to another PC. Its Git pane says which"),
+        Some(st) if st.far.is_some() => Some("Git is off here: this folder's Git pane says why"),
         Some(st) if st.ask => Some("Git is off here until you say that you trust this folder: open its Git pane"),
         Some(st) if files_to_tick(st, project, paths).is_empty() && !in_folders(st, project, paths).is_empty() => Some("These files are in a new folder and git hasn't listed them. Try again in a moment, or tick the folder in the Git pane"),
         Some(st) if files_to_tick(st, project, paths).is_empty() => Some("Nothing to commit: none of these files has changes any more"),
@@ -401,7 +415,7 @@ impl Ui {
     pub(super) fn git_project(&self, snap: &Snapshot, p: &str) -> String {
         if !p.is_empty() && snap.git.contains_key(p) { return p.to_string(); }
         let first = |f: &dyn Fn(&Status) -> bool| snap.projects.iter().find(|x| snap.git.get(&x.path).is_some_and(f)).map(|x| x.path.clone());
-        if self.demo.as_deref() == Some("git-ask") { return first(&|s| s.ask).unwrap_or_default(); }
+        if matches!(self.demo.as_deref(), Some("git-ask" | "git-far")) { return first(&|s| s.ask).unwrap_or_default(); }
         first(&needs_something).or_else(|| first(&|_| true)).unwrap_or_else(|| p.to_string())
     }
 
@@ -963,10 +977,12 @@ impl Ui {
         ui.add_space(28.0);
         ui.horizontal(|ui| { ui.add_space(pad); ui.vertical(|ui| {
             ui.set_width(w);
-            if !st.far.is_empty() {
-                ui.label(RichText::new("A file here leads to another PC").font(semibold(20.0)).color(TEXT));
+            if let Some(f) = &st.far {
+                let (head, lines, yes) = far_say(f, project);
+                ui.label(RichText::new(head).font(semibold(20.0)).color(TEXT));
                 ui.add_space(4.0);
-                ui.label(RichText::new(&st.far).size(13.0).color(TEXT));
+                for (i, l) in lines.iter().enumerate() { if i == lines.len() - 1 { ui.add_space(6.0); } ui.add(egui::Label::new(RichText::new(l).size(13.0).color(if i == lines.len() - 1 { DIM } else { TEXT })).wrap()); }
+                if let Some(name) = yes { ui.add_space(12.0); if button(ui, &format!("I trust {name}"), Btn::Primary, true).on_hover_text(&f.repo).clicked() { self.trust(project, &f.repo); } }
                 return;
             }
             ui.label(RichText::new("Do you trust this folder?").font(semibold(20.0)).color(TEXT));
@@ -1111,6 +1127,17 @@ mod tests {
         assert_eq!(block(Some(&Status { ask: true, ..Default::default() }), false, "c:/p/src/b.rs"), Some("Git"), "not trusted yet: nothing is known");
         let sub = Status { files: v(&["src/a.rs", "app/src/a.rs"]), prefix: "app/".into(), ..Default::default() };
         assert_eq!(files_to_tick(&sub, "C:\\P\\app", &v(&["c:/p/app/src/a.rs"])), [1], "a project in a folder of the repo");
+    }
+
+    #[test]
+    fn a_file_that_leads_away_is_named_and_its_repo_can_be_trusted() {
+        let f = crate::git::Far { file: "C:\\P\\got\\.git\\config".into(), to: r"\\nas\git\inc".into(), repo: "C:\\P\\got".into(), why: "w".into() };
+        let (head, lines, yes) = far_say(&f, "C:\\P");
+        assert!(head.contains("another PC") && lines[1] == "File: got\\.git\\config" && lines[2].ends_with(r"\\nas\git\inc") && yes.as_deref() == Some("got"), "{lines:?}");
+        assert!(far_say(&crate::git::Far { repo: String::new(), ..f.clone() }, "C:\\P").2.is_none(), "a junction: no yes helps");
+        assert!(far_say(&crate::git::Far { to: String::new(), ..f }, "C:\\P").0.contains("can't be checked"));
+        let (head, lines, yes) = far_say(&crate::git::Far { why: "git took too long".into(), ..Default::default() }, "C:\\P");
+        assert!(!head.contains("PC") && lines[1].starts_with("git took too long.") && yes.is_none());
     }
 
     #[test]

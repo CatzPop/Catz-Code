@@ -881,12 +881,13 @@ pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
         }
     };
     // Git stays out of the repos inside this one; then the user's own submodules among the paths.
-    let l = match crate::git::links(Path::new(root)) { Ok(l) => l, Err(e) => return format!("git failed: {e}") };
+    let mut l = match crate::git::links(Path::new(root)) { Ok(l) => l, Err(e) => return format!("git failed: {e}") };
+    l.show_hidden();
     let at = l.at(Path::new(root));
     let asked = |link: &String| { let link = link.to_lowercase(); paths.iter().any(|p| { let p = format!("{at}/{p}").to_lowercase(); let p = p.trim_matches('/'); link == p || link.starts_with(&format!("{p}/")) }) };
     let ours: Vec<String> = l.ours.iter().filter(|p| asked(p)).cloned().collect();
     let mut text = match run(&[CALM[0], CALM[1], "diff", "--no-color", NESTED, PATCH[0], PATCH[1], base], &[&specs[..], &crate::git::but(&l.ours)].concat()) { Ok(t) => t, Err(e) => return e };
-    if !ours.is_empty() { match run(&["diff", "--no-color", "--ignore-submodules=none", PATCH[0], PATCH[1], base], &crate::git::only(&ours)) { Ok(t) => text.push_str(&t), Err(e) => return e } }
+    if !ours.is_empty() { match run(&["diff", "--no-color", PATCH[0], PATCH[1], base], &crate::git::only(&ours)) { Ok(t) => text.push_str(&t), Err(e) => return e } }
     match run(&["ls-files", "--others", "--exclude-standard"], &specs) {
         Ok(l) => for f in l.lines().filter(|l| !l.is_empty()) { text.push_str(&format!("new file (untracked): {f}\n")); },
         Err(e) => text.push_str(&format!("{e}\n")),

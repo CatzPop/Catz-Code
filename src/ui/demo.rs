@@ -325,10 +325,12 @@ pub(super) fn demo_chat_terms(project: &str) -> Vec<terminal_view::TermItem> {
 /// `--demo git`: the home demo's data with one big repo (Beyond: 21 changed files from three chats and nobody, a commit to push),
 /// for `--shot --view git`. Never touches git. `gone` (`--demo git-gone`): nothing changed, and the branch was deleted on the remote.
 /// Both have a repo of somebody else in the project, with the button that says yes to it (`gone`: five of them).
-/// `--demo git-ask`: the first project isn't trusted yet.
-pub(super) fn demo_git_ask(snap: &mut Snapshot) {
+/// `--demo git-ask`: the first project isn't trusted yet. `far` (`--demo git-far`): it is, but a file in it leads to another PC.
+pub(super) fn demo_git_ask(snap: &mut Snapshot, far: bool) {
     let Some(path) = snap.projects.first().map(|p| p.path.clone()) else { return };
-    if let Some(g) = Arc::make_mut(&mut snap.git).get_mut(&path) { *g = crate::git::Status { ask: true, branch: "main".into(), ..Default::default() }; }
+    if let Some(g) = Arc::make_mut(&mut snap.git).get_mut(&path) { let at = |f: &str| format!("{path}\\{f}");
+        let far = far.then(|| crate::git::Far { file: at("vendor\\tiles\\.git\\config"), to: r"\\nas\git\shared.inc".into(), repo: at("vendor\\tiles"), why: String::new() });
+        *g = crate::git::Status { far, ask: true, branch: "main".into(), ..Default::default() }; }
 }
 pub(super) fn demo_git(snap: &mut Snapshot, gone: bool) {
     let Some((mut d, _)) = crate::home_demo::demo_by_name("home") else { return };

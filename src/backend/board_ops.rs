@@ -401,7 +401,7 @@ pub(super) fn commits_fact(commits: &[Commit], own: Option<&[String]>) -> Option
 /// What the reviewer is told where git is off (`trust`): no word about commits must not pass for "nothing was committed".
 pub(super) fn git_off_fact(dir: &str) -> Option<String> {
     crate::trust::asks(std::path::Path::new(dir)).then(|| "The dashboard doesn't run git in this folder until the user says that they trust it, so nothing here can show whether the step's work is committed.".into())
-        .or_else(|| crate::git::far(std::path::Path::new(dir)).err().map(|why| format!("The dashboard runs no git in this folder, so nothing here can show whether the step's work is committed. {why}")))
+        .or_else(|| crate::git::far(std::path::Path::new(dir)).err().map(|f| format!("The dashboard runs no git in this folder, so nothing here can show whether the step's work is committed. {}", f.why)))
 }
 
 /// What the reviewer is told when the step's own files (`own`) are Roblox Studio code: named `studio/...`, with no such folder in `dir`.

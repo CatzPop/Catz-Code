@@ -88,7 +88,11 @@ impl Backend {
         // Not trusted yet: no git, only the question (where there is a repo at all).
         let dir = std::path::Path::new(project);
         if crate::trust::check(dir).is_err() { let real = std::fs::canonicalize(dir).ok()?; return crate::trust::repo_of(&real).map(|r| git::Status { ask: true, branch: crate::util::git_branch(&real.to_string_lossy()).unwrap_or_default(), prefix: real.strip_prefix(r).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default(), ..Default::default() }); }
-        if let Err(far) = git::far(dir) { return Some(git::Status { ask: true, far, branch: crate::util::git_branch(project).unwrap_or_default(), ..Default::default() }); }
+        if let Err(far) = git::far(dir) {
+            // (It couldn't be told just now: what was known a moment ago stays.)
+            if far.file.is_empty() { if let Some(s) = self.git_out.lock().unwrap().1.get(project).filter(|s| !s.ask) { return Some(s.clone()); } }
+            return Some(git::Status { ask: true, far: Some(far), branch: crate::util::git_branch(project).unwrap_or_default(), ..Default::default() });
+        }
         let repo = self.git_repo(project)?;
         if !PASSIVE.load(Ordering::Relaxed) { git::free_index(&repo.own); }
         let mut s = git::status(project, &repo);
@@ -129,7 +133,7 @@ impl Backend {
     pub fn trust_folder(&self, project: &str, folder: &str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let (me, p, f) = (self.arc(), project.to_string(), folder.to_string());
-        std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
+        std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { git::look_again(); me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
     }
 
     /// What is running on this project's repo right now ("Pushing…"), for the Git pane; see `busy_say`.
