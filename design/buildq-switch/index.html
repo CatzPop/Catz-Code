@@ -1,0 +1,41 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Build queue switch: 3 places</title>
+<!-- Drawn on now.png: CATZ_PUBLIC=1 SHOT_NO_TOASTS=1 catz-code --shot now.png --view home-home-2 --size 1440x900 (made-up demo chats). -->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#1b1c20;color:#eee;font:15px/1.45 "Segoe UI",sans-serif}
+main{width:1916px;padding:20px 10px 60px;zoom:.98}h1{font-size:24px;margin:0 0 4px}h2{font-size:21px;margin:44px 0 4px}p{margin:0 0 12px;color:#b9bbc2;max-width:1400px}
+.pair{display:flex;gap:20px;align-items:flex-start}.cap{font-size:14px;color:#b9bbc2;margin:0 0 6px}
+.f{position:relative;overflow:hidden;background:#000 url(now.png) 0 0 no-repeat;border:1px solid #3a3c43;flex:none}.full{width:1440px;height:900px}.side{width:436px;height:900px}
+.a{position:absolute}.new{outline:2px dashed #e86fd0;outline-offset:3px;border-radius:9px}
+.bg{background:#0b0d12}.chip{height:28px;display:flex;align-items:center;gap:7px;padding:0 10px;border-radius:8px;font-size:13px;color:#9a9ea9;white-space:nowrap}
+.chip.on{background:#24272c;border:1px solid #3b3f48;color:#eef0f5}.car{width:0;height:0;border:4px solid transparent;border-top:5px solid #8b8f9a;margin-top:4px}
+.menu{background:#1a1d26;border:1px solid #2e323d;border-radius:8px;padding:8px;width:330px;box-shadow:0 8px 24px #000a}
+.menu small{display:block;color:#7d818c;font-size:11px;font-weight:600;padding:2px 9px 5px}.it{border-radius:7px;padding:6px 10px 7px 32px;position:relative;font-size:14px;line-height:1.3}
+.it i{display:block;font-style:normal;font-size:12.5px;color:#8f939e}.it.on{background:#2c303a}.it.on:before{content:"";position:absolute;left:12px;top:10px;width:5px;height:9px;border:solid #eef0f5;border-width:0 2px 2px 0;transform:rotate(42deg)}
+.strip{left:0;top:828px;width:435px;height:72px;background:#0b0d12;border-top:1px solid #262a33;padding:6px 10px}.strip div:first-child{font-size:13px;color:#9a9ea9;margin:0 0 4px 4px}
+.seg{display:flex;gap:4px}.seg b{flex:auto;text-align:center;font-weight:400;font-size:13px;line-height:32px;height:32px;border-radius:8px;color:#9a9ea9}.seg b.on{background:#24272c;border:1px solid #3b3f48;line-height:30px;color:#eef0f5}
+.word{font-size:13.5px;text-align:right;height:22px;line-height:22px;padding-right:1px}
+</style><main>
+<h1>Where the build queue's switch goes</h1>
+<p>Dashed pink = new, everything else is today's app with made-up chats. Left: the switch in use. Right: the sidebar while builds are paused. The four choices are the same in all three: Automatic, One at a time, Full speed, Pause.</p>
+
+<h2>1. Button in the sidebar's header (my pick)</h2>
+<p>Always in the same place and takes no room from the chats. It names the mode, so a pause you forgot shows. Costs two clicks. A narrow sidebar shortens it to "Builds", or "Paused".</p>
+<div class="pair"><div><div class="cap">Click on "Builds" opens the list</div><div class="f full">
+<div class="a chip on new" style="left:88px;top:53px">Builds: automatic<span class="car"></span></div><div class="a menu new" style="left:88px;top:90px" data-menu></div></div></div>
+<div><div class="cap">Paused</div><div class="f side"><div class="a chip on new" style="left:88px;top:53px">Builds: paused<span class="car"></span></div><div data-paused></div></div></div></div>
+
+<h2>2. Strip at the bottom of the sidebar</h2>
+<p>One click, and it also says how many builds run and wait. Costs about two and a half chat rows, all the time.</p>
+<div class="pair"><div><div class="cap">Click a mode</div><div class="f full"><div class="a strip"><div>Builds: 1 running, 2 waiting</div><div class="seg new"><b class="on">Automatic</b><b>One at a time</b><b>Full speed</b><b>Pause</b></div></div></div></div>
+<div><div class="cap">Paused</div><div class="f side"><div class="a strip"><div>Builds: paused, 2 waiting</div><div class="seg new"><b>Automatic</b><b>One at a time</b><b>Full speed</b><b class="on">Pause</b></div></div><div data-paused></div></div></div></div>
+
+<h2>3. On the build itself</h2>
+<p>Click the word "building 41%" or "2nd in line" in a chat's row. Nothing new on screen until then. But with no build running or waiting there is nothing to click, so you can't pause ahead, and a forgotten pause doesn't show.</p>
+<div class="pair"><div><div class="cap">Click on "building 41%"</div><div class="f full"><div class="a new" style="left:336px;top:564px;width:82px;height:21px"></div>
+<div class="a menu new" style="left:336px;bottom:342px"><div style="padding:3px 10px 9px;font-size:13px;color:#b9bbc2;border-bottom:1px solid #2e323d;margin-bottom:8px">cargo build --release<br>9 min so far, about 13 min left</div><div data-menu></div></div></div></div>
+<div><div class="cap">Paused: the waiting rows say it, as today</div><div class="f side"><div data-paused></div><div class="a new" style="left:334px;top:314px;width:85px;height:21px"></div></div></div></div>
+</main><script>
+const M=[['Automatic','One at a time while you use the PC, up to three when you are away 10 minutes'],['One at a time','Also while you are away. After 3 minutes of one build a second may join'],['Full speed','Up to three at once on the whole processor, also while you work'],['Pause','New builds wait, also yours and the board checks. Running ones finish']];
+document.querySelectorAll('[data-menu]').forEach(e=>e.innerHTML='<small>RUST BUILDS ON THIS PC</small>'+M.map((m,i)=>`<div class="it ${i?'':'on'}">${m[0]}<i>${m[1]}</i></div>`).join(''));
+document.querySelectorAll('[data-paused]').forEach(e=>e.innerHTML='<div class="a bg word" style="left:317px;top:313px;width:100px;color:#8b8f9a">builds paused</div>');
+</script></html>
