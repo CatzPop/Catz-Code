@@ -132,7 +132,7 @@ fn owed_from_json(v: &Value) -> Option<(crate::gate::Action, bool)> {
     Some((a, v["merged"].as_bool().unwrap_or(false)))
 }
 
-/// `board-checks.json`: every step's gate with what it still owes ("owed", "reopen"), how long the shared runs took ("times"), and the
+/// `board-checks.json`: every step's gate with what it still owes ("owed", "reopen", "merge"), how long the shared runs took ("times"), and the
 /// started steps whose [~] isn't in BOARD.md yet ("starts").
 pub(super) fn board_checks_json(mem: &HashMap<String, crate::board::AutoMem>) -> Value {
     let (mut projects, mut times, mut starts) = (serde_json::Map::new(), serde_json::Map::new(), serde_json::Map::new());
@@ -144,6 +144,7 @@ pub(super) fn board_checks_json(mem: &HashMap<String, crate::board::AutoMem>) ->
                 let Some(g) = steps.get_mut(&id.to_string()) else { continue };
                 if let Some(a) = o.action.as_ref().and_then(|(a, merged)| owed_to_json(a, *merged)) { g["owed"] = a; }
                 if o.reopen { g["reopen"] = json!(true); }
+                if let Some(c) = &o.merge { g["merge"] = json!(c); }
             }
             projects.insert(path.clone(), Value::Object(steps));
         }
@@ -159,7 +160,7 @@ pub(super) fn board_mem_from(v: &Value, auto: &Value) -> HashMap<String, crate::
     let mut mem: HashMap<String, crate::board::AutoMem> = v["projects"].as_object().into_iter().flatten().filter_map(|(path, steps)| {
         let gates: HashMap<u32, crate::board::StepCheck> = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, check_from_json(c)?))).collect();
         // What a gate still owes (missing = nothing, as in a file from before this was saved).
-        let owed = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, crate::board::Owed { action: owed_from_json(&c["owed"]), reopen: c["reopen"].as_bool().unwrap_or(false) }))).collect();
+        let owed = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, crate::board::Owed { action: owed_from_json(&c["owed"]), reopen: c["reopen"].as_bool().unwrap_or(false), merge: vstr(c, "merge").map(String::from) }))).collect();
         (!gates.is_empty()).then(|| { let mut m = crate::board::AutoMem::with_gates(gates); m.restore_owed(crate::board::SavedOwed { gates: owed, starts: vec![] }); (path.clone(), m) })
     }).collect();
     // Started steps whose [~] still has to be written.
@@ -756,7 +757,7 @@ mod saved_file_tests {
         let owes = |why: &str| json!({ "phase": "paused", "reason": why, "reopen": true });
         let mut m = board_mem_from(&json!({ "projects": { "P": { "1": gate("new") } } }), &json!({}));
         merge_board_mem(&mut m, mem(json!({ "projects": { "P": { "1": owes("old"), "2": owes("old") } }, "starts": { "P": [5] } })));
-        assert_eq!(m["P"].saved_owed(), crate::board::SavedOwed { gates: vec![(2, crate::board::Owed { action: None, reopen: true })], starts: vec![5] });
+        assert_eq!(m["P"].saved_owed(), crate::board::SavedOwed { gates: vec![(2, crate::board::Owed { action: None, reopen: true, merge: None })], starts: vec![5] });
     }
 
     /// What still waited for BOARD.md at the quit is due at the first look after the start.
@@ -809,6 +810,12 @@ mod saved_file_tests {
         for a in [Action::Done, fix, Action::Ask { prompt: "p".into() }, Action::Retry { effort: "high".into(), model: None }, Action::Retry { effort: "high".into(), model: Some("opus".into()) }, Action::Resume, Action::Pause { reason: "r".into() }] {
             assert_eq!(owed_from_json(&owed_to_json(&a, true).unwrap()), Some((a, true)));
         }
-        assert_eq!(Owed { action: owed_from_json(&json!({ "do": "later" })), reopen: false }, Owed::default());
+        assert_eq!(Owed { action: owed_from_json(&json!({ "do": "later" })), reopen: false, merge: None }, Owed::default());
+        // A merge that waits, with the commit that was checked (a file from before has no such key: nothing waits).
+        let mut m = crate::board::AutoMem::default(); m.gate_begin(1, &crate::board::GateCtx { effort: None, model: None, files: None, command: "x" }, 1.0); m.check_tip(1, "c1".into()); assert!(m.merge_wait(1, 2.0));
+        let mut v = board_checks_json(&HashMap::from([("P".to_string(), m)]));
+        let back = |v: &Value| { let m = board_mem_from(v, &json!({})); (m["P"].merge_stands(1), m["P"].saved_owed().gates) };
+        assert_eq!(back(&v), (true, vec![(1, Owed { merge: Some("c1".into()), ..Default::default() })]));
+        v["projects"]["P"]["1"].as_object_mut().unwrap().remove("merge"); assert_eq!(back(&v), (false, vec![]));
     }
 }

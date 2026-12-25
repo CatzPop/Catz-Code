@@ -189,10 +189,12 @@ pub struct AutoMem {
     pub far: std::collections::HashMap<u32, Option<String>>,
     /// Set by the backend before each look: the steps in whose folder nobody has looked yet for such a file (`Backend::git_far`). Their checks wait for that moment, and nothing says so.
     pub unlooked: std::collections::HashSet<u32>,
-    /// Set by the backend before each look: git is off in the project folder itself, or may be. The merge of a worktree step waits for that (`merge_waits`).
-    pub main_off: bool,
-    /// Worktree steps whose check passed while git was off in the project folder (memory only): it waits in the queue and runs once more before the merge.
-    merge_waits: std::collections::HashSet<u32>,
+    /// Set by the backend before each look: is git off in the project folder itself? None = nobody has looked yet. The merge of a worktree step waits for that (`merges`).
+    pub main_off: Option<bool>,
+    /// Worktree steps that passed while git was off in the project folder: their gate is paused (`MERGE_WAITS`) until their work can be merged. Saved with the gate.
+    merges: std::collections::HashMap<u32, MergeWait>,
+    /// The commit of a worktree step's branch when its last check began (memory only): what that check speaks for.
+    tips: std::collections::HashMap<u32, String>,
     /// Set by the backend before each look: this run of the app was started after a crash. Only such a restart counts against `RESTART_TRIES`.
     pub after_crash: bool,
     /// Steps whose check a crash cut short and that wait in the queue while checks are held (memory only): their try counts once it begins (`check_began`).
@@ -244,13 +246,20 @@ struct StartMark {
     written: bool,
 }
 
-/// What the gate still owes one step because BOARD.md couldn't be read or written.
+/// A step that passed and whose merge waits. Neither a check that waits its turn nor an undone action: it stands for as long as its gate does (`at`), so when its chat
+/// works again, or it is checked again, the wait is over and the new work goes through the gate like any other.
+#[derive(Clone, Debug)]
+struct MergeWait { /** the commit that was checked; empty = not known, so it is checked again first */ commit: String, at: f64, /** the next try once git is on (ms; infinite while one is under way) */ next: f64 }
+
+/// What the gate still owes one step because BOARD.md couldn't be read or written, or its merge has to wait.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Owed {
     /// The action to carry out, and whether the step's worktree is merged already.
     pub action: Option<(crate::gate::Action, bool)>,
     /// Its [x] has to come off.
     pub reopen: bool,
+    /// It passed and waits for its merge: the commit that was checked (`MergeWait`).
+    pub merge: Option<String>,
 }
 
 /// All that waits for BOARD.md on one board, to save: per step with a gate, and the started steps that still read [ ] (both sorted).
@@ -329,6 +338,8 @@ pub const RESTART_TRIES: u32 = 2;
 pub const STOPPED: &str = "you stopped its check; use \"Re-run check\" to run it again";
 /// A check that never gave a result (`AutoMem::reclaim_lost_run`, `reclaim_lost_solos`).
 pub const LOST: &str = "its check never reported back; use \"Re-run check\" to run it again";
+/// It passed in its worktree while git was off in the project folder (`AutoMem::merge_wait`). (Not "merging": `worktree_merge` reads that as a failed merge.)
+pub const MERGE_WAITS: &str = "it passed, but git is off in the project folder (its Git pane says why); its work goes into the main tree by itself once git is on there";
 /// Its chat stopped early at a fix, and nothing goes on by itself (`gate_look`).
 pub const CHAT_ENDED: &str = "its chat stopped early, so nothing was checked again; tell the chat to go on, or use \"Re-run check\"";
 /// How long past its time limit a check may take before it counts as lost (seconds).
@@ -383,7 +394,7 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     let mut settled = true;
     // The steps whose check is still being decided: each may yet be reopened, so what depends on it doesn't start (`waits_on_check`). A step
     // held that way isn't in the startable set, so the set changes and the settle time starts over once the check is through.
-    let deciding: Vec<u32> = mem.gates.iter().filter(|(_, g)| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting)).map(|(id, _)| *id).collect();
+    let deciding: Vec<u32> = mem.gates.iter().filter(|(_, g)| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting)).map(|(id, _)| *id).chain(mem.merges.keys().copied().filter(|id| mem.merge_stands(*id))).collect();
     // So does one the gate isn't through with because BOARD.md couldn't be written: its [x] still has to come off, or its worktree to be merged.
     let unsettled: Vec<u32> = deciding.iter().chain(mem.undone.keys()).chain(mem.reopen.keys()).copied().collect();
     let by_check = |id: u32| unsettled.iter().any(|g| waits_on_check(b, id, *g));
@@ -567,7 +578,7 @@ impl AutoMem {
     pub fn check_began(&mut self, id: u32, now: f64) {
         self.began.insert(id, now);
         self.checked.insert(id, now);
-        self.merge_waits.remove(&id);
+        self.tips.remove(&id);
         if self.requeued.remove(&id) && let Some(g) = self.gates.get_mut(&id) { g.attempt.restarts += 1; }
     }
     /// The user asked for step `id`'s check: it has its fix rounds and its tries after a crash again.
@@ -637,19 +648,52 @@ impl AutoMem {
     /// Step `id`'s check runs again as it is (the gate said so): back in the queue, whatever it was doing.
     pub fn gate_requeue(&mut self, id: u32, now: f64) { self.ran.remove(&id); if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Queued; g.at = now; } }
     /// Git is off in the folder where step `id`'s check runs (`untrusted`, `far`), or may be.
-    fn folder_off(&self, id: u32) -> bool { self.untrusted || self.far.contains_key(&id) || self.unlooked.contains(&id) || self.merge_held(id) }
-    fn merge_held(&self, id: u32) -> bool { self.main_off && self.merge_waits.contains(&id) }
-    /// Step `id`'s check passed in its worktree, but git is off in the project folder, so it can't be merged: its check waits for that and then runs again, on what is there by then.
-    pub fn merge_wait(&mut self, id: u32, now: f64) { self.gate_requeue(id, now); self.merge_waits.insert(id); self.main_off = true; }
+    fn folder_off(&self, id: u32) -> bool { self.untrusted || self.far.contains_key(&id) || self.unlooked.contains(&id) }
+    /// The check of step `id` that has just begun speaks for this commit of its branch.
+    pub fn check_tip(&mut self, id: u32, commit: String) { self.tips.insert(id, commit); }
+    /// Step `id` passed in its worktree, but git is off in the project folder, so it can't be merged now. True = it waits from now on (tell the user); false = it did already, or its gate is gone.
+    pub fn merge_wait(&mut self, id: u32, now: f64) -> bool {
+        if self.merge_stands(id) { return false; }
+        let Some(g) = self.gates.get_mut(&id) else { return false };
+        // (No result: a chat that works on now is at new work, not at a reviewer's doubt, `runs_again`.)
+        g.phase = CheckPhase::Paused(MERGE_WAITS.into()); g.at = now; g.result = None;
+        self.merges.insert(id, MergeWait { commit: self.tips.remove(&id).unwrap_or_default(), at: now, next: 0.0 });
+        true
+    }
+    pub fn merge_stands(&self, id: u32) -> bool { self.merges.get(&id).is_some_and(|w| self.gates.get(&id).is_some_and(|g| g.at == w.at)) }
+    /// Step `id`'s merge can go, and its branch is at `tip` now. True = that is the commit that was checked: it counts as passed again, and nothing waits. False = it has to be checked again.
+    pub fn merge_go(&mut self, id: u32, tip: Option<&str>) -> bool {
+        let same = self.merges.remove(&id).is_some_and(|w| tip.is_some_and(|t| !t.is_empty() && t == w.commit));
+        if same && let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Passed; }
+        same
+    }
+    /// A try is over: the next one, if it still waits (BOARD.md was locked, git went off again), comes a moment later.
+    pub fn merge_tried(&mut self, id: u32, now: f64) { if let Some(w) = self.merges.get_mut(&id) { w.next = now + UNDONE_MS; } }
+    /// The merges to try now, each handed out once: git is on in the project folder as far as the last look goes, and the step's chat isn't at work.
+    /// Forgotten: one whose gate moved on, whose step is gone or back on "to do" (its gate goes too).
+    pub fn merges_due(&mut self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> Vec<u32> {
+        if !b.errors.is_empty() { return vec![]; }
+        for id in self.merges.keys().copied().collect::<Vec<_>>() {
+            let stands = self.merge_stands(id);
+            if stands && b.step(id).is_some_and(|s| s.status != Status::Todo) { continue; }
+            self.merges.remove(&id);
+            if stands { self.gates.remove(&id); }
+        }
+        if self.untrusted || self.main_off != Some(false) { return vec![]; }
+        let mut due: Vec<u32> = self.merges.iter_mut().filter(|(id, w)| now >= w.next && !matches!(chats.get(id), Some(ChatState::Busy | ChatState::NeedsYou))).map(|(id, w)| { w.next = f64::INFINITY; *id }).collect();
+        due.sort();
+        due
+    }
     /// Step `id`'s check doesn't begin now if it has a command: memory is low, or git is off in its folder.
     fn check_held(&self, id: u32) -> bool { self.low_mem || self.folder_off(id) }
     /// A check of step `id` may be wanted soon, or waits or runs: its chat is at work or has just finished, or a restart cut its check short. (Its folder is kept looked at then.)
     pub fn under_way(&self, id: u32) -> bool {
         self.worked.contains(&id) || self.fin.contains_key(&id) || self.gates.get(&id).is_some_and(|g| g.phase.pending() || matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED))
     }
-    /// The steps whose check waits for the user to do something about their folder, and why (`far`).
+    /// The steps whose check, or merge, waits for the user to do something about their folder, and why (`far`).
     pub fn git_waits(&self) -> std::collections::BTreeMap<u32, Option<String>> {
-        self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && (self.untrusted || self.far.contains_key(id) || self.merge_held(**id))).map(|(id, _)| (*id, self.far.get(id).cloned().flatten())).collect()
+        let held = self.merges.keys().filter(|id| (self.untrusted || self.main_off == Some(true)) && self.merge_stands(**id)).map(|id| (*id, None));
+        self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && (self.untrusted || self.far.contains_key(id))).map(|(id, _)| (*id, self.far.get(id).cloned().flatten())).chain(held).collect()
     }
     /// A board without `Checks: shared`: step `id`'s check, one with a command, has to wait its turn. While it is held (`check_held`), and after that until the checks
     /// held for memory are through: all at once they would fill it again. One that waits for its own folder holds up no other.
@@ -703,9 +747,9 @@ impl AutoMem {
         self.gates.retain(|id, g| !(todo(id) && (g.phase == CheckPhase::Queued || matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED))));
         self.requeued.retain(|id| self.gates.contains_key(id));
     }
-    /// Steps that wait their turn but have no check command any more (its line was taken out), lowest first.
-    pub fn unchecked_queued(&self, b: &Board) -> Vec<u32> {
-        let mut v: Vec<u32> = self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && b.step(**id).is_some() && b.check_for(**id).is_none() && !self.merge_held(**id)).map(|(id, _)| *id).collect();
+    /// Steps that wait their turn but have no check command any more (its line was taken out), lowest first. (Not while its chat is at work again, as in `next_solo`: what follows may be its merge.)
+    pub fn unchecked_queued(&self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>) -> Vec<u32> {
+        let mut v: Vec<u32> = self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && b.step(**id).is_some() && b.check_for(**id).is_none() && !matches!(chats.get(id), Some(ChatState::Busy | ChatState::NeedsYou))).map(|(id, _)| *id).collect();
         v.sort();
         v
     }
@@ -845,7 +889,7 @@ impl AutoMem {
     pub fn set_note(&mut self, id: u32, note: Option<&str>) { self.notes.insert(id, note.unwrap_or("").to_string()); }
     pub fn note(&self, id: u32) -> Option<&str> { self.notes.get(&id).map(String::as_str) }
     /// Take the gate of step `id` away: a fresh start of the step begins at its own effort with all its fix rounds.
-    pub fn gate_reset(&mut self, id: u32) { self.solo_drop(id); self.notes.remove(&id); self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); self.began.remove(&id); self.checked.remove(&id); self.ahead.remove(&id); self.requeued.remove(&id); self.merge_waits.remove(&id); }
+    pub fn gate_reset(&mut self, id: u32) { self.solo_drop(id); self.notes.remove(&id); self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); self.began.remove(&id); self.checked.remove(&id); self.ahead.remove(&id); self.requeued.remove(&id); self.merges.remove(&id); self.tips.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
     pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
     /// The steps whose check is paused although their chat has said "done" since (`done_at`: when it said so, ms, per step): checked again,
@@ -986,10 +1030,10 @@ impl AutoMem {
     /// What waits for BOARD.md, to save. Not an action whose gate a restart turns into a pause anyway (its check runs, waits or goes again).
     pub fn saved_owed(&self) -> SavedOwed {
         let cut = |id: u32| self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting));
-        let mut ids: Vec<u32> = self.undone.keys().chain(self.reopen.keys()).copied().collect();
+        let mut ids: Vec<u32> = self.undone.keys().chain(self.reopen.keys()).chain(self.merges.keys()).copied().collect();
         ids.sort();
         ids.dedup();
-        let gates = ids.into_iter().map(|id| (id, Owed { action: self.undone.get(&id).filter(|_| self.undone_stands(id) && !cut(id)).map(|u| (u.action.clone(), u.merged)), reopen: self.reopen_stands(id) }))
+        let gates = ids.into_iter().map(|id| (id, Owed { action: self.undone.get(&id).filter(|_| self.undone_stands(id) && !cut(id)).map(|u| (u.action.clone(), u.merged)), reopen: self.reopen_stands(id), merge: self.merges.get(&id).filter(|_| self.merge_stands(id)).map(|w| w.commit.clone()) }))
             .filter(|(_, o)| *o != Owed::default()).collect();
         let mut starts: Vec<u32> = self.starts.keys().copied().filter(|id| self.start_stands(*id)).collect();
         starts.sort();
@@ -1001,6 +1045,7 @@ impl AutoMem {
             let Some(at) = self.gates.get(&id).map(|g| g.at) else { continue };
             if let Some((action, merged)) = o.action { self.undone.insert(id, Undone { action, merged, at, next: 0.0, wait: UNDONE_MS }); }
             if o.reopen { self.reopen.insert(id, (0.0, UNDONE_MS)); }
+            if let Some(commit) = o.merge { self.merges.insert(id, MergeWait { commit, at, next: 0.0 }); }
         }
         for id in o.starts { self.starts.entry(id).or_insert(StartMark { next: 0.0, wait: UNDONE_MS, written: false }); }
     }
@@ -1698,7 +1743,8 @@ mod shared_tests {
         let todo = parse(&BOARD.replace("## [~] 2. two", "## [ ] 2. two").replace("Check: npm test\n", "Check: none\n").replace("Check: cargo test", "Check: cargo test --all"));
         let mut m = AutoMem::default();
         for id in [1, 2, 3] { m.gate_queue(id, &ctx("cargo test"), id as f64); }
-        assert_eq!(m.unchecked_queued(&todo), [3]);
+        assert_eq!(m.unchecked_queued(&todo, &Default::default()), [3]);
+        assert!(m.unchecked_queued(&todo, &std::collections::HashMap::from([(3, ChatState::Busy)])).is_empty(), "not while its chat works again");
         let r = m.next_run(&todo, 600, 40.0).unwrap();
         assert_eq!((r.steps.clone(), r.command.as_str(), m.gates.contains_key(&2), phase(&m, 3)), (vec![(1, 1.0)], "cargo test --all", false, CheckPhase::Queued));
         m.run_end(r.seq, None);
@@ -2183,22 +2229,58 @@ mod shared_tests {
         }
     }
 
-    /// It passed in its worktree while git is off in the project: no merge, so it waits, with a check of its own or without, and holds up no other.
+    /// It passed in its worktree while git is off in the project: a wait of its own, that holds up no check and that no rule for checks or undone actions touches.
     #[test]
-    fn a_passed_worktree_step_waits_for_git_in_the_project() {
-        let none = std::collections::HashMap::new();
+    fn a_passed_worktree_step_waits_for_its_merge() {
+        use ChatState as C;
+        let chat = |c| std::collections::HashMap::from([(1, c)]);
+        let (none, fin) = (std::collections::HashMap::new(), chat(C::Finished));
         for (head, check) in [("", "Check: cargo test\n"), ("Checks: shared\n", "Check: cargo test\n"), ("", "")] {
-            let b = parse(&format!("# Board: t\n{head}{check}\n## [~] 1. one\nWorktree: yes\nFiles: a.rs\n\n## [~] 2. two\nWorktree: yes\nFiles: b.rs\n"));
+            let text = format!("# Board: t\n{head}{check}\n## [~] 1. one\nWorktree: yes\nFiles: a.rs\n\n## [~] 2. two\nWorktree: yes\nFiles: b.rs\n\n## [ ] 3. three\nFiles: a.rs\n");
+            let b = parse(&text);
             let c = b.check_for(1).unwrap_or("").to_string();
-            let begins = |m: &mut AutoMem| if c.is_empty() { m.unchecked_queued(&b) == [1] } else if b.shared_checks { m.next_run(&b, 600, 5.0).is_some() } else { m.next_solo(&b, &none, 5.0).is_some() };
-            let mut m = AutoMem::default(); m.gate_begin(1, &ctx(&c), 1.0);
-            m.gate_decide(1, crate::gate::End::Finished, None, &ctx(&c), 2.0);
-            m.merge_wait(1, 3.0);
-            assert!(!begins(&mut m) && phase(&m, 1) == CheckPhase::Queued && m.git_waits().into_iter().eq([(1, None)]) && !m.solo_waits(2), "{head}{check}");
-            m.main_off = false;
-            assert!(m.git_waits().is_empty() && begins(&mut m));
-            // It waited for that once: the next check is one like any other.
-            m.gate_begin(1, &ctx(&c), 6.0); m.main_off = true; m.gate_queue(2, &ctx(&c), 6.0); assert!(!m.folder_off(1) && !m.folder_off(2));
+            let held = |off| {
+                let mut m = AutoMem { main_off: off, ..Default::default() }; m.gate_begin(1, &ctx(&c), 1.0); m.check_tip(1, "c1".into());
+                m.gate_decide(1, crate::gate::End::Finished, None, &ctx(&c), 2.0);
+                assert!(m.merge_wait(1, 3.0) && !m.merge_wait(1, 4.0), "told, and opened again, once");
+                m
+            };
+            // Nothing runs again and no try is due while git is off, or nobody has looked; the board says why, once it is known.
+            for off in [Some(true), None] {
+                let mut m = held(off);
+                assert!(m.merges_due(&b, &fin, 1e9).is_empty() && m.undone_due(&b, 1e9).is_empty() && m.unchecked_queued(&b, &none).is_empty() && m.next_solo(&b, &none, 5.0).is_none() && m.next_run(&b, 600, 5.0).is_none());
+                assert!(phase(&m, 1) == CheckPhase::Paused(MERGE_WAITS.into()) && !m.solo_waits(2) && m.git_waits().into_iter().eq(off.map(|_| (1, None))), "{head}{check}");
+                // What shares its files isn't started meanwhile, not even when it was ticked off by hand: its work isn't in the main tree.
+                let done = parse(&text.replace("[~] 1.", "[x] 1."));
+                let tasks = done.tasks(|_| None);
+                for t in [0.0, 1.0, ADVANCE_SETTLE_MS * 2.0] { assert!(auto_step(&mut m, &done, &tasks, true, None, false, t).is_empty()); }
+            }
+            // Git is on: tried once at a time, not while its chat works, and later again when that didn't do.
+            let mut m = held(Some(false));
+            for s in [C::Busy, C::NeedsYou] { assert!(m.merges_due(&b, &chat(s), 5.0).is_empty()); }
+            assert!(m.merges_due(&b, &none, 5.0) == [1] && m.merges_due(&b, &none, 1e9).is_empty());
+            m.merge_tried(1, 6.0);
+            assert!(m.merges_due(&b, &none, 7.0).is_empty() && m.merges_due(&b, &none, 6.0 + UNDONE_MS) == [1]);
+            // Only the commit that was checked goes in: with another one, or when either isn't known, it is checked again.
+            for tip in [Some("c2"), Some(""), None] { let mut m = held(Some(false)); assert!(!m.merge_go(1, tip) && !m.merge_stands(1)); }
+            assert!(m.merge_go(1, Some("c1")) && phase(&m, 1) == CheckPhase::Passed && !m.merge_stands(1) && m.merges_due(&b, &none, 1e9).is_empty());
+            // Its chat works on: that is new work, checked when the chat is through.
+            let mut m = held(Some(false));
+            assert!(gate_look(&mut m, &b, &chat(C::Busy), true, 10.0).is_empty() && !m.merge_stands(1) && m.gates[&1].runs_again());
+            let turn = |m: &mut AutoMem, b: &Board, t: f64| { gate_look(m, b, &fin, true, t); gate_look(m, b, &fin, true, t + GATE_SETTLE_MS) };
+            assert!(m.merges_due(&b, &fin, 1e9).is_empty() && turn(&mut m, &b, 11.0) == [GateAct::Check { id: 1, command: c.clone() }]);
+            // Its [x] couldn't be taken off (BOARD.md locked): tried again, until the user ticks it off by hand. That one stays, and so does the wait.
+            let mut m = held(Some(true)); m.keep_reopen(1, 4.0);
+            assert!(m.reopen_stands(1) && m.reopen_due(&b, 1e9) == [1]);
+            m.user_done(1);
+            assert!(!m.reopen_stands(1) && m.reopen_due(&b, 1e9).is_empty() && m.merge_stands(1));
+            // A restart keeps it, whatever chats are listed, and after a crash it costs no try.
+            let saved = m.saved_owed();
+            assert_eq!(saved.gates, [(1, Owed { merge: Some("c1".into()), ..Default::default() })]);
+            let mut m = AutoMem { after_crash: true, main_off: Some(false), ..AutoMem::with_gates(m.gates.clone()) }; m.restore_owed(saved);
+            assert!(m.restarted_again(&b, &fin, true, 5.0).is_empty() && !m.requeue_restarted(|_| true, &none, 5.0) && m.merges_due(&b, &none, 5.0) == [1] && m.gates[&1].attempt.restarts == 0);
+            // Set back to "to do": nothing is left of it.
+            assert!(m.merges_due(&parse(&text.replace("[~] 1.", "[ ] 1.")), &none, 1e9).is_empty() && !m.gates.contains_key(&1));
         }
     }
 
