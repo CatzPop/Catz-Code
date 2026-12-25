@@ -239,7 +239,7 @@ impl Doc {
         let (lone, cr) = (lf(&now.raw).matches('\n').count() > now.raw.matches("\r\n").count(), now.raw.contains("\r\n"));
         let mut to = lf(&now.raw);
         for (l, end) in live.iter_mut().zip(&mut ends) {
-            if *end == End::In { let to = l.all(); l.put_to(e, to); }
+            if *end == End::In { l.done = true; let to = l.all(); l.put_to(e, to); }
             if *end == End::Stay && !e.text.lost(l.key) { match l.put_in(&to, l.put).filter(|_| !(lone && cr)) { Some(t) => to = t, None => *end = End::Drop } }
             if matches!(end, End::In | End::Out) { self.over.push_back(l.id.clone()); if self.over.len() > 60 { self.over.pop_front(); } }
         }
@@ -248,7 +248,7 @@ impl Doc {
         for i in (0..live.len()).rev() {
             let (key, end) = (live[i].key, ends[i]);
             if end == End::Stay { continue; }
-            if e.text.lost(key) { e.text.let_go(key); } else if end == End::In || !e.take_back(key) { continue; }
+            if e.text.lost(key) { e.text.let_go(key); } else if end == End::In || !e.take_back(key, true) { continue; }
             live.remove(i); ends.remove(i);
         }
         let more = live.iter().zip(&ends).any(|(l, end)| *end == End::Stay && !e.text.lost(l.key));
@@ -265,7 +265,7 @@ impl Doc {
         } else {
             // The user's text alone, against the file's; or the file's, and the calls that go on begin once more.
             let mut left = vec![];
-            for l in live.iter().rev() { if !e.take_back(l.key) { left.insert(0, l); } }
+            for l in live.iter().rev() { if !e.take_back(l.key, false) { left.insert(0, l); } }
             if typed && !left.is_empty() { let was = left.iter().filter(|l| !e.text.lost(l.key)).fold(lf(&base.raw), |t, l| l.put_in(&t, l.put).unwrap_or(t));
                 // (Claude's code stays in it: as above.)
                 if !e.merge(&was, &base.raw) { self.again = false; self.told = Some(MIXED.into()); } }
@@ -1728,8 +1728,8 @@ mod tests {
             let (y, line, _) = see(&st); assert!(line as f64 * 21.0 > y && (line as f64) * 21.0 < y + 350.0, "{way}: back at Claude's line");
         }
     }
-    /// A Write takes the whole text out and types the new one in: the cursor, the selection and the scroll come back to their lines, line by line as those
-    /// are there again; also when it is denied. Who follows Claude, or looks around meanwhile, stays there.
+    /// A Write takes the whole text out and types the new one in: the scroll comes back to its line, and with the last letter the cursor and the selection to
+    /// theirs; also when it is denied. Who follows Claude, or looks around meanwhile, stays there.
     #[test]
     fn a_write_keeps_the_place_of_the_user() {
         let ctx = egui::Context::default(); let mut fonts = egui::FontDefinitions::default(); let list = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -1770,6 +1770,12 @@ mod tests {
         // Following Claude: the view goes with it, the cursor comes back. Denied: all of it does.
         let mut st = start(false); write(&mut st); frame(&mut st, Some(&call(new.len(), true)), vec![]); let y = see(&st).0; assert!(y > 3000.0, "{y}"); desk(&st, &lands); frame(&mut st, None, vec![]); assert_eq!(see(&st), (y, p(104, 2), p(106, 3)));
         let mut st = start(false); write(&mut st); desk(&st, &denied); frame(&mut st, None, vec![]); assert_eq!(see(&st), (1805.0, p(102, 2), p(104, 3)));
+        // The same with other line ends than the file had: nothing can be put together, and the view stays with Claude all the same. (Each line is another one then: the cursor goes by their number.)
+        let mut st = start(false); write(&mut st); frame(&mut st, Some(&call(new.len(), true)), vec![]); let y = see(&st).0; let other = if nl == "\n" { "\r\n" } else { "\n" };
+        desk(&st, &|d| { let Read::Text(t) = disk(&new.replace('\n', other)) else { panic!() }; for l in &mut d.docs.get_mut(&k).unwrap().live { (l.ok, l.asked, l.sure) = (true, true, true); } d.read(&k, Read::Text(t)); assert!(d.docs[&k].live.is_empty() && !d.docs[&k].unsaved()); }); frame(&mut st, None, vec![]); assert_eq!(see(&st), (y, p(102, 2), p(104, 3)));
+        // Typed while it goes on: in front of Claude's text, not into it, so a denied Write still leaves the user's letters and the old text.
+        let mut st = start(true); frame(&mut st, Some(&call(300, false)), vec![]); desk(&st, &|d| d.docs.get_mut(&k).unwrap().ed.as_mut().unwrap().text.type_text("x")); write(&mut st);
+        desk(&st, &denied); desk(&st, &|d| { let d = &d.docs[&k]; assert!(d.told.is_none()); assert_eq!(d.ed.as_ref().unwrap().text.raw(), format!("x{}", was.replace('\n', nl))); });
         // Clicked into meanwhile: that is where the user is now.
         let mut st = start(true); frame(&mut st, Some(&call(700, false)), vec![]); let b = |pressed| egui::Event::PointerButton { pos: egui::pos2(600.0, 200.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         for e in [egui::Event::PointerMoved(egui::pos2(600.0, 200.0)), b(true), b(false)] { frame(&mut st, Some(&call(700, false)), vec![e]); } let at = see(&st); assert!(at.0 < 1805.0 && at.1 == at.2 && at.1.line < 95 && at.1.line > 60, "{at:?}");

@@ -724,10 +724,7 @@ impl Ui {
                 if since.elapsed() < Duration::from_secs(60) { self.late_dirs.push((key, picked, since)); } else { self.b.toast("Folders not added: their chat isn't in the list any more", true); }
                 continue;
             };
-            let mut list = sv.add_dirs.clone();
-            let before = list.len();
-            add_dirs(&mut list, &picked, &sv.cwd);
-            if list.len() != before { self.b.set_chat_dirs(&id, list); }
+            self.b.add_chat_dirs(&id, picked, &sv.cwd);
         }
         // Free thumbnails of images that were sent or removed.
         if !self.thumbs.is_empty() {
@@ -1431,8 +1428,8 @@ mod tests {
                 // Folders picked while the dialog's chat got a new id: they wait until the snapshot has it, a second pick with them.
                 let (at, dirs) = (app.box_key("h"), |id: &str| crate::backend::chat_meta(id)["addDirs"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(String::from)).collect::<Vec<_>>()));
                 b.phone_remap.lock().unwrap().insert("h".into(), "i".into()); app.dir_tx.send((Some(at.clone()), vec!["C:\\one".into()])).unwrap(); frame(&mut app, &s, vec![]); app.dir_tx.send((Some(at), vec!["C:\\two".into(), "C:\\one".into()])).unwrap(); frame(&mut app, &s, vec![]);
-                std::thread::sleep(Duration::from_millis(100)); assert_eq!((dirs("h"), dirs("i")), (None, None)); let mut s = found(&["i", "g3", &a], &claude); Arc::make_mut(&mut s).sessions[0].add_dirs = vec!["C:\\had".into()]; frame(&mut app, &s, vec![]);
-                let from = Instant::now(); while dirs("i").is_none() { assert!(from.elapsed() < Duration::from_secs(5), "the folders are gone"); std::thread::sleep(Duration::from_millis(10)); }
+                std::thread::sleep(Duration::from_millis(100)); assert_eq!((dirs("h"), dirs("i")), (None, None)); b.set_chat_dirs("i", vec!["C:\\had".into()]); let s = found(&["i", "g3", &a], &claude); frame(&mut app, &s, vec![]); // (what the chat has by then counts, not what an older snapshot says)
+                let from = Instant::now(); while dirs("i").is_none_or(|d| d.len() < 2) { assert!(from.elapsed() < Duration::from_secs(5), "the folders are gone"); std::thread::sleep(Duration::from_millis(10)); }
                 assert_eq!(dirs("i").unwrap(), ["C:\\had", "C:\\one", "C:\\two"]);
                 b.phone_remap.lock().unwrap().remove("h"); app.move_box("i", "h"); app.select(view("h")); let s = found(&["h", "g3", &a], &claude); frame(&mut app, &s, vec![]);
                 // The old chat opened again keeps what is started from it now.

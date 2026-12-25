@@ -1374,7 +1374,8 @@ impl Editor {
     pub fn adopt(&mut self, f: Fresh, disk: Arc<Disk>) { let s = self.text.adopt(f, disk); self.follow(&s); }
     /// `Text::begin`; what is on screen stays where it is.
     pub fn begin(&mut self, a: Pos, b: Pos) -> u32 { let k = self.text.begin(a, b); self.follow(&[Shift { at: a.line, old: b.line - a.line + 1, new: 1 }]); k }
-    /// `begin` for a call that writes the whole text again: the cursor and the scroll come back to their lines as those are there again (`Back`).
+    /// `begin` for a call that writes the whole text again: the scroll comes back to its line as soon as there are so many again, the cursor when all
+    /// of it is there (`Back`): until then it stays in front of the piece, so what is typed doesn't end up in the middle of it.
     pub fn begin_all(&mut self, a: Pos, b: Pos) -> u32 {
         let (sel, views) = (self.text.sel, std::iter::once((self.pane, self.scroll)).chain(self.others.iter().map(|(id, v)| (Some(*id), v.scroll))).map(|(id, s)| (id, (s, false))).collect());
         let key = self.begin(a, b);
@@ -1405,12 +1406,13 @@ impl Editor {
         let shifts = t.reload("", Arc::new(Disk { hash: 0, raw: self.text.raw(), enc: self.text.base.enc }));
         self.put_back(Some(t.sel), &shifts, false);
     }
-    /// `Text::take_back`; what is on screen stays where it is, or goes back to where it was before `begin_all`. False = it can't be done.
-    pub fn take_back(&mut self, key: u32) -> bool {
+    /// `Text::take_back`; what is on screen stays where it is, or goes back to where it was before `begin_all`; `all` = also where it went with
+    /// Claude (the call was denied). False = it can't be done.
+    pub fn take_back(&mut self, key: u32, all: bool) -> bool {
         self.own_sel(key);
         let Some(s) = self.text.take_back(key) else { return false };
         self.follow(&[s]);
-        if self.back.as_ref().is_some_and(|b| b.key == key) { let sel = self.back.as_ref().and_then(|b| b.sel).map(|s| s.0); self.put_back(sel, &[], true); self.back = None; }
+        if self.back.as_ref().is_some_and(|b| b.key == key) { let sel = self.back.as_ref().and_then(|b| b.sel).map(|s| s.0); self.put_back(sel, &[], all); self.back = None; }
         true
     }
     /// `Text::merge`; what is on screen stays where it is. False = it can't be done.
@@ -1422,8 +1424,8 @@ impl Editor {
         let shift = Shift { at: p.line, old: 1, new: new.len() };
         self.own_sel(key);
         self.text.apply(p, p, new, Way::On(key)); self.follow(&[shift]);
-        // (By the number of the line, as far as there are so many: which line is which shows when all of them are there.)
-        if self.back.as_ref().is_some_and(|b| b.key == key && !b.landed) { let sel = self.back.as_ref().and_then(|b| b.sel).map(|s| s.0); self.put_back(sel, &[], false); }
+        // (By the number of the line: which line is which shows when all of them are there.)
+        if self.back.as_ref().is_some_and(|b| b.key == key && !b.landed) { self.put_back(None, &[], false); }
         true
     }
     fn follow(&mut self, shifts: &[Shift]) {

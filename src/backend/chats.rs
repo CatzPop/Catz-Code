@@ -874,6 +874,10 @@ impl Backend {
 
     /// Claude reported a different session id than the one we started the chat with: follow it.
     pub(super) fn on_remap(&self, old: &str, new: &str) {
+        // Carry the chat's name/mode over to the new id (no locks held here). First of all: whoever knows the new id may save something for it, and then
+        // the old settings would stay behind.
+        let meta = chat_meta(old);
+        if meta.as_object().is_some_and(|m| !m.is_empty()) && chat_meta(new).as_object().is_none_or(|m| m.is_empty()) { chat_meta_set(new, meta); }
         { let mut m = self.phone_remap.lock().unwrap(); if m.len() > 500 { m.clear(); } m.insert(old.to_string(), new.to_string()); }
         { let mut q = self.select_queue.lock().unwrap(); for x in q.iter_mut() { if x == old { *x = new.to_string(); } } }
         { let mut p = self.pics.lock().unwrap(); if let Some(v) = p.remove(old) { p.insert(new.to_string(), v); } }
@@ -883,9 +887,6 @@ impl Backend {
         { let mut t = self.link_told.lock().unwrap(); *t = t.drain().map(|(a, b)| (if a == old { new.to_string() } else { a }, if b == old { new.to_string() } else { b })).collect(); }
         { let mut p = self.plans.lock().unwrap(); if p.projects.values().flat_map(|m| m.values()).flatten().any(|x| x.chat.as_deref() == Some(old)) { Arc::make_mut(&mut p).rename_chat(old, new); } }
         self.save_links(); self.save_plans();
-        // Carry the chat's name/mode over to the new id (no locks held here).
-        let meta = chat_meta(old);
-        if meta.as_object().is_some_and(|m| !m.is_empty()) && chat_meta(new).as_object().is_none_or(|m| m.is_empty()) { chat_meta_set(new, meta); }
         self.feed_key.lock().unwrap().clear();
         self.poke();
         self.wake();
@@ -1279,21 +1280,33 @@ impl Backend {
     pub fn set_chat_dirs(&self, id: &str, dirs: Vec<String>) {
         if self.demo_chat(id) { return; }
         let id = id.to_string();
+        self.job(move |b| b.save_chat_dirs(&id, dirs));
+    }
+    /// More folders for the chat in `cwd`, besides those saved for it by the time this runs.
+    pub fn add_chat_dirs(&self, id: &str, picked: Vec<String>, cwd: &str) {
+        if self.demo_chat(id) { return; }
+        let (id, cwd) = (id.to_string(), cwd.to_string());
         self.job(move |b| {
-            chat_meta_set(&id, json!({ "addDirs": dirs }));
-            let c = b.chats.get(&id).filter(|c| c.lock().unwrap().alive);
-            match c {
-                None => b.toast("Folders saved: used when this chat starts again", false),
-                Some(c) if is_mid_turn(&c) => b.toast("Folders saved: Claude is mid-turn, so they apply with your next message after this turn", false),
-                Some(c) => match b.restart_chat(&id, &c) {
-                    Ok(_) => b.toast(format!("Folders updated ({} extra). Claude restarted for this chat; the conversation carries on.", dirs.len()), false),
-                    Err(e) => b.toast(e, true),
-                },
-            }
-            b.feed_key.lock().unwrap().clear();
-            b.poke();
-            b.wake();
+            let mut dirs = meta_dirs(&chat_meta(&id));
+            let had = dirs.len();
+            for d in picked { if !same_path(&d, &cwd) && !dirs.iter().any(|x| same_path(x, &d)) { dirs.push(d); } }
+            if dirs.len() != had { b.save_chat_dirs(&id, dirs); }
         });
+    }
+    fn save_chat_dirs(&self, id: &str, dirs: Vec<String>) {
+        chat_meta_set(id, json!({ "addDirs": dirs }));
+        let c = self.chats.get(id).filter(|c| c.lock().unwrap().alive);
+        match c {
+            None => self.toast("Folders saved: used when this chat starts again", false),
+            Some(c) if is_mid_turn(&c) => self.toast("Folders saved: Claude is mid-turn, so they apply with your next message after this turn", false),
+            Some(c) => match self.restart_chat(id, &c) {
+                Ok(_) => self.toast(format!("Folders updated ({} extra). Claude restarted for this chat; the conversation carries on.", dirs.len()), false),
+                Err(e) => self.toast(e, true),
+            },
+        }
+        self.feed_key.lock().unwrap().clear();
+        self.poke();
+        self.wake();
     }
 
     /// Restart a running, idle chat in place (same session, `--resume`) so it picks up its saved folders.
