@@ -4,7 +4,8 @@
 use super::*;
 use crate::backend::files::{tree_of, unsaved_file, Ask, Disk, Enc, Files, Got, Read, Saved, Tree};
 use crate::code::FileSum;
-use editor::Editor;
+use editor::{Editor, Fresh, Snap, Text};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 /// View state kept between frames: per chat the file the user picked (none = Claude's) and which list shows, the open files, and how far the live
@@ -20,7 +21,7 @@ pub struct CodeUi { pick: HashMap<String, String>, project: HashSet<String>, typ
 
 /// A text of the last run that was never saved, until its file has been read. `base` = the hash of what it was typed over (None: no file).
 #[derive(Debug)]
-struct Kept { raw: String, base: Option<u64>, enc: Enc }
+struct Kept { text: Arc<Disk>, base: Option<u64> }
 /// What the file holds now, while the user has unsaved text over something older. `disk` None = nothing that can be shown (`say`).
 #[derive(Debug)]
 struct Clash { disk: Option<Arc<Disk>>, there: bool, say: String, ed: Editor }
@@ -29,15 +30,72 @@ struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, no
     /// The editor of a file that is gone, for when it comes back: its undo steps and its scroll.
     was: Option<Editor>,
     /// The text on its way to the disk, and whether Ctrl+S came again meanwhile.
-    saving: Option<Arc<Disk>>, again: bool, err: Option<String>, /** Like `err`, but it stays until it is clicked away. */ told: Option<String>, seen: Option<Instant> }
+    saving: Option<Arc<Disk>>, again: bool, err: Option<String>, /** Like `err`, but it stays until it is clicked away. */ told: Option<String>, seen: Option<Instant>,
+    /// What is still to be done with the file, in order. The first one waits while a thread is `working` on what it needs; `ready` = what came back.
+    todo: VecDeque<Todo>, working: bool, ready: Vec<Ready>, /** How often a thread was started for the first one. */ tries: u8 }
+#[derive(Debug)]
+enum Todo { Read(Read), /** "Take Claude's" */ Theirs, /** The last run's text, read when this one was typed in already. */ Late(Kept) }
+/// What takes long in a big file: a text from what the disk holds, and `Editor::reload` (the text it is for, the new one, how far its colours go).
+#[derive(Clone)]
+enum Want { Open(Arc<Disk>), New(Snap, Arc<Disk>, usize) }
+enum Ready { Open(Text), New(Fresh) }
+impl std::fmt::Debug for Ready { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Ready") } }
+/// Below this many bytes it is done at once.
+const BIG: usize = 256 << 10;
+impl Want {
+    fn size(&self) -> usize { match self { Want::Open(d) => d.raw.len(), Want::New(s, d, _) => if Arc::ptr_eq(s.disk(), d) { 0 } else { s.disk().raw.len() + d.raw.len() } } }
+    fn work(self, path: &str) -> Ready { match self { Want::Open(d) => Ready::Open(Text::new(path, d)), Want::New(s, d, lexed) => Ready::New(Fresh::new(path, s, d, lexed)) } }
+    fn is(&self, r: &Ready) -> bool { match (self, r) { (Want::Open(d), Ready::Open(t)) => Arc::ptr_eq(t.base(), d), (Want::New(s, d, _), Ready::New(f)) => f.fits(s, d), _ => false } }
+}
+/// `Editor::new` and `Editor::reload`, from `ready` if a thread has done the work. (If not they do it now: that is only slower.)
+fn opened(ready: &mut Vec<Ready>, path: &str, disk: Arc<Disk>) -> Editor {
+    let i = ready.iter().position(|r| Want::Open(disk.clone()).is(r));
+    match i.map(|i| ready.swap_remove(i)) { Some(Ready::Open(t)) => Editor::of(t), _ => Editor::new(path, disk) }
+}
+fn renewed(ready: &mut Vec<Ready>, e: &mut Editor, path: &str, disk: Arc<Disk>) {
+    let i = if ready.is_empty() { None } else { let w = Want::New(e.text.snap(), disk.clone(), 0); ready.iter().position(|r| w.is(r)) };
+    match i.map(|i| ready.swap_remove(i)) { Some(Ready::New(f)) => e.adopt(f, disk), _ => e.reload(path, disk) }
+}
 impl Doc {
+    /// What `t` will need (`Desk::read_now`, `theirs_now`, `late_now`).
+    fn wants(&mut self, t: &Todo) -> Vec<Want> {
+        let new = |e: &mut Editor, d: &Arc<Disk>| Want::New(e.text.snap(), d.clone(), e.text.lexed());
+        let empty = || Arc::new(Disk { hash: 0, raw: String::new(), enc: Enc::Utf8 });
+        let r = match t {
+            Todo::Theirs => return match (&self.clash, &mut self.ed) { (Some(Clash { disk: Some(d), .. }), Some(e)) => vec![new(e, d)], _ => vec![] },
+            Todo::Late(k) => return match &mut self.ed { Some(e) => vec![new(e, &k.text), Want::New(Snap::of(k.text.clone()), e.text.snap().disk().clone(), e.text.lexed())], None => vec![] },
+            Todo::Read(r) => r,
+        };
+        let (disk, there) = match r {
+            Read::Text(t) => (t.clone(), true),
+            Read::Gone => (empty(), false),
+            Read::Busy(_) => return vec![],
+            Read::No(_) => return match (&self.ed, &self.kept) { (None, Some(k)) => vec![Want::New(Snap::of(empty()), k.text.clone(), 0)], _ => vec![] },
+        };
+        match &mut self.ed {
+            None if self.kept.is_none() && !there => vec![],
+            None => {
+                let mut v = vec![match &mut self.was { Some(w) => new(w, &disk), None => Want::Open(disk.clone()) }];
+                if let Some(k) = &self.kept { v.push(Want::New(Snap::of(disk.clone()), k.text.clone(), 0)); if k.base != there.then_some(disk.hash) { v.push(Want::Open(disk)); } }
+                v
+            }
+            Some(e) if there == self.there && (!there || disk.hash == e.text.base().hash) => vec![],
+            Some(e) if !e.text.dirty() => if there { vec![new(e, &disk)] } else { vec![] },
+            Some(e) if there && e.text.equals(&disk.raw) => vec![],
+            Some(_) => match &mut self.clash { Some(c) if c.disk.is_some() => vec![new(&mut c.ed, &disk)], _ => vec![Want::Open(disk)] },
+        }
+    }
     fn unsaved(&self) -> bool { self.kept.is_some() || self.ed.as_ref().is_some_and(|e| e.text.dirty()) }
     fn base(&self) -> Option<u64> { self.ed.as_ref().filter(|_| self.there).map(|e| e.text.base().hash) }
 }
 
 /// The open files, by normalised path.
 #[derive(Debug, Default)]
-struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tree_asked: HashMap<String, Instant>, sent: Vec<String>, asked: Option<Instant>, /** What was written down last, and when it may be again. */ wrote: (Vec<(String, u64, Option<u64>)>, Option<Instant>) }
+struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tree_asked: HashMap<String, Instant>, sent: Vec<String>, asked: Option<Instant>, /** What was written down last, and when it may be again. */ wrote: (Vec<(String, u64, Option<u64>)>, Option<Instant>),
+    /// What the threads have done, by file, and whom they wake.
+    out: Arc<Mutex<Vec<(String, Vec<Ready>)>>>, wake: Option<egui::Context>,
+    /// Tests: a thread for the smallest text, too.
+    always: bool }
 
 const GONE: &str = "This file isn't there (any more).";
 impl Desk {
@@ -50,6 +108,8 @@ impl Desk {
                 let Some(d) = self.docs.get_mut(&k) else { return };
                 let sent = d.saving.take();
                 let left = if let Saved::Left(_, name) = &s { Some(format!("Saved, but another program holds the version before it, so nobody could check it. It is beside the file as {name}, and goes by itself if it is let go within a minute and is the one you opened. If it is still there later, look into it before you delete it: somebody may have changed the file.")) } else { None };
+                // (Read before the save was done: it says nothing about the file as it is now.)
+                if matches!(s, Saved::Done(_) | Saved::Left(..)) { d.todo.retain(|t| matches!(t, Todo::Late(_))); d.tries = 0; }
                 match s {
                     Saved::Done(hash) | Saved::Left(hash, _) => if let (Some(s), Some(e)) = (sent, &mut d.ed) { e.text.saved(Arc::new(Disk { hash, ..(*s).clone() })); (d.there, d.clash, d.err) = (true, None, left); },
                     Saved::Clash(r) => { d.again = false; if let Read::Busy(e) = &r { d.err = Some(format!("Not saved: {e}")); } self.read(&k, r); }
@@ -58,8 +118,50 @@ impl Desk {
             }
         }
     }
-    /// What the file holds now. Unsaved text is never touched here.
+    /// What the file holds now. In a big file it shows a little later: `step`.
     fn read(&mut self, k: &str, r: Read) {
+        let Some(d) = self.docs.get_mut(k) else { return };
+        // What still waits for its turn is out of date now. (Not the one a thread works on: a file that changes all the time would never show.)
+        let first = d.working && d.todo.len() == 1;
+        match d.todo.back_mut() { Some(Todo::Read(old)) if !first && !matches!(r, Read::Busy(_)) => *old = r, _ => d.todo.push_back(Todo::Read(r)) }
+        self.step(k);
+    }
+    /// Do what is to be done with a file, until something needs a thread. What a thread brings back counts only if it fits what is there by then: else
+    /// it is asked for again.
+    fn step(&mut self, k: &str) {
+        loop {
+            let always = self.always;
+            let Some(d) = self.docs.get_mut(k).filter(|d| !d.working) else { return };
+            let mut have = std::mem::take(&mut d.ready);
+            let Some(t) = d.todo.pop_front() else { return };
+            let mut want = d.wants(&t);
+            // (Somebody who types on and on makes each result useless: after a few it is done at once.)
+            want.retain(|w| w.size() > if always { 0 } else { BIG } && d.tries < 6);
+            want.retain(|w| match have.iter().position(|r| w.is(r)) { Some(i) => { d.ready.push(have.swap_remove(i)); false } None => true });
+            if !want.is_empty() {
+                d.todo.push_front(t);
+                d.tries += 1;
+                let (out, wake, key, path, job) = (self.out.clone(), self.wake.clone(), k.to_string(), d.path.clone(), want.clone());
+                d.working = std::thread::Builder::new().name("code-text".into()).spawn(move || {
+                    let r = job.into_iter().map(|w| w.work(&path)).collect();
+                    out.lock().unwrap().push((key, r));
+                    if let Some(c) = wake { c.request_repaint(); }
+                }).is_ok();
+                if d.working { return; }
+                let path = d.path.clone(); d.ready.extend(want.into_iter().map(|w| w.work(&path)));
+                continue;
+            }
+            d.tries = 0;
+            match t { Todo::Read(r) => self.read_now(k, r), Todo::Theirs => self.theirs_now(k), Todo::Late(old) => self.late_now(k, old) }
+        }
+    }
+    /// Each frame: take over what the threads have done.
+    fn pump(&mut self) {
+        let done = std::mem::take(&mut *self.out.lock().unwrap());
+        for (k, r) in done { if let Some(d) = self.docs.get_mut(&k) { d.working = false; d.ready.extend(r); self.step(&k); } }
+    }
+    /// Unsaved text is never touched here.
+    fn read_now(&mut self, k: &str, r: Read) {
         let Some(d) = self.docs.get_mut(k) else { return };
         let (disk, there) = match r {
             Read::Text(t) => (t, true),
@@ -68,9 +170,9 @@ impl Desk {
             Read::No(e) => {
                 // The last run's text can't be typed over that, but it is still there to read and copy.
                 if let (None, Some(k)) = (&d.ed, d.kept.take()) {
-                    let over = |hash, raw| Arc::new(Disk { hash, raw, enc: k.enc });
-                    let mut ed = Editor::new(&d.path, over(0, String::new()));
-                    ed.reload(&d.path, over(0, k.raw)); ed.text.saved(over(k.base.unwrap_or(0), String::new()));
+                    let over = |hash| Arc::new(Disk { hash, raw: String::new(), enc: k.text.enc });
+                    let mut ed = Editor::new(&d.path, over(0));
+                    renewed(&mut d.ready, &mut ed, &d.path, k.text.clone()); ed.text.saved(over(k.base.unwrap_or(0)));
                     (d.ed, d.there) = (Some(ed), k.base.is_some());
                 }
                 if d.ed.as_ref().is_some_and(|e| e.text.dirty()) { let ed = Editor::new("", Arc::new(Disk { hash: 0, raw: String::new(), enc: Enc::Utf8 })); d.clash = Some(Clash { disk: None, there: true, say: e, ed }); } else { d.was = d.ed.take().or(d.was.take()); (d.clash, d.say, d.err) = (None, Some(e), None); }
@@ -81,15 +183,15 @@ impl Desk {
         let Some(e) = &mut d.ed else {
             let kept = d.kept.take();
             if kept.is_none() && !there { d.say = Some(GONE.into()); return; }
-            let mut e = match d.was.take() { Some(mut w) => { w.reload(&path, disk.clone()); w } None => Editor::new(&path, disk.clone()) };
+            let mut e = match d.was.take() { Some(mut w) => { renewed(&mut d.ready, &mut w, &path, disk.clone()); w } None => opened(&mut d.ready, &path, disk.clone()) };
             if let Some(k) = kept {
-                e.reload(&path, Arc::new(Disk { hash: 0, raw: k.raw, enc: k.enc }));
+                renewed(&mut d.ready, &mut e, &path, k.text.clone());
                 e.text.saved(disk.clone());
                 if e.text.dirty() && k.base != there.then_some(disk.hash) {
                     // (It stays typed over what it was typed over: that is what is kept for the next restart, too.)
-                    e.text.saved(Arc::new(Disk { hash: k.base.unwrap_or(0), raw: disk.raw.clone(), enc: k.enc }));
+                    e.text.saved(Arc::new(Disk { hash: k.base.unwrap_or(0), raw: disk.raw.clone(), enc: k.text.enc }));
                     (d.ed, d.there, d.say) = (Some(e), k.base.is_some(), None);
-                    d.clash = Some(Clash { ed: Editor::new(&path, disk.clone()), disk: Some(disk), there, say: String::new() });
+                    d.clash = Some(Clash { ed: opened(&mut d.ready, &path, disk.clone()), disk: Some(disk), there, say: String::new() });
                     return;
                 }
             }
@@ -99,24 +201,29 @@ impl Desk {
         if there == d.there && (!there || disk.hash == e.text.base().hash) { if d.clash.take().is_some() && there { e.text.saved(disk); } return; }
         if !e.text.dirty() {
             (d.clash, d.err) = (None, None);
-            if there { e.reload(&path, disk); d.there = true; } else { (d.was, d.say) = (d.ed.take(), Some(GONE.into())); }
-        } else if there && e.text.raw() == disk.raw { e.text.saved(disk); (d.there, d.clash, d.err) = (true, None, None); } else {
+            if there { renewed(&mut d.ready, e, &path, disk); d.there = true; } else { (d.was, d.say) = (d.ed.take(), Some(GONE.into())); }
+        } else if there && e.text.equals(&disk.raw) { e.text.saved(disk); (d.there, d.clash, d.err) = (true, None, None); } else {
             // (Its scroll stays when the file changes once more.)
-            let ed = match d.clash.take() { Some(mut c) if c.disk.is_some() => { c.ed.reload(&path, disk.clone()); c.ed } _ => Editor::new(&path, disk.clone()) };
+            let ed = match d.clash.take() { Some(mut c) if c.disk.is_some() => { renewed(&mut d.ready, &mut c.ed, &path, disk.clone()); c.ed } _ => opened(&mut d.ready, &path, disk.clone()) };
             d.clash = Some(Clash { disk: Some(disk), there, say: String::new(), ed });
         }
     }
     /// "Keep mine": the text stays, now typed over what the file holds; Ctrl+S writes it.
     fn keep(&mut self, k: &str) {
         let Some(d) = self.docs.get_mut(k) else { return };
+        d.todo.retain(|t| !matches!(t, Todo::Theirs)); d.tries = 0;
         if let (Some(Clash { disk: Some(disk), there, .. }), Some(e)) = (d.clash.take_if(|c| c.disk.is_some()), &mut d.ed) { e.text.saved(disk); (d.there, d.err) = (there, None); }
     }
     /// "Take Claude's": the file's text comes in as one undo step.
     fn theirs(&mut self, k: &str) {
         let Some(d) = self.docs.get_mut(k) else { return };
+        if d.clash.is_some() && !d.todo.iter().any(|t| matches!(t, Todo::Theirs)) { d.todo.push_back(Todo::Theirs); self.step(k); }
+    }
+    fn theirs_now(&mut self, k: &str) {
+        let Some(d) = self.docs.get_mut(k) else { return };
         let Some(c) = d.clash.take() else { return };
         d.err = None;
-        match (c.disk, &mut d.ed) { (Some(disk), Some(e)) => { e.reload(&d.path, disk); d.there = c.there; } _ => (d.ed, d.say) = (None, Some(c.say)) }
+        match (c.disk, &mut d.ed) { (Some(disk), Some(e)) => { renewed(&mut d.ready, e, &d.path, disk); d.there = c.there; } _ => (d.ed, d.say) = (None, Some(c.say)) }
     }
     /// Ctrl+S: what to write, if there is something and nothing to pick first.
     fn save(&mut self, k: &str) -> Option<Ask> {
@@ -130,7 +237,7 @@ impl Desk {
     }
     fn unsaved_sig(&self) -> Vec<(String, u64, Option<u64>)> { let mut v: Vec<_> = self.docs.iter().filter(|(_, d)| d.unsaved()).map(|(k, d)| (k.clone(), d.ed.as_ref().map_or(0, |e| e.text.version), d.kept.as_ref().map_or(d.base(), |k| k.base))).collect(); v.sort(); v }
     fn to_json(&self) -> Value {
-        json!({ "files": self.docs.values().filter(|d| d.unsaved()).map(|d| { let (raw, base, enc) = match (&d.kept, &d.ed) { (None, Some(e)) => (e.text.raw(), d.base(), e.text.base().enc), (k, _) => k.as_ref().map_or_else(|| (String::new(), None, Enc::Utf8), |k| (k.raw.clone(), k.base, k.enc)) };
+        json!({ "files": self.docs.values().filter(|d| d.unsaved()).map(|d| { let (raw, base, enc) = match (&d.kept, &d.ed) { (None, Some(e)) => (e.text.raw(), d.base(), e.text.base().enc), (k, _) => k.as_ref().map_or_else(|| (String::new(), None, Enc::Utf8), |k| (k.text.raw.clone(), k.base, k.text.enc)) };
             json!({ "path": d.path, "base": base, "enc": Enc::ALL.iter().position(|e| *e == enc), "raw": raw }) }).collect::<Vec<_>>() })
     }
     fn load(&mut self, v: &Value) {
@@ -139,14 +246,26 @@ impl Desk {
             let enc = f["enc"].as_u64().and_then(|i| Enc::ALL.get(i as usize)).copied().unwrap_or(Enc::Utf8);
             let k = norm_path(path);
             let d = self.docs.entry(k.clone()).or_insert_with(|| Doc { path: path.into(), ..Default::default() });
-            // Read late, and typed on already: the last run's text goes under it, one Ctrl+Z away.
+            let old = Kept { text: Arc::new(Disk { hash: 0, raw: raw.into(), enc }), base: f["base"].as_u64() };
             if d.unsaved() {
-                if let Some(e) = &mut d.ed { let (mine, base) = (e.text.raw(), e.text.base().clone()); if mine != raw { let (sel, scroll) = (e.text.sel, e.scroll); for t in [raw.to_string(), mine] { e.reload(&d.path, Arc::new(Disk { hash: 0, raw: t, enc })); } e.text.saved(base); e.text.select(sel.anchor, sel.head); e.scroll = scroll; d.told = Some("Your unsaved text of the last run could only be read now: Ctrl+Z shows it. The file may have changed since.".into()); } }
+                if d.ed.is_some() { d.todo.push_back(Todo::Late(old)); self.step(&k); }
                 continue;
             }
-            d.kept = Some(Kept { raw: raw.into(), base: f["base"].as_u64(), enc });
-            if let Some(e) = d.ed.take() { let now = if d.there { Read::Text(e.text.base().clone()) } else { Read::Gone }; d.was = Some(e); self.read(&k, now); }
+            d.kept = Some(old);
+            // (Before anything newer that waits.)
+            if let Some(e) = d.ed.take() { let now = if d.there { Read::Text(e.text.base().clone()) } else { Read::Gone }; d.was = Some(e); d.todo.push_front(Todo::Read(now)); self.step(&k); }
         }
+    }
+    /// Read late, and typed on already: the last run's text goes under it, one Ctrl+Z away.
+    fn late_now(&mut self, k: &str, old: Kept) {
+        let Some(d) = self.docs.get_mut(k) else { return };
+        // (The file went meanwhile: its next read brings the text up.)
+        let Some(e) = &mut d.ed else { d.kept.get_or_insert(old); return };
+        if e.text.equals(&old.text.raw) { return; }
+        let (mine, base, sel, scroll) = (e.text.snap().disk().clone(), e.text.base().clone(), e.text.sel, e.scroll);
+        for t in [old.text, mine] { renewed(&mut d.ready, e, &d.path, t); }
+        e.text.saved(base); e.text.select(sel.anchor, sel.head); e.scroll = scroll;
+        d.told = Some("Your unsaved text of the last run could only be read now: Ctrl+Z shows it. The file may have changed since.".into());
     }
     /// Write the unsaved texts down if they changed: once in a while, or (`now`) at once, and then also those that didn't, in case the last write failed.
     fn write_down(&mut self, now: bool, write: impl FnOnce(Value)) -> bool {
@@ -224,6 +343,8 @@ impl CodeUi {
         let desk = &mut *self.real.lock().unwrap();
         // (When its file couldn't be read at the start, it comes later; from then on it may be written again.)
         if let Some(v) = b.unsaved_code.lock().unwrap().take() { desk.load(&v); desk.wrote = Default::default(); set_unread(&unsaved_file(), false); files.ask(Ask::Watch(vec![])); desk.sent.clear(); } // (and what is on screen is read again)
+        desk.wake.get_or_insert_with(|| ctx.clone());
+        desk.pump();
         for g in files.take() { desk.got(g); }
         for (k, clean) in desk.docs.iter().map(|(k, d)| (k.clone(), d.clash.is_some() && !d.unsaved())).collect::<Vec<_>>() {
             if clean { desk.theirs(&k); } // (typed back to what it was: nothing of the user's is left to pick)
@@ -233,7 +354,7 @@ impl CodeUi {
         want.sort();
         if want.is_empty() { desk.sent.clear(); } else if want != desk.sent || desk.asked.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { files.ask(Ask::Watch(want.clone())); (desk.sent, desk.asked) = (want, Some(Instant::now())); }
         // Files nobody looked at for long make room (never one with unsaved text).
-        while desk.docs.len() > 60 { let Some(k) = desk.docs.iter().filter(|(_, d)| !d.unsaved() && d.saving.is_none() && d.seen.is_none_or(|t| t.elapsed().as_secs() > 60)).min_by_key(|(_, d)| d.seen).map(|(k, _)| k.clone()) else { break }; desk.docs.remove(&k); }
+        while desk.docs.len() > 60 { let Some(k) = desk.docs.iter().filter(|(_, d)| !d.unsaved() && d.saving.is_none() && d.todo.is_empty() && d.seen.is_none_or(|t| t.elapsed().as_secs() > 60)).min_by_key(|(_, d)| d.seen).map(|(k, _)| k.clone()) else { break }; desk.docs.remove(&k); }
         if !passive && !desk.write_down(false, |v| write_later(unsaved_file(), v)) { ctx.request_repaint_after(Duration::from_millis(300)); }
     }
 }
@@ -526,7 +647,8 @@ pub fn live_box(ui: &mut egui::Ui, st: &mut CodeUi, chat: &str, cwd: &str, l: &c
     }
 }
 
-/// `--bench`: how long the UI thread is held by a file of 16 MB: each line is the longest of its calls.
+/// `--bench`: how long the UI thread is held by a file of 16 MB: the longest of the calls, with the frame that draws the editors after it, and how long
+/// it took until the text was there (the threads' work).
 pub fn bench() {
     let line = |i: usize| match i % 5 { 0 => format!("fn step_{i}(items: &[Item], at: usize) -> Option<Row> {{\n"), 1 => format!("    let key = (items[at].kind, \"name {i}\"); // the {i}th\n"), 2 => "    if at >= items.len() { return None; }\n".into(), 3 => "    Some(Row { id: 1, label: key.1.into(), when: 0.5 })\n".into(), _ => "}\n".into() };
     let mut raw = String::new(); let mut i = 0; while raw.len() < (16 << 20) - 200 { raw += &line(i); i += 1; }
@@ -535,9 +657,27 @@ pub fn bench() {
     // Every 400th line another one, and a new line now and then.
     let other = |n: usize| (0..i).map(|k| if k % 400 == n { format!("{}// changed {n}\n", line(k)) } else { line(k) }).collect::<String>();
     let mut d = Desk::default(); d.docs.insert("a.rs".into(), Doc { path: "a.rs".into(), ..Default::default() });
-    let t = |what: &str, d: &mut Desk, f: &mut dyn FnMut(&mut Desk)| { let s = Instant::now(); f(d); println!("  {what}: {:?}", s.elapsed()); };
+    let ctx = egui::Context::default();
+    let frame = |d: &mut Desk| {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400.0, 1000.0))), ..Default::default() };
+        let mut o = ctx.clone().run_ui(input, |ui| for d in d.docs.values_mut() {
+            let halves = ui.available_rect_before_wrap().split_left_right_at_fraction(0.5);
+            if let Some(c) = &mut d.clash { ui.scope_builder(egui::UiBuilder::new().max_rect(halves.1), |ui| editor::show(ui, &mut c.ed, egui::Id::unique("bench-theirs"), true)); }
+            if let Some(e) = &mut d.ed { ui.scope_builder(egui::UiBuilder::new().max_rect(halves.0), |ui| editor::show(ui, e, egui::Id::unique("bench-mine"), false)); }
+        });
+        o.textures_delta.clear();
+        std::hint::black_box(ctx.tessellate(o.shapes, o.pixels_per_point));
+    };
+    let t = |what: &str, d: &mut Desk, f: &mut dyn FnMut(&mut Desk)| {
+        frame(d);
+        let (from, mut call, mut whole) = (Instant::now(), Duration::ZERO, Duration::ZERO);
+        let mut one = |d: &mut Desk, f: &mut dyn FnMut(&mut Desk)| { let s = Instant::now(); f(d); call = call.max(s.elapsed()); frame(d); whole = whole.max(s.elapsed()); };
+        one(d, f);
+        while d.docs.values().any(|d| d.working) { std::thread::sleep(Duration::from_millis(3)); one(d, &mut |d| d.pump()); }
+        println!("  {what}: {call:.1?}, with its frame {whole:.1?}, there after {:.0?}", from.elapsed());
+    };
     let ed = |d: &mut Desk, f: &dyn Fn(&mut Editor)| f(d.docs.get_mut("a.rs").unwrap().ed.as_mut().unwrap());
-    let mut news = |d: &mut Desk, what: &str, r: Read| { let mut r = Some(r); t(what, d, &mut |d| d.got(Got::Read("a.rs".into(), r.take().unwrap()))); };
+    let news = |d: &mut Desk, what: &str, r: Read| { let mut r = Some(r); t(what, d, &mut |d| d.got(Got::Read("a.rs".into(), r.take().unwrap()))); };
     news(&mut d, "open", disk(raw.clone(), 1));
     news(&mut d, "changed on disk", disk(other(1), 2));
     t("type a letter", &mut d, &mut |d| ed(d, &|e| e.text.type_text("x")));
@@ -549,6 +689,8 @@ pub fn bench() {
     t("undo that", &mut d, &mut |d| ed(d, &|e| { e.text.undo(); }));
     t("save", &mut d, &mut |d| { std::hint::black_box(d.save("a.rs")); });
     t("saved", &mut d, &mut |d| d.got(Got::Saved("a.rs".into(), Saved::Done(9))));
+    news(&mut d, "every line another", disk((0..i).map(|k| format!("// {}", line(k))).collect(), 10));
+    t("undo that", &mut d, &mut |d| ed(d, &|e| { e.text.undo(); }));
     t("closed", &mut d, &mut |d| d.docs.clear());
 }
 
@@ -622,6 +764,46 @@ mod tests {
         let mut n = open("one\n"); assert!(n.write_down(true, |_| panic!("nothing to keep"))); typed(&mut n, "a"); let mut got = vec![];
         assert!(n.write_down(false, |v| got.push(v))); typed(&mut n, "b"); assert!(!n.write_down(false, |_| panic!("too soon"))); assert!(n.write_down(true, |v| got.push(v)));
         assert_eq!(got.iter().map(|v| v["files"][0]["raw"].as_str().unwrap()).collect::<Vec<_>>(), ["aone\n", "abone\n"]);
+    }
+    /// Wait for the threads, as the frames do.
+    fn settled(d: &mut Desk) { let from = Instant::now(); while d.docs.values().any(|d| d.working) { assert!(from.elapsed() < Duration::from_secs(20)); assert!(d.docs.values().all(|d| d.tries < 3)); std::thread::sleep(Duration::from_millis(1)); d.pump(); } assert!(d.docs.values().all(|d| d.todo.is_empty() && d.ready.is_empty())); }
+    fn slow(raw: &str) -> Desk { let mut d = Desk { always: true, ..Default::default() }; d.docs.insert("a".into(), Doc { path: "a".into(), ..Default::default() }); d.read("a", disk(raw)); settled(&mut d); d }
+    /// The same things happen to two desks, one with threads and one without: they look the same after each, down to the last undo.
+    #[test]
+    fn with_threads_it_is_the_same() {
+        let mut seed = 11u64; let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+        let look = |d: &Desk| { let d = &d.docs["a"]; (d.ed.as_ref().map(|e| (e.text.raw(), e.text.sel, e.text.dirty(), e.scroll)), d.there, d.say.clone(), d.clash.as_ref().map(|c| (c.there, c.say.clone(), c.ed.text.raw())), d.kept.is_some(), d.told.is_some()) };
+        for _ in 0..60 {
+            let (mut a, mut b) = (slow("one\ntwo\r\nthree\n"), open("one\ntwo\r\nthree\n"));
+            for _ in 0..25 {
+                let new: String = (0..rnd(9)).map(|_| ["one\n", "two\r\n", "three\n", "x\r", "\n", "é"][rnd(6)]).collect();
+                let (what, mut old) = (rnd(12), open("last run\n")); typed(&mut old, "my "); let v = old.to_json();
+                for d in [&mut a, &mut b] {
+                    match what { 0..=3 => d.read("a", disk(&new)), 4 => d.read("a", Read::Gone), 5 => d.read("a", Read::No("Too big".into())), 6 => d.theirs("a"), 7 => d.keep("a"), 8 => d.load(&v), 9 => if d.save("a").is_some() { d.got(Got::Saved("a".into(), Saved::Clash(disk(&new)))); }, _ => if d.docs["a"].ed.is_some() { typed(d, &new); } }
+                    settled(d);
+                }
+                assert_eq!(look(&a), look(&b), "{what}");
+            }
+            while [&mut a, &mut b].map(|d| d.docs.get_mut("a").unwrap().ed.as_mut().is_some_and(|e| e.text.undo())) == [true; 2] { assert_eq!(look(&a), look(&b)); }
+        }
+    }
+    #[test]
+    fn what_happens_while_a_thread_works() {
+        // Typed meanwhile: no reload over it, but a choice.
+        let mut d = slow("one\n"); d.read("a", disk("two\n")); assert_eq!(raw(&d), "one\n"); typed(&mut d, "mine "); settled(&mut d); assert_eq!(raw(&d), "mine one\n"); assert_eq!(d.docs["a"].clash.as_ref().unwrap().ed.text.raw(), "two\n");
+        // Take Claude's, and typed on: Ctrl+Z has that too. Clicked twice it is once.
+        d.theirs("a"); d.theirs("a"); assert_eq!(d.docs["a"].todo.len(), 1); assert!(d.save("a").is_none()); typed(&mut d, "x"); settled(&mut d); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("two\n", false)); d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo(); assert_eq!(raw(&d), "mine xone\n");
+        // Keep mine drops it.
+        d.read("a", disk("three\n")); settled(&mut d); d.theirs("a"); d.keep("a"); settled(&mut d); assert_eq!(raw(&d), "mine xone\n"); assert!(d.docs["a"].clash.is_none());
+        // News in between: only the newest counts, and a save that is done is newer than what was read before it.
+        assert!(d.save("a").is_some()); for t in ["a\n", "b\n", "c\n"] { d.read("a", disk(t)); } assert_eq!(d.docs["a"].todo.len(), 2); d.got(Got::Saved("a".into(), Saved::Done(5))); settled(&mut d); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved(), d.docs["a"].clash.is_none(), d.docs["a"].base()), ("mine xone\n", false, true, Some(5)));
+        for t in ["a\n", "b\n", "c\n"] { d.read("a", disk(t)); } settled(&mut d); assert_eq!(raw(&d), "c\n");
+        // The last run's text is written down again also while its file is being opened.
+        d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.go(editor::Go::Top, false); typed(&mut d, "my "); let v = d.to_json(); let mut n = Desk { always: true, ..Default::default() }; n.load(&v); n.read("a", disk("c\n")); assert!(n.docs["a"].working && n.docs["a"].ed.is_none()); assert_eq!(n.to_json(), v); settled(&mut n); assert_eq!((raw(&n).as_str(), n.to_json()), ("my c\n", v));
+        // Closed meanwhile.
+        n.read("a", disk("d\n")); assert!(n.docs["a"].working); n.docs.clear(); std::thread::sleep(Duration::from_millis(50)); n.pump(); assert!(n.docs.is_empty());
+        // A real size, by itself.
+        let big = "0123456789\n".repeat(30_000); let mut d = open("one\n"); d.read("a", disk(&big)); assert!(d.docs["a"].working); settled(&mut d); assert_eq!(raw(&d), big);
     }
     #[test]
     fn paths_as_tools_name_them() {

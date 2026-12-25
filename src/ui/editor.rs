@@ -1,7 +1,7 @@
 //! The Code tab's editor: a text widget of its own, not egui's `TextEdit`. `Text` is the file being typed in (lines with their own line ends, cursor,
 //! undo, find; pure, no egui), `lex` its colours, `Editor` + `show` the widget. Only the rows on screen, and of a long line only the part on screen,
 //! are laid out. Letters sit on a grid of cells like a terminal's, so where a column is on screen is arithmetic, not layout.
-//! `Text::new` walks the whole file and touches nothing of the UI: for a big one it can run on a thread of its own.
+//! `Text::new` and `Fresh::new` walk the whole file and touch nothing of the UI: for a big one they run on a thread (`code_view::Desk`).
 use crate::backend::files::Disk;
 use crate::look;
 use crate::ui::{PANEL2, TEXT};
@@ -19,6 +19,7 @@ pub struct Pos { pub line: usize, pub byte: usize }
 pub struct Sel { pub anchor: Pos, pub head: Pos }
 impl Sel {
     fn at(p: Pos) -> Sel { Sel { anchor: p, head: p } }
+    fn moved(self, (at, old, new): (Pos, Pos, Pos)) -> Sel { Sel { anchor: moved(self.anchor, at, old, new), head: moved(self.head, at, old, new) } }
     pub fn span(&self) -> (Pos, Pos) { (self.anchor.min(self.head), self.anchor.max(self.head)) }
     pub fn empty(&self) -> bool { self.anchor == self.head }
 }
@@ -145,6 +146,22 @@ fn pieces(raw: &str) -> Piece {
     out
 }
 fn parse(raw: &str) -> Vec<Line> { pieces(raw).into_iter().map(|(t, e)| Line::new(t, e)).collect() }
+/// A text as one string, for a thread to work on. `odd` = the lines whose own text ends in a `\r` before a lone `\n`: read back they would end in `\r\n`
+/// (see `Piece`). With both, `lines` gives the very same lines.
+#[derive(Clone, Debug)]
+pub struct Snap { disk: Arc<Disk>, odd: Vec<usize> }
+impl Snap {
+    pub fn of(disk: Arc<Disk>) -> Snap { Snap { disk, odd: vec![] } }
+    pub fn disk(&self) -> &Arc<Disk> { &self.disk }
+    fn lines(&self) -> Vec<Line> { let mut v = parse(&self.disk.raw); for &i in &self.odd { v[i].text.push('\r'); v[i].eol = Eol::Lf; v[i].measure(); } v }
+    fn is(&self, o: &Snap) -> bool { one(&self.disk, &o.disk) && self.odd == o.odd }
+}
+/// The same text, told without looking at it.
+fn one(a: &Arc<Disk>, b: &Arc<Disk>) -> bool { Arc::ptr_eq(a, b) || (a.raw.is_empty() && b.raw.is_empty()) }
+/// Let go of something that takes long to free, on a thread of its own.
+fn toss(t: impl Send + 'static) { let _ = std::thread::Builder::new().name("code-free".into()).spawn(move || drop(t)); }
+/// More lines, or bytes of undo, than this are freed by `toss`.
+const MANY: usize = 20_000;
 fn bytes(p: &Piece) -> usize { p.iter().map(|(t, e)| t.len() + e.s().len()).sum() }
 
 /// One replaced stretch.
@@ -178,6 +195,25 @@ pub enum Go { Left, Right, WordLeft, WordRight, Up(usize), Down(usize), Home, En
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shift { pub at: usize, pub old: usize, pub new: usize }
 
+/// `Text::reload` worked out on a thread: the lines, and what goes into the text it is for (`Text::adopt`), if that is still the one it was made `from`.
+pub struct Fresh { from: Snap, to: Arc<Disk>, text: Text, news: News }
+impl Fresh {
+    /// `lexed` = how far the text's colours are known: the new one's are, too.
+    pub fn new(path: &str, from: Snap, to: Arc<Disk>, lexed: usize) -> Fresh {
+        let mut text = Text::of(path, from.lines(), from.disk.clone());
+        let was = text.rows();
+        let news = text.renew(&to);
+        if !news.changes.is_empty() { text.habits(path); }
+        if lexed > 0 { text.lex_to((lexed + text.rows()).saturating_sub(was), usize::MAX); }
+        Fresh { from, to, text, news }
+    }
+    pub fn fits(&self, from: &Snap, to: &Arc<Disk>) -> bool { self.from.is(from) && one(&self.to, to) }
+}
+/// What a new text of the disk did: the changes in their order, how they move the cursor (where, the old end, the new one), and the lines.
+#[derive(Default)]
+struct News { changes: Vec<Change>, moves: Vec<(Pos, Pos, Pos)>, shifts: Vec<Shift> }
+
+#[cfg_attr(test, derive(Clone))]
 pub struct Text {
     lines: Vec<Line>,
     /// What Enter puts in: the line end most lines have.
@@ -189,6 +225,8 @@ pub struct Text {
     goal: Option<usize>,
     /// The file as it was last read or saved.
     base: Arc<Disk>,
+    /// The whole text as it is now, if somebody has it: until the next change.
+    same: Option<Snap>,
     /// Bytes of `raw()`.
     len: usize,
     dirty: bool,
@@ -208,10 +246,12 @@ fn word_class(c: char) -> u8 { if c.is_whitespace() { 0 } else if c.is_alphanume
 
 impl Text {
     pub fn new(path: &str, disk: Arc<Disk>) -> Text {
-        let mut t = Text { lines: parse(&disk.raw), usual: Eol::Lf, unit: String::new(), sel: Sel::default(), goal: None, len: disk.raw.len(), base: disk, dirty: false, undo: VecDeque::new(), redo: vec![], heavy: 0, sealed: false, version: 0, lang: lang_of(path), lexed: 0, hold: None };
+        let mut t = Text::of(path, parse(&disk.raw), disk.clone());
+        t.same = Some(Snap::of(disk));
         t.habits(path);
         t
     }
+    fn of(path: &str, lines: Vec<Line>, disk: Arc<Disk>) -> Text { Text { lines, usual: Eol::Lf, unit: String::new(), sel: Sel::default(), goal: None, len: disk.raw.len(), base: disk, same: None, dirty: false, undo: VecDeque::new(), redo: vec![], heavy: 0, sealed: false, version: 0, lang: lang_of(path), lexed: 0, hold: None } }
     /// The file's usual line end and indent.
     fn habits(&mut self, path: &str) {
         let n = |e| self.lines.iter().filter(|l| l.eol == e).count();
@@ -231,6 +271,15 @@ impl Text {
 
     pub fn raw(&self) -> String { let mut s = String::with_capacity(self.len); for l in &self.lines { s.push_str(&l.text); s.push_str(l.eol.s()); } s }
     pub fn base(&self) -> &Arc<Disk> { &self.base }
+    /// The text as it is now, for a thread. The same one again as long as nothing changes.
+    pub fn snap(&mut self) -> Snap {
+        if self.same.is_none() {
+            let odd = self.lines.iter().enumerate().filter(|(_, l)| l.eol == Eol::Lf && l.text.ends_with('\r')).map(|(i, _)| i).collect();
+            self.same = Some(Snap { disk: Arc::new(Disk { hash: 0, raw: self.raw(), enc: self.base.enc }), odd });
+        }
+        self.same.clone().unwrap()
+    }
+    pub fn lexed(&self) -> usize { self.lexed }
     /// The text isn't what was last read or saved.
     pub fn dirty(&self) -> bool { self.dirty }
     pub fn rows(&self) -> usize { self.lines.len() }
@@ -239,10 +288,16 @@ impl Text {
     /// The start of a line, or the text's end past the last one.
     fn start(&self, line: usize) -> Pos { if line < self.lines.len() { Pos { line, byte: 0 } } else { self.last() } }
     fn clamp(&self, p: Pos) -> Pos { if p.line >= self.lines.len() { self.last() } else { Pos { line: p.line, byte: floor(&self.lines[p.line].text, p.byte) } } }
-    fn equals(&self, raw: &str) -> bool {
+    pub fn equals(&self, raw: &str) -> bool {
         if raw.len() != self.len { return false; }
         let (b, mut i) = (raw.as_bytes(), 0);
         self.lines.iter().all(|l| [l.text.as_str(), l.eol.s()].iter().all(|s| { let ok = b.get(i..i + s.len()) == Some(s.as_bytes()); i += s.len(); ok }))
+    }
+    fn holds(&self, d: &Arc<Disk>) -> bool { self.same.as_ref().is_some_and(|s| Arc::ptr_eq(&s.disk, d)) || self.equals(&d.raw) }
+    /// Bytes from `a` to `b`.
+    fn size(&self, a: Pos, b: Pos) -> usize {
+        if a.line == b.line { return b.byte - a.byte; }
+        self.lines[a.line..b.line].iter().map(|l| l.text.len() + l.eol.s().len()).sum::<usize>() - a.byte + b.byte
     }
     fn between(&self, a: Pos, b: Pos) -> Piece {
         if a.line == b.line { return vec![(self.lines[a.line].text[a.byte..b.byte].to_string(), Eol::None)]; }
@@ -254,38 +309,90 @@ impl Text {
     /// What is selected, its lines ended by `\n`.
     pub fn selected(&self) -> String { let (a, b) = self.sel.span(); self.between(a, b).into_iter().map(|l| l.0).collect::<Vec<_>>().join("\n") }
 
-    /// The one place where the text changes: `a..b` becomes `new`.
+    /// `a..b` becomes `new`.
     fn splice(&mut self, a: Pos, b: Pos, new: Piece) -> Change {
         let old = self.between(a, b);
-        self.len = self.len - bytes(&old) + bytes(&new);
-        self.version += 1;
-        let added = new.len() - 1;
-        if a.line == b.line && added == 0 { let l = &mut self.lines[a.line]; l.text.replace_range(a.byte..b.byte, &new[0].0); l.measure(); } else {
-            let (st, tail, eol) = (self.lines[a.line].st, self.lines[b.line].text[b.byte..].to_string(), self.lines[b.line].eol);
-            let mut mid: Vec<Line> = new.iter().map(|(t, e)| Line::new(t.clone(), *e)).collect();
-            mid[0].text.insert_str(0, &self.lines[a.line].text[..a.byte]);
-            mid[0].measure(); mid[0].st = st;
-            let l = mid.last_mut().unwrap();
-            l.text.push_str(&tail); l.eol = eol; l.measure();
-            self.lines.splice(a.line..=b.line, mid);
-        }
-        // The lexer: what follows keeps the states it had, until they prove wrong or right.
-        let shift = |i: usize| i - b.line + a.line + added;
-        self.hold = match self.hold { Some((f, t)) if t > b.line => Some((shift(f.max(b.line + 1)), shift(t))), _ if self.lexed > b.line => Some((a.line + added + 1, shift(self.lexed))), _ => None };
-        self.lexed = self.lexed.min(a.line);
+        self.put(a, b, &new);
         Change { at: a, old, new }
+    }
+    fn put(&mut self, a: Pos, b: Pos, new: &Piece) {
+        self.note(a, b, new);
+        if a.line == b.line && new.len() == 1 { let l = &mut self.lines[a.line]; l.text.replace_range(a.byte..b.byte, &new[0].0); l.measure(); return; }
+        let (st, tail, eol) = (self.lines[a.line].st, self.lines[b.line].text[b.byte..].to_string(), self.lines[b.line].eol);
+        let mut mid: Vec<Line> = new.iter().map(|(t, e)| Line::new(t.clone(), *e)).collect();
+        mid[0].text.insert_str(0, &self.lines[a.line].text[..a.byte]);
+        mid[0].measure(); mid[0].st = st;
+        let l = mid.last_mut().unwrap();
+        l.text.push_str(&tail); l.eol = eol; l.measure();
+        self.lines.splice(a.line..=b.line, mid);
+    }
+    /// Before `a..b` becomes `new`: all that is kept about the text but its lines.
+    fn note(&mut self, a: Pos, b: Pos, new: &Piece) {
+        self.len = self.len - self.size(a, b) + bytes(new);
+        self.version += 1;
+        self.same = None;
+        // The lexer: what follows keeps the states it had, until they prove wrong or right.
+        let shift = |i: usize| i - b.line + a.line + new.len() - 1;
+        self.hold = match self.hold { Some((f, t)) if t > b.line => Some((shift(f.max(b.line + 1)), shift(t))), _ if self.lexed > b.line => Some((a.line + new.len(), shift(self.lexed))), _ => None };
+        self.lexed = self.lexed.min(a.line);
+    }
+    /// Many changes at once: (from, to, what goes there), all in places of the text as it is now, downwards, none reaching into the next. The lines are gone
+    /// through once: one by one, each change would move all lines below it.
+    fn put_all(&mut self, list: &[(Pos, Pos, &Piece)]) {
+        if list.iter().filter(|(a, b, new)| a.line != b.line || new.len() > 1).count() < 3 { for &(a, b, new) in list.iter().rev() { self.put(a, b, new); } return; }
+        for &(a, b, new) in list.iter().rev() { self.note(a, b, new); }
+        let more: usize = list.iter().map(|c| c.2.len() - 1).sum();
+        let mut out = Vec::with_capacity(self.lines.len() + more);
+        // `at` = the line `src` gives next.
+        let (mut src, mut at, mut i) = (std::mem::take(&mut self.lines).into_iter(), 0, 0);
+        while let Some(&(a, ..)) = list.get(i) {
+            out.extend(src.by_ref().take(a.line - at));
+            let mut l = src.next().unwrap(); at = a.line + 1;
+            let (st, first, mut text) = (l.st, out.len(), l.text[..a.byte].to_string());
+            // All changes that begin on the line the one before ended on.
+            loop {
+                let (_, b, new) = list[i]; i += 1;
+                for (k, (t, e)) in new.iter().enumerate() { text.push_str(t); if k + 1 < new.len() { out.push(Line::new(std::mem::take(&mut text), *e)); } }
+                if b.line >= at { l = src.nth(b.line - at).unwrap(); at = b.line + 1; }
+                match list.get(i) { Some((n, ..)) if n.line == b.line => text.push_str(&l.text[b.byte..n.byte]), _ => { text.push_str(&l.text[b.byte..]); break; } }
+            }
+            out.push(Line::new(text, l.eol));
+            out[first].st = st;
+        }
+        out.extend(src);
+        self.lines = out;
+    }
+    /// Changes in the order they are made, each in places of the text the ones before it left. (An undo step's go all up or all down, but for one maybe.)
+    fn replay(&mut self, steps: &[(Pos, Pos, &Piece)]) {
+        let mut i = 0;
+        while i < steps.len() {
+            let mut run = vec![steps[i]];
+            // Downwards: `now` in the text as the last one left it was `was` in the text before the first.
+            let (mut now, mut was) = (end_of(steps[i].0, steps[i].2), steps[i].1);
+            for &(a, b, new) in &steps[i + 1..] {
+                if a < now { break; }
+                let back = |p: Pos| if p.line == now.line { Pos { line: was.line, byte: p.byte - now.byte + was.byte } } else { Pos { line: p.line - now.line + was.line, byte: p.byte } };
+                let (from, to) = (back(a), back(b));
+                run.push((from, to, new));
+                (now, was) = (end_of(a, new), to);
+            }
+            // Or upwards: the places above stay as they are.
+            if run.len() == 1 { let mut top = steps[i].0; for &s in &steps[i + 1..] { if s.1 > top { break; } top = s.0; run.push(s); } run.reverse(); }
+            i += run.len();
+            self.put_all(&run);
+        }
     }
     /// After every change: is it still the saved text, and are the cursor's ends in it?
     fn settle(&mut self) {
         self.sel = Sel { anchor: self.clamp(self.sel.anchor), head: self.clamp(self.sel.head) };
         self.goal = None;
-        self.dirty = !self.equals(&self.base.raw);
+        self.dirty = !self.holds(&self.base);
     }
     /// Book `changes` (done already, `sel` is where the cursor went) as an undo step, or into the last one while the same kind of typing goes on.
     fn book(&mut self, kind: Kind, before: Sel, changes: Vec<Change>) {
         if changes.is_empty() { return; }
         self.settle();
-        self.redo.clear();
+        if self.redo.iter().map(Group::weight).sum::<usize>() > MANY { toss(std::mem::take(&mut self.redo)); } else { self.redo.clear(); }
         let mut g = Group { kind, changes, before, after: self.sel };
         self.heavy += g.weight();
         // A word is a step: the blank after it starts the next one.
@@ -301,7 +408,7 @@ impl Text {
             }
             None => self.undo.push_back(g),
         }
-        while self.heavy > UNDO_MAX && self.undo.len() > 1 { self.heavy = self.heavy.saturating_sub(self.undo.pop_front().map_or(0, |g| g.weight())); }
+        while self.heavy > UNDO_MAX && self.undo.len() > 1 { let Some(g) = self.undo.pop_front() else { break }; let w = g.weight(); self.heavy = self.heavy.saturating_sub(w); if w > MANY { toss(g); } }
         self.sealed = false;
     }
     fn replace(&mut self, kind: Kind, a: Pos, b: Pos, new: &str) {
@@ -387,14 +494,14 @@ impl Text {
     pub fn undo(&mut self) -> bool {
         let Some(g) = self.undo.pop_back() else { return false };
         self.heavy = self.heavy.saturating_sub(g.weight());
-        for c in g.changes.iter().rev() { self.splice(c.at, end_of(c.at, &c.new), c.old.clone()); }
+        self.replay(&g.changes.iter().rev().map(|c| (c.at, end_of(c.at, &c.new), &c.old)).collect::<Vec<_>>());
         self.sel = g.before; self.sealed = true; self.settle();
         self.redo.push(g);
         true
     }
     pub fn redo(&mut self) -> bool {
         let Some(g) = self.redo.pop() else { return false };
-        for c in &g.changes { self.splice(c.at, end_of(c.at, &c.old), c.new.clone()); }
+        self.replay(&g.changes.iter().map(|c| (c.at, end_of(c.at, &c.old), &c.new)).collect::<Vec<_>>());
         self.sel = g.after; self.sealed = true; self.settle();
         self.heavy += g.weight();
         self.undo.push_back(g);
@@ -404,11 +511,36 @@ impl Text {
     /// Ctrl+S: what is typed from here on is an undo step of its own.
     pub fn seal(&mut self) { self.sealed = true; }
     /// The file was written: `disk` is the text that went out (more may have been typed since).
-    pub fn saved(&mut self, disk: Arc<Disk>) { self.base = disk; self.sealed = true; self.dirty = !self.equals(&self.base.raw); }
+    pub fn saved(&mut self, disk: Arc<Disk>) { self.base = disk; self.sealed = true; self.dirty = !self.holds(&self.base); }
     /// The file holds something new: take it over where it differs, so the cursor stays with its line. One undo step, unsaved text included.
     pub fn reload(&mut self, path: &str, disk: Arc<Disk>) -> Vec<Shift> {
+        let news = if self.same.as_ref().is_some_and(|s| Arc::ptr_eq(&s.disk, &disk)) { News::default() } else { self.renew(&disk) };
+        if !news.changes.is_empty() { self.habits(path); }
+        self.land(news, disk)
+    }
+    /// `reload`, worked out on a thread. Only for a text it `fits`.
+    pub fn adopt(&mut self, mut f: Fresh, disk: Arc<Disk>) -> Vec<Shift> {
+        if !f.news.changes.is_empty() {
+            std::mem::swap(&mut self.lines, &mut f.text.lines);
+            (self.len, self.usual, self.unit, self.lexed, self.hold) = (f.text.len, f.text.usual, std::mem::take(&mut f.text.unit), f.text.lexed, f.text.hold);
+            self.version += 1;
+        }
+        self.land(f.news, disk)
+    }
+    /// The lines are the disk's now: the cursor, the undo step and the rest.
+    fn land(&mut self, news: News, disk: Arc<Disk>) -> Vec<Shift> {
+        let before = self.sel;
+        self.sel = news.moves.into_iter().fold(before, Sel::moved);
+        self.same = Some(Snap::of(disk.clone()));
+        self.base = disk;
+        self.sealed = true;
+        if news.changes.is_empty() { self.settle(); } else { self.book(Kind::Other, before, news.changes); self.sealed = true; }
+        news.shifts
+    }
+    /// Make the lines the disk's.
+    fn renew(&mut self, disk: &Disk) -> News {
         let new = parse(&disk.raw);
-        let (before, mut ch) = (self.sel, vec![]);
+        let mut ch = vec![];
         // Lines as numbers, equal ones the same.
         let (mut ids, mut n) = (HashMap::new(), [vec![], vec![]]);
         for (n, lines) in n.iter_mut().zip([&self.lines, &new]) { for l in lines { let next = ids.len() as u32; n.push(*ids.entry((l.text.as_str(), l.eol)).or_insert(next)); } }
@@ -418,7 +550,7 @@ impl Text {
         if let Some(e) = grown { n[0][end.line] = ids[&(self.lines[end.line].text.as_str(), e)]; }
         let diff = hunks(&n[0], &n[1]);
         if let Some(e) = grown.filter(|_| !diff.iter().any(|h| h.0.contains(&end.line))) { ch.push(self.splice(end, end, vec![(String::new(), e), (String::new(), Eol::None)])); }
-        let (mut sel, mut shifts) = (before, vec![]);
+        let (mut list, mut moves, mut shifts) = (vec![], vec![], vec![]);
         // From the bottom up: the places above stay right.
         for (o, n) in diff.into_iter().rev() {
             let even = o.len() == n.len();
@@ -432,18 +564,15 @@ impl Text {
                     (Pos { line: o.start, byte: p }, Pos { line: o.start, byte: x.len() - s }, y[p..y.len() - s].to_string())
                 } else { (self.start(o.start), self.start(o.end), new[n].iter().map(|l| format!("{}{}", l.text, l.eol.s())).collect()) };
                 if from == to && text.is_empty() { continue; }
-                let c = self.splice(from, to, pieces(&text));
-                let end = end_of(from, &c.new);
-                sel = Sel { anchor: moved(sel.anchor, from, to, end), head: moved(sel.head, from, to, end) };
-                ch.push(c);
+                let c = Change { at: from, old: self.between(from, to), new: pieces(&text) };
+                moves.push((from, to, end_of(from, &c.new)));
+                list.push((to, c));
             }
             if !even { shifts.push(Shift { at: o.start, old: o.len(), new: n.len() }); }
         }
-        self.base = disk;
-        self.sel = sel;
-        self.sealed = true;
-        if ch.is_empty() { self.settle(); } else { self.book(Kind::Other, before, ch); self.sealed = true; self.habits(path); }
-        shifts
+        self.put_all(&list.iter().rev().map(|(to, c)| (c.at, *to, &c.new)).collect::<Vec<_>>());
+        ch.extend(list.into_iter().map(|l| l.1));
+        News { changes: ch, moves, shifts }
     }
 
     /// Where `p` goes.
@@ -512,6 +641,8 @@ impl Text {
         true
     }
 }
+
+impl Drop for Text { fn drop(&mut self) { if self.lines.len() > MANY || self.heavy > MANY { toss((std::mem::take(&mut self.lines), std::mem::take(&mut self.undo), std::mem::take(&mut self.redo))); } } }
 
 /// Which lines of `a` became which of `b`: lines that occur once in both hold the rest in place (as `git diff --patience` does it).
 fn hunks(a: &[u32], b: &[u32]) -> Vec<(Range<usize>, Range<usize>)> {
@@ -931,8 +1062,9 @@ fn line_key() -> Id { Id::unique("editor-copied-line") }
 pub fn focused(ctx: &egui::Context) -> bool { let f = ctx.memory(|m| m.focused()); f.is_some() && f == ctx.data(|d| d.get_temp::<Id>(focus_key())) }
 
 impl Editor {
-    pub fn new(path: &str, disk: Arc<Disk>) -> Editor {
-        Editor { text: Text::new(path, disk), scroll: [0.0; 2], find: Find::default(), preedit: String::new(), taps: (0, -9.0, Pos2::ZERO), took: Default::default(), drag: None, reveal: None, moved: -9.0, widest: None, toks: (0, HashMap::new()), pane: None, others: HashMap::new(), drawn: (0, 0, 0.0) }
+    pub fn new(path: &str, disk: Arc<Disk>) -> Editor { Editor::of(Text::new(path, disk)) }
+    pub fn of(text: Text) -> Editor {
+        Editor { text, scroll: [0.0; 2], find: Find::default(), preedit: String::new(), taps: (0, -9.0, Pos2::ZERO), took: Default::default(), drag: None, reveal: None, moved: -9.0, widest: None, toks: (0, HashMap::new()), pane: None, others: HashMap::new(), drawn: (0, 0, 0.0) }
     }
     /// The pane `id` is drawn now. One seen for the first time begins where the last one is.
     fn turn_to(&mut self, id: Id) {
@@ -944,12 +1076,14 @@ impl Editor {
         self.others.insert(was, old);
     }
     /// The file holds something new (`Text::reload`): what is on screen stays where it is.
-    pub fn reload(&mut self, path: &str, disk: Arc<Disk>) {
-        let shifts = self.text.reload(path, disk);
+    pub fn reload(&mut self, path: &str, disk: Arc<Disk>) { let s = self.text.reload(path, disk); self.follow(&s); }
+    /// `reload`, worked out on a thread (`Text::adopt`).
+    pub fn adopt(&mut self, f: Fresh, disk: Arc<Disk>) { let s = self.text.adopt(f, disk); self.follow(&s); }
+    fn follow(&mut self, shifts: &[Shift]) {
         for y in std::iter::once(&mut self.scroll[1]).chain(self.others.values_mut().map(|v| &mut v.scroll[1])) {
         let top = (*y / ROW as f64) as usize;
         let mut by = 0i64;
-        for s in &shifts { if s.at + s.old <= top { by += s.new as i64 - s.old as i64; } else if s.at < top { by -= (top - s.at).saturating_sub(s.new) as i64; } }
+        for s in shifts { if s.at + s.old <= top { by += s.new as i64 - s.old as i64; } else if s.at < top { by -= (top - s.at).saturating_sub(s.new) as i64; } }
         *y = (*y + by as f64 * ROW as f64).max(0.0);
         }
     }
@@ -1455,6 +1589,43 @@ mod tests {
             }
             while t.undo() {} assert_eq!(t.raw(), first);
         }
+    }
+
+    /// All that can be told apart about a text, but for its version and what its colours still have to look at.
+    fn all(t: &Text) -> String { format!("{:?}", (t.lines.iter().map(|l| (&l.text, l.eol, l.plain, l.cols, &l.marks)).collect::<Vec<_>>(), t.sel, t.goal, t.len, t.dirty, &t.undo, &t.redo, t.heavy, t.sealed, t.usual, &t.unit, &t.base)) }
+    fn states(t: &mut Text) { t.lex_to(usize::MAX, usize::MAX); let mut st = St::default(); for l in &t.lines { assert_eq!(l.st, st); st = lex(t.lang.unwrap(), &l.text, st, &mut vec![]); } }
+    /// Many changes at once (`put_all`) are what they are one by one, and a reload worked out elsewhere (`Fresh`) is the reload, whatever the cursor does meanwhile.
+    #[test]
+    fn at_once_or_elsewhere_it_is_the_same() {
+        let mut seed = 5u64;
+        let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n.max(1) as u64) as usize };
+        const BITS: [&str; 12] = ["a\n", "b\r\n", "\r", "/*\n", "*/ c\n", "é\n", "}\n", "\n", "fn x\n", "    y\n", "\"", "日 z\r\n"];
+        let (mut many, mut odd) = (0, 0);
+        for _ in 0..400 {
+            let first: String = (0..rnd(60)).map(|_| BITS[rnd(12)]).collect();
+            let mut t = text(&first);
+            for _ in 0..6 {
+                for _ in 0..rnd(4) { let l = rnd(t.rows()); let at = t.clamp(p(l, rnd(4))); t.select(at, at); match rnd(4) { 0 => t.type_text("\r"), 1 => t.newline(), 2 => t.delete(false), _ => t.type_text("q") } }
+                t.lex_to(rnd(t.rows()), usize::MAX);
+                let new: String = t.lines.iter().map(|l| match rnd(6) { 0 => String::new(), 1 => BITS[rnd(12)].to_string(), 2 => format!("{}{}{}", l.text, l.eol.s(), BITS[rnd(12)]), _ => format!("{}{}", l.text, l.eol.s()) }).collect();
+                let (to, snap, was) = (disk(&new), t.snap(), t.clone());
+                assert_eq!(snap.disk().raw, t.raw()); odd += snap.odd.len();
+                let f = Fresh::new("a.rs", snap, to.clone(), t.lexed()); assert!(f.fits(&t.snap(), &to));
+                let (a, b) = (t.clamp(p(rnd(99), rnd(9))), t.clamp(p(rnd(99), rnd(9)))); t.select(a, b);
+                let mut u = t.clone();
+                assert_eq!(t.reload("a.rs", to.clone()), u.adopt(f, to)); assert_eq!(all(&t), all(&u)); assert_eq!(t.raw(), new); states(&mut u);
+                // One by one.
+                if t.raw() != was.raw() {
+                    let (g, mut o) = (t.undo.back().unwrap().clone(), was.clone());
+                    many += (g.changes.iter().filter(|c| c.old.len() != 1 || c.new.len() != 1).count() > 3) as usize;
+                    let lines = |t: &Text| format!("{:?}", (t.lines.iter().map(|l| (&l.text, l.eol, l.plain, l.cols)).collect::<Vec<_>>(), t.len));
+                    for c in &g.changes { assert_eq!(o.splice(c.at, end_of(c.at, &c.old), c.new.clone()).old, c.old); } assert_eq!(lines(&o), lines(&t));
+                    t.undo(); assert_eq!(lines(&t), lines(&was)); assert_eq!(t.sel, g.before); states(&mut t.clone()); t.redo(); assert_eq!(lines(&t), lines(&o)); assert_eq!(t.sel, g.after); states(&mut t.clone());
+                }
+            }
+            while t.undo() {} assert_eq!(t.raw(), first); while t.redo() {} states(&mut t);
+        }
+        assert!(many > 300 && odd > 30, "{many} {odd}");
     }
 
     #[test]
