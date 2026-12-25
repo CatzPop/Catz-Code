@@ -595,11 +595,11 @@ fn git_free(dir: &str, silent: bool) -> Command {
 /// How long a git call may take. On a busy PC git can take longer than the app would wait, and that must not decide a test.
 pub(crate) fn limit(secs: u64) -> u64 { if cfg!(test) { 600 } else { secs } }
 
-/// For a git that makes a commit or pushes: it can run the user's hooks, and those take as long as they take. Stopping it isn't possible from here: on Windows
+/// For a git that makes a commit or pushes: it can run the user's hooks, and those take as long as they take. Stopping what we started isn't enough: on Windows
 /// the program we start is a small one (`Git\cmd\git.exe`) that starts the real git, which goes on alone. With its index taken away it then commits
 /// an empty tree, a merge that was called undone still comes, and a `pre-push` that writes something is cut off by it, after which the push goes
 /// out unchecked. Ending the hook too could lose edits it has set aside. So it is waited for, and
-/// the Git pane says so (`Backend::git_busy`).
+/// the Git pane says so (`Backend::git_busy`). Only a push can be stopped, by the user (`push`): the real git first, then its hook.
 pub(crate) const NO_LIMIT: u64 = crate::util::NO_LIMIT;
 
 const TOO_SLOW: &str = "git took too long, and may still be working on it. Look again in a moment";
@@ -609,15 +609,20 @@ fn no_word(e: &str) -> bool { [TOO_SLOW, NO_ANSWER].contains(&e) || e.as_bytes()
 /// Run git; Ok(stdout) or Err(what git said, one short text).
 fn run(c: Git, secs: u64) -> Result<String, String> { run_in(c, None, secs) }
 fn run_in(c: Git, stdin: Option<String>, secs: u64) -> Result<String, String> {
+    #[cfg(test)] let short = tests::HOOK_SECS.get().filter(|_| c.get_args().any(|a| a == "commit" || a == "merge" || a == "push"));
+    #[cfg(not(test))] let short = None;
+    run_by(c, |c| crate::util::run_timeout(c, stdin, if secs == NO_LIMIT { secs } else { short.unwrap_or(limit(secs)) }))
+}
+fn run_by(c: Git, how: impl FnOnce(Command) -> Option<(bool, Vec<u8>, Vec<u8>)>) -> Result<String, String> {
     if let Some(why) = c.off { return Err(why); }
     let c = c.c;
     #[cfg(test)] if tests::MUTE.get().is_some_and(|m| c.get_args().any(|a| a == m)) { return Err("no answer".into()); }
-    #[cfg(test)] let short = tests::HOOK_SECS.get().filter(|_| c.get_args().any(|a| a == "commit" || a == "merge" || a == "push"));
-    #[cfg(not(test))] let short = None;
-    match crate::util::run_timeout(c, stdin, if secs == NO_LIMIT { secs } else { short.unwrap_or(limit(secs)) }) {
+    match how(c) {
         Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
         // (See `NO_LIMIT`: it may still finish.)
         Some((false, _, err)) if err == b"timed out" => Err(TOO_SLOW.into()),
+        Some((false, _, err)) if err == crate::util::STOPPED => Err(STOPPED.into()),
+        Some((false, _, err)) if err == crate::util::NOT_STOPPED => Err(NOT_STOPPED.into()),
         Some((false, out, err)) => { let e = String::from_utf8_lossy(&err); let e = if e.trim().is_empty() { String::from_utf8_lossy(&out).into_owned() } else { e.into_owned() }; Err(e.trim().to_string()) }
         None => Err(NO_ANSWER.into()),
     }
@@ -1069,8 +1074,16 @@ pub fn draft_material(dir: &str, paths: &[String], files: &[String], max_chars: 
 
 /// Push the current branch to the branch it tracks. Never forces.
 /// It waits for a `pre-push` as long as that takes (`NO_LIMIT`), but a server that stopped answering ends it: git gives up on a transfer that has stood
-/// still for 10 minutes. (The hook's time isn't in that. Over ssh only the system's own limits end it.)
-pub fn push(dir: &str) -> Result<(), String> { let mut c = git(dir, false); c.args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=600", "push"]); run(c, NO_LIMIT).map(|_| ()) }
+/// still for 10 minutes. (The hook's time isn't in that. Over ssh only the system's own limits end it.) The user can end it too, by `stop`: `STOPPED`.
+pub fn push(dir: &str, stop: &Stop) -> Result<(), String> {
+    let mut c = git(dir, false); c.args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=600", "push"]);
+    run_by(c, |c| crate::util::run_stoppable(c, stop)).map(|_| ())
+}
+/// (Stopped in a hook or a sign-in nothing went out. After that git may have been waiting for no more than the server's last word.)
+pub const STOPPED: &str = "the push was stopped. If it was already sending, GitHub may have it: Fetch shows that";
+const NOT_STOPPED: &str = "the push couldn't be stopped and may still go out. Fetch shows whether it did";
+/// Why `push` didn't work, after what did ("Committed x, but …").
+pub fn push_failed(e: &str) -> String { if [STOPPED, NOT_STOPPED].contains(&e) { e.into() } else { format!("the push failed: {}", e.lines().next().unwrap_or("")) } }
 
 /// Fetch, then move the branch forward to the remote's. Fails (changing nothing) when the two have diverged.
 pub fn pull(dir: &str) -> Result<(), String> {
@@ -1227,16 +1240,16 @@ pub fn merge_preview(dir: &str, from: &str, into: &str, n: usize) -> Result<Merg
     Ok(MergePreview { count, subjects, conflicts })
 }
 
-/// Merge branch `from` into branch `into` (a merge commit, or a fast-forward), then push `into` when asked. `current` = the branch the
+/// Merge branch `from` into branch `into` (a merge commit, or a fast-forward), then push `into` when asked (`push_after`, which can stop that push). `current` = the branch the
 /// project is on: `into` == `current` merges right in the project folder; any other `into` is merged in a side copy (a temporary git
 /// worktree), so the project folder and the files chats are editing don't move. A conflict undoes the merge. Ok = what happened.
-pub fn merge_branch(dir: &str, from: &str, into: &str, current: &str, push_after: bool) -> Result<String, String> {
+pub fn merge_branch(dir: &str, from: &str, into: &str, current: &str, push_after: Option<&Stop>) -> Result<String, String> {
     if from == into { return Err("Pick two different branches".into()); }
     no_option(from)?; no_option(into)?;
     let conflict = |e: &str| format!("Merging {from} into {into} has conflicts, so it was undone; merge it by hand or ask a chat. {}", e.lines().next().unwrap_or(""));
     let tail = |work: &str| -> String {
-        if !push_after { return format!("Merged {from} into {into}"); }
-        match push(work) { Ok(_) => format!("Merged {from} into {into} and pushed it"), Err(e) => format!("Merged {from} into {into}, but the push failed: {}", e.lines().next().unwrap_or("")) }
+        let Some(stop) = push_after else { return format!("Merged {from} into {into}") };
+        match push(work, stop) { Ok(_) => format!("Merged {from} into {into} and pushed it"), Err(e) => format!("Merged {from} into {into}, but {}", push_failed(&e)) }
     };
     if into == current {
         return merge_here(dir, from, conflict).map(|_| tail(dir));
@@ -1476,7 +1489,7 @@ mod tests {
             put(&dir, ".git/hooks/pre-push", &format!("#!/bin/sh\nfor i in 1 2 3; do echo looking; sleep 1; done\nexit {code}\n"));
             #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir.join(".git/hooks/pre-push"), std::fs::Permissions::from_mode(0o755)).unwrap(); }
         };
-        let short = || { HOOK_SECS.set(Some(1)); let r = through_wrapper(|| push(&d)); HOOK_SECS.set(None); r };
+        let short = || { HOOK_SECS.set(Some(1)); let r = through_wrapper(|| push(&d, &Stop::default())); HOOK_SECS.set(None); r };
         // (`origin/main` moves with a push that went out.)
         let out = || g(&d, &["rev-parse", "origin/main"]) == g(&d, &["rev-parse", "main"]);
         hook(1);
@@ -2818,7 +2831,7 @@ mod tests {
         assert!(pv.conflicts.as_ref().is_none_or(|c| c.is_empty()), "{pv:?}");
         // merge feat into main in a side copy: the folder stays on feat with its uncommitted change, main moves and is pushed
         std::fs::write(base.join("one/a.txt"), "dirty\n").unwrap();
-        let msg = merge_branch(&one, "feat", "main", "feat", true).unwrap();
+        let msg = merge_branch(&one, "feat", "main", "feat", Some(&Stop::default())).unwrap();
         assert!(msg.contains("pushed"), "{msg}");
         let s = status(&one, &repo).unwrap();
         assert_eq!((s.branch.as_str(), s.changed()), ("feat", 1));

@@ -712,13 +712,13 @@ impl Text {
         self.marks.retain(|m| m.key != key);
         Some(s)
     }
-    /// The text without what Claude is writing in it, if the two can be told apart.
+    /// The text without what Claude is writing in it, if the two can be told apart. (One call may lie on another: they are taken back as undo steps are.)
     pub fn without(&self) -> Option<String> {
-        let mut all = self.marks.iter().map(|m| self.piece(m.key)).collect::<Option<Vec<_>>>()?;
-        all.sort_by_key(|p| std::cmp::Reverse(p.0));
-        let (mut raw, zero) = (self.raw(), Pos::default());
-        for (from, to, old) in all { raw.replace_range(self.size(zero, from)..self.size(zero, to), &old.iter().map(|(t, e)| format!("{t}{}", e.s())).collect::<String>()); }
-        Some(raw)
+        let first = self.undo.iter().position(|g| matches!(g.kind, Kind::Claude(_)))?;
+        let mut t = Text::of("", self.lines.clone(), self.base.clone());
+        (t.len, t.undo, t.marks) = (self.len, self.undo.iter().skip(first).cloned().collect(), self.marks.clone());
+        while let Some(k) = t.undo.iter().rev().find_map(|g| if let Kind::Claude(k) = g.kind { Some(k) } else { None }) { t.take_back(k)?; }
+        t.marks.is_empty().then(|| t.raw())
     }
     /// The same lines, whatever they end in.
     pub fn like(&self, s: &str) -> bool { self.lines.iter().map(|l| l.text.as_str()).eq(pieces(s).iter().map(|l| l.0.as_str())) }
@@ -761,6 +761,16 @@ impl Text {
             let above = |f: &dyn Fn(&(Range<usize>, Range<usize>)) -> usize| mine.iter().filter(|m| m.0.end <= o.start).map(f).sum::<usize>();
             let at = o.start + above(&|m| m.1.len()) - above(&|m| m.0.len());
             let (from, to) = (self.start(at), self.start(at + o.len()));
+            // Line for line: only what is new in each, so Claude's place in one of them stays.
+            if o.len() == n.len() && o.clone().zip(n.clone()).all(|(i, k)| b[i].1 == t[k].1) {
+                for (l, k) in (at..at + o.len()).zip(n).rev() {
+                    let (x, y) = (self.lines[l].text.as_str(), t[k].0.as_str());
+                    let (p, s) = ends_alike(x, y);
+                    let (from, to, new) = (Pos { line: l, byte: p }, Pos { line: l, byte: x.len() - s }, y[p..y.len() - s].to_string());
+                    if from != to || !new.is_empty() { self.foreign(from, to, &new); }
+                }
+                continue;
+            }
             shifts.push(Shift { at, old: o.len(), new: n.len() });
             self.foreign(from, to, &t[n].iter().map(|l| format!("{}{}", l.0, l.1.s())).collect::<String>());
         }
@@ -788,9 +798,7 @@ impl Text {
             for (o, n) in parts {
                 let (from, to, text) = if even && self.lines[o.start].eol == new[n.start].eol {
                     let (x, y) = (self.lines[o.start].text.as_str(), new[n.start].text.as_str());
-                    let p = floor(x, x.bytes().zip(y.bytes()).take_while(|(a, b)| a == b).count());
-                    let mut s = x[p..].bytes().rev().zip(y[p..].bytes().rev()).take_while(|(a, b)| a == b).count();
-                    while !x.is_char_boundary(x.len() - s) { s -= 1; }
+                    let (p, s) = ends_alike(x, y);
                     (Pos { line: o.start, byte: p }, Pos { line: o.start, byte: x.len() - s }, y[p..y.len() - s].to_string())
                 } else { (self.start(o.start), self.start(o.end), new[n].iter().map(|l| format!("{}{}", l.text, l.eol.s())).collect()) };
                 if from == to && text.is_empty() { continue; }
@@ -883,6 +891,20 @@ impl Text {
 
 impl Drop for Text { fn drop(&mut self) { if self.lines.len() > MANY || self.heavy > MANY { toss((std::mem::take(&mut self.lines), std::mem::take(&mut self.undo), std::mem::take(&mut self.redo))); } } }
 
+/// How many bytes the two begin with alike, and how many of the rest they end with: whole characters.
+fn ends_alike(x: &str, y: &str) -> (usize, usize) {
+    let p = floor(x, x.bytes().zip(y.bytes()).take_while(|(a, b)| a == b).count());
+    let mut s = x[p..].bytes().rev().zip(y[p..].bytes().rev()).take_while(|(a, b)| a == b).count();
+    while !x.is_char_boundary(x.len() - s) { s -= 1; }
+    (p, s)
+}
+/// Between the texts `a` and `b` something changed in the lines `at` of `a`, or right beside them.
+pub fn changed_at(a: &str, b: &str, at: Range<usize>) -> bool {
+    let mut ids = HashMap::new();
+    let mut n = |s| pieces(s).into_iter().map(|l| { let next = ids.len() as u32; *ids.entry(l.0).or_insert(next) }).collect::<Vec<u32>>();
+    let (x, y) = (n(a), n(b));
+    hunks(&x, &y).iter().any(|h| h.0.start <= at.end && h.0.end >= at.start)
+}
 /// By `mine` (`hunks` of `a` and `b`) a line went from right above the lines `at` to right below them, or up. It may as well be a copy of `at` that stands
 /// there now, and the real ones were changed: nobody can tell.
 fn swapped(a: &[u32], b: &[u32], mine: &[(Range<usize>, Range<usize>)], at: &Range<usize>) -> bool {

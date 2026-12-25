@@ -157,7 +157,10 @@ impl Doc {
             if self.live[..k].iter().try_fold(base.clone(), |t, l| l.full(&t).filter(|_| l.done)).as_ref() == Some(&now) { return (0..self.live.len()).map(|i| if i < k { End::In } else { End::Stay }).collect(); }
         }
         self.live.iter().map(|l| {
-            let there = if l.whole { l.new == now } else if l.new.contains(&l.old) { now.matches(l.new.as_str()).count() > base.matches(l.new.as_str()).count() } else { now.contains(&l.new) && !now.contains(&l.old) };
+            let there = if l.whole { l.new == now } else if l.new.contains(&l.old) {
+                // (What it replaces stands there still: also a formatter may have had the rest, so any change right there counts.)
+                base.find(&l.old).is_some_and(|i| { let n = |s: &str| s.matches('\n').count(); let from = n(&base[..i]); editor::changed_at(&base, &now, from..from + n(l.old.trim_end_matches('\n')) + 1) })
+            } else { now.contains(&l.new) && !now.contains(&l.old) };
             if l.done && there { End::In } else { End::Stay }
         }).collect()
     }
@@ -188,7 +191,7 @@ impl Doc {
     fn settle(&mut self, disk: Option<Arc<Disk>>, mut ends: Vec<End>) -> bool {
         if self.live.is_empty() { return true; }
         let mut live = std::mem::take(&mut self.live);
-        let Some(e) = &mut self.ed else { return true };
+        let Some(e) = &mut self.ed else { return false };
         let base = e.text.base().clone();
         let now = disk.clone().unwrap_or_else(|| base.clone());
         // All letters of what landed are in first: mostly that is the file's text already. What goes on is put into the file as it is now.
@@ -220,7 +223,9 @@ impl Doc {
             e.text.saved(now);
         } else {
             // The user's text alone, against the file's; or the file's, and the calls that go on begin once more.
-            if typed { e.merge(&was, &base.raw); }
+            let mut left = vec![];
+            for l in live.iter().rev() { if !e.take_back(l.key) { left.insert(0, l); } }
+            if typed && !left.is_empty() { let was = left.iter().filter(|l| !e.text.lost(l.key)).fold(lf(&base.raw), |t, l| l.put_in(&t, l.put).unwrap_or(t)); e.merge(&was, &base.raw); }
             for l in &live { e.text.let_go(l.key); }
             if typed { e.text.saved(base); } else {
                 e.reload(&self.path, now);
@@ -426,6 +431,7 @@ impl Desk {
             let enc = f["enc"].as_u64().and_then(|i| Enc::ALL.get(i as usize)).copied().unwrap_or(Enc::Utf8);
             let k = norm_path(path);
             let d = self.docs.entry(k.clone()).or_insert_with(|| Doc { path: path.into(), ..Default::default() });
+            d.stop();
             let old = Kept { text: Arc::new(Disk { hash: 0, raw: raw.into(), enc }), base: f["base"].as_u64() };
             if d.unsaved() {
                 if d.ed.is_some() { d.todo.push_back(Todo::Late(old)); self.step(&k); }
@@ -1052,6 +1058,38 @@ mod tests {
         for s in ["oh my one\ntwo\nthree\nfour\n5\n", "my one\ntwo\nthree\nfour\n5\n", "my one\nt\nthree\nfour\n5\n", "one\nt\nthree\nfour\n5\n"] { assert!(undo(&mut d)); assert_eq!(raw(&d), s); } assert!(!undo(&mut d));
         // It lands: what lies under it is gone for good.
         let mut d = start(); d.read("a", disk("my one\n2a\n2b\nthree\nfour\nfive\n")); assert!(!undo(&mut d));
+    }
+    /// What the review of the calls beside each other found.
+    #[test]
+    fn a_formatter_does_not_double_what_claude_wrote() {
+        for typed in [false, true] {
+            let mut d = open("a {}\nz\ny\n"); writes(&mut d, "1", "a {}\n", "a {}\nb(){}\n", 99); if typed { put(&mut d, "y", "my "); }
+            d.read("a", disk("a {}\nb() {}\nz\ny\n")); assert_eq!(state(&d), is(if typed { "a {}\nb() {}\nz\nmy y\n" } else { "a {}\nb() {}\nz\ny\n" }, typed, false));
+        }
+    }
+    #[test]
+    fn somebody_changes_the_line_claude_writes_in() {
+        let mut d = open("let x = foo(a);\n"); part(&mut d, "1", "foo(a)", "bar("); d.read("a", disk("let total = foo(a);\n")); part(&mut d, "1", "foo(a)", "bar(b)"); assert_eq!(state(&d), is("let total = bar(b);\n", false, false));
+        typed(&mut d, "x"); assert!(undo(&mut d)); assert!(!d.docs["a"].unsaved()); fails(&mut d); assert_eq!(state(&d), is("let total = foo(a);\n", false, false));
+    }
+    #[test]
+    fn calls_on_top_of_each_other_are_not_the_users() {
+        let mut d = open("one\ntwo\nthree\n"); writes(&mut d, "1", "one\n", "1\n", 9); writes(&mut d, "2", "two\n", "2a\n2b\n", 9); writes(&mut d, "3", "2b\n", "2c\n", 9);
+        d.read("a", disk("1\ntwo\nthree\n")); assert_eq!(state(&d), is("1\n2a\n2c\nthree\n", false, false)); put(&mut d, "three", "my "); assert_eq!(d.to_json()["files"][0]["raw"], "1\ntwo\nmy three\n"); assert!(undo(&mut d)); assert!(!d.docs["a"].unsaved());
+        // One right behind the other, and the first one only takes something out.
+        let mut d = open("f(foo, bar)\nend\n"); writes(&mut d, "1", "foo, ", "", 9); writes(&mut d, "2", "bar", "baz", 9); assert_eq!(raw(&d), "f(baz)\nend\n"); put(&mut d, "end", "my "); assert_eq!(d.to_json()["files"][0]["raw"], "f(foo, bar)\nmy end\n");
+        assert!(undo(&mut d)); assert!(!d.docs["a"].unsaved()); fails(&mut d); assert_eq!(state(&d), is("f(foo, bar)\nend\n", false, false));
+    }
+    #[test]
+    fn text_of_the_last_run_that_comes_while_claude_writes() {
+        let mut o = open("one\ntwo\n"); typed(&mut o, "old "); let v = o.to_json();
+        let mut d = open("one\ntwo\n"); part(&mut d, "1", "two\n", "2"); d.load(&v); assert_eq!(state(&d), is("old one\ntwo\n", true, false)); assert!(d.docs["a"].live.is_empty());
+        assert!(d.save("a").is_some()); d.got(Got::Saved("a".into(), Saved::Done(5))); assert!(!d.docs["a"].unsaved()); typed(&mut d, "x"); assert!(undo(&mut d)); assert!(!d.docs["a"].unsaved());
+    }
+    #[test]
+    fn ctrl_z_never_brings_half_a_piece() {
+        let mut d = open("one\ntwo\nthree"); part(&mut d, "1", "two\n", "2"); d.read("a", disk("one\ntwo\nthree\nfour")); assert_eq!(state(&d), is("one\n2\nthree\nfour", false, false));
+        fails(&mut d); assert_eq!(state(&d), is("one\ntwo\nthree\nfour", false, false)); while undo(&mut d) { assert_eq!(raw(&d), "one\ntwo\nthree"); }
     }
     /// What was taken out right at Claude's place comes back on its own side of it.
     #[test]

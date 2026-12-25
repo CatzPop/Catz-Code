@@ -558,14 +558,69 @@ impl Family {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+    /// `end`, but from `child` down, each only when what started it is gone: no program gets to see that one it waits for was cut off. (`end` alone goes
+    /// in no order one can count on.) Whether they are all gone.
+    pub fn end_from_the_top(&self, child: &mut std::process::Child, most: std::time::Duration) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+        let until = std::time::Instant::now() + most;
+        let left = || until.saturating_duration_since(std::time::Instant::now());
+        let _ = child.kill();
+        // (What is gone starts nothing more, so a look after that misses none of its children. Its handle is kept: no other process gets its number.)
+        let (mut last, mut held) = (vec![child.id()], vec![]);
+        let mut gone = wait_at_most(child, left());
+        while gone && !last.is_empty() {
+            let Some(next) = self.started_by(&last) else { break };
+            for (_, h) in &next { unsafe { TerminateProcess(h.as_raw_handle(), 1); } }
+            gone = next.iter().all(|(_, h)| unsafe { WaitForSingleObject(h.as_raw_handle(), left().as_millis() as u32) } == 0);
+            last = next.iter().map(|n| n.0).collect();
+            held.extend(next);
+        }
+        // What lost its parent before.
+        self.end(left())
+    }
+    /// Those of them that one of `parents` started. None = Windows doesn't say.
+    fn started_by(&self, parents: &[u32]) -> Option<Vec<(u32, std::os::windows::io::OwnedHandle)>> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::{JobObjects::IsProcessInJob, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE}}};
+        const TH32CS_SNAPPROCESS: u32 = 2;
+        unsafe {
+            let s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if s == INVALID_HANDLE_VALUE { return None; }
+            let s = OwnedHandle::from_raw_handle(s);
+            let mut e: ProcessEntry = std::mem::zeroed();
+            e.size = std::mem::size_of::<ProcessEntry>() as u32;
+            let (mut out, mut more) = (vec![], Process32FirstW(s.as_raw_handle(), &mut e) != 0);
+            while more {
+                if parents.contains(&e.parent) && !parents.contains(&e.pid) {
+                    let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, e.pid);
+                    if !h.is_null() {
+                        let (h, mut ours) = (OwnedHandle::from_raw_handle(h), 0);
+                        // (A stranger whose parent had that number once isn't in the job.)
+                        if IsProcessInJob(h.as_raw_handle(), self.0, &mut ours) != 0 && ours != 0 { out.push((e.pid, h)); }
+                    }
+                }
+                more = Process32NextW(s.as_raw_handle(), &mut e) != 0;
+            }
+            Some(out)
+        }
+    }
 }
+/// `PROCESSENTRY32W`
+#[repr(C)]
+struct ProcessEntry { size: u32, usage: u32, pid: u32, heap: usize, module: u32, threads: u32, parent: u32, priority: i32, flags: u32, exe: [u16; 260] }
 #[cfg(windows)]
 impl Drop for Family { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } } }
 
 pub fn new_uuid() -> String { uuid::Uuid::new_v4().to_string() }
 
 #[link(name = "kernel32")]
-unsafe extern "system" { fn PeekNamedPipe(pipe: *mut std::ffi::c_void, buf: *mut std::ffi::c_void, size: u32, read: *mut u32, waiting: *mut u32, left: *mut u32) -> i32; }
+unsafe extern "system" {
+    fn PeekNamedPipe(pipe: *mut std::ffi::c_void, buf: *mut std::ffi::c_void, size: u32, read: *mut u32, waiting: *mut u32, left: *mut u32) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut std::ffi::c_void;
+    fn Process32FirstW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntry) -> i32;
+    fn Process32NextW(snapshot: *mut std::ffi::c_void, entry: *mut ProcessEntry) -> i32;
+}
 
 /// Wait for `child` to end, but not for longer than `most`: one that was killed can stay for good, held by a driver or a dead network drive.
 /// Whether it ended.
@@ -649,7 +704,8 @@ pub const NO_LIMIT: u64 = u64::MAX;
 pub fn run_timeout(mut cmd: std::process::Command, stdin_data: Option<String>, secs: u64) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
-    cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() });
+    piped(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     #[cfg(windows)]
     adopt_child(&child);
@@ -658,15 +714,52 @@ pub fn run_timeout(mut cmd: std::process::Command, stdin_data: Option<String>, s
         // (On a thread: a program that answers while it reads would wait for us as we wait for it, and one that never reads would hold us past the deadline.)
         std::thread::spawn(move || { let _ = si.write_all(data.as_bytes()); });
     }
+    answer(child, || deadline.is_some_and(|d| Instant::now() >= d), |c| { let _ = c.kill(); wait_at_most(c, GONE_WAIT); b"timed out" })
+}
+fn piped(cmd: &mut std::process::Command) { cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()); }
+/// What a command started with `piped` gives, as `run_timeout` returns it. One that is stopped (`stop`, `kill`) has what `kill` gives as stderr.
+fn answer(mut child: std::process::Child, stop: impl FnMut() -> bool, kill: impl FnOnce(&mut std::process::Child) -> &'static [u8]) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     let pipes: Vec<Box<dyn OutPipe>> = vec![Box::new(child.stdout.take()?), Box::new(child.stderr.take()?)];
-    let (mut out, mut err) = (vec![], vec![]);
-    let (status, whole) = drain_child(&mut child, pipes, || deadline.is_some_and(|d| Instant::now() >= d), |c| { let _ = c.kill(); wait_at_most(c, GONE_WAIT); },
-        |i, b| if i == 0 { out.extend_from_slice(b) } else { err.extend_from_slice(b) });
+    let (mut out, mut err, mut stopped) = (vec![], vec![], &b""[..]);
+    let (status, whole) = drain_child(&mut child, pipes, stop, |c| stopped = kill(c), |i, b| if i == 0 { out.extend_from_slice(b) } else { err.extend_from_slice(b) });
     Some(match status {
-        None => (false, out, b"timed out".to_vec()),
+        None => (false, out, stopped.to_vec()),
         Some(_) if !whole => (false, out, CUT_SHORT.to_vec()),
         Some(s) => (s.success(), out, err),
     })
+}
+
+/// Lets one thread stop the command another one runs with `run_stoppable`.
+#[derive(Default)]
+pub struct Stop(Mutex<StopAt>);
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum StopAt { /** it hasn't started (or can't be stopped) */ #[default] Before, Runs(std::time::Instant), Asked, Over }
+impl Stop {
+    pub fn at(&self) -> StopAt { *self.0.lock().unwrap() }
+    /// Stop it, if it runs. Whether it does.
+    pub fn ask(&self) -> bool { let mut at = self.0.lock().unwrap(); let runs = matches!(*at, StopAt::Runs(_)); if runs { *at = StopAt::Asked; } runs }
+}
+/// `run_stoppable`'s stderr for a command that was stopped, and for one that was to be but some of it wouldn't end.
+pub const STOPPED: &[u8] = b"stopped";
+pub const NOT_STOPPED: &[u8] = b"not stopped";
+
+/// Run a command for as long as it takes, or until `stop` is asked: then it ends with all it started, from the top down
+/// (`Family::end_from_the_top`). Returns what `run_timeout` does.
+pub fn run_stoppable(mut cmd: std::process::Command, stop: &Stop) -> Option<(bool, Vec<u8>, Vec<u8>)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_SUSPENDED: u32 = 4;
+    cmd.stdin(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    piped(&mut cmd);
+    let child = cmd.spawn().ok()?;
+    adopt_child(&child);
+    // (It stands still until it is in there: the git in the PATH starts the real one at once.)
+    let family = Family::of(&child);
+    if family.is_some() { *stop.0.lock().unwrap() = StopAt::Runs(std::time::Instant::now()); }
+    crate::chathost::resume_process(&child);
+    let r = answer(child, || stop.at() == StopAt::Asked, |c| if family.as_ref().is_some_and(|f| f.end_from_the_top(c, GONE_WAIT)) { STOPPED } else { NOT_STOPPED });
+    let mut at = stop.0.lock().unwrap();
+    if matches!(*at, StopAt::Runs(_)) { *at = StopAt::Over; }
+    r
 }
 
 /// Drop terminal escape sequences (colors, cursor moves) so CLI output reads as plain text.

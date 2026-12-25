@@ -708,7 +708,7 @@ pub fn priority_name() -> String {
     match unsafe { GetPriorityClass(GetCurrentProcess()) } { 0x40 => "Idle".into(), 0x4000 => "BelowNormal".into(), 0x20 => "Normal".into(), 0x8000 => "AboveNormal".into(), 0x80 => "High".into(), 0x100 => "Realtime".into(), n => format!("0x{n:x}") }
 }
 /// Let a process created with CREATE_SUSPENDED run (all its threads).
-fn resume_process(child: &std::process::Child) {
+pub(crate) fn resume_process(child: &std::process::Child) {
     use std::os::windows::io::AsRawHandle;
     #[link(name = "ntdll", kind = "raw-dylib")]
     unsafe extern "system" { fn NtResumeProcess(h: *mut std::ffi::c_void) -> i32; }
