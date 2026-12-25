@@ -194,6 +194,7 @@ impl Doc {
         self.written(calls, newest);
         // (A call that was written to its end before the file was opened here isn't put in any more: it shows when it lands, mostly a moment later.)
         if self.ed.is_none() || self.live.is_empty() { return; }
+        let aside = self.aside.is_some();
         let ends: Vec<End> = self.live.iter_mut().map(|l| {
             let c = calls.iter().find(|c| c.id == l.id);
             match c.map(|c| c.state) {
@@ -203,8 +204,8 @@ impl Doc {
                 Some(CallState::Failed) => return End::Out,
                 c => l.ok = c.is_some(),
             }
-            // (After a good one the file is read once more, and that text ends the call: `Desk::anew`.)
-            if l.shut.get_or_insert_with(Instant::now).elapsed() > LAND { End::Out } else { End::Stay }
+            // (After a good one the file is read once more, and that text ends the call: `Desk::anew`. It may be here and wait for another call: `aside`.)
+            if l.shut.get_or_insert_with(Instant::now).elapsed() > LAND && !(aside && l.read) { End::Out } else { End::Stay }
         }).collect();
         if ends.iter().any(|e| *e != End::Stay) { self.settle(None, ends); }
     }
@@ -263,7 +264,7 @@ impl Doc {
                 if disk.is_some() { self.there = true; }
                 for l in stay(live) {
                     self.write(&l.id, l.whole, &(l.old, l.new.clone()), l.new[..l.put].chars().count(), l.done);
-                    if let Some(n) = self.live.last_mut().filter(|n| n.id == l.id) { (n.ok, n.asked, n.sure, n.shut) = (l.ok, l.asked, l.sure, l.shut); }
+                    if let Some(n) = self.live.last_mut().filter(|n| n.id == l.id) { (n.ok, n.asked, n.sure, n.read, n.shut) = (l.ok, l.asked, l.sure, l.read, l.shut); }
                 }
             }
         }
@@ -1214,15 +1215,24 @@ mod tests {
             let end = now.replace("foo\n", "foo\nbar\n"); answer(&mut d, &end); assert_eq!(state(&d), is(&format!("my {end}"), true, false)); assert!(d.docs["a"].live.is_empty() && d.docs["a"].again && d.save("a").is_some()); false
         }).collect(); assert!(bad.is_empty(), "{bad:?}");
     }
-    /// A formatter moves the lines and rewrites one of them.
+    /// Read after its result, but another call keeps that text waiting: the first one's code stays for as long as that takes.
     #[test]
-    fn one_line_that_is_as_claude_wrote_it_tells() {
+    fn a_landed_call_waits_for_another_one() {
+        let mut d = open("a\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "foo\n'bar'\n", 99); writes(&mut d, "2", "z\n", "y\nz\n", 99);
+        let c = |s| [("1", CallState::Done), ("2", s)].map(|(id, state)| FileCall { id: id.into(), state, view: None }); let now = "a\nfoo\n\"bar\"\nother\nz\n";
+        d.heard(&c(CallState::Open), &|_| false); answer(&mut d, now); assert!(d.docs["a"].aside.is_some()); let was = raw(&d);
+        for _ in 0..3 { later(&mut d, 20); d.heard(&c(CallState::Open), &|_| false); assert_eq!(raw(&d), was); }
+        d.heard(&c(CallState::Failed), &|_| false); assert_eq!(state(&d), is(now, false, false)); assert!(d.docs["a"].live.is_empty() && d.docs["a"].aside.is_none());
+    }
+    /// A formatter moves the lines and gives one of them other quotes.
+    #[test]
+    fn moved_lines_with_other_quotes_are_claudes() {
         let mut d = open("a\nm\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "use 'x'\nuse y\nfoo\n", 99); let was = raw(&d);
         d.read("a", disk("use \"x\"\nuse y\na\nm\nfoo\nz\n")); assert_eq!(raw(&d), was, "twice"); results(&mut d, &[("1", CallState::Done)]); assert_eq!(state(&d), is("use \"x\"\nuse y\na\nm\nfoo\nz\n", false, false));
-        // Somebody else's code far away has lines like Claude's that say nothing: brackets, and those the file has anyway.
-        for far in ["fn b() {\n}\n\n", "} else {\n"] {
-            let mut d = open("a\n} else {\nfoo\nz\ny\n"); writes(&mut d, "1", "foo\n", "foo\nif bar {\n} else {\n}\n\n", 99); d.read("a", disk(&format!("a\n}} else {{\nfoo\nz\ny\n{far}")));
-            assert_eq!(raw(&d), format!("a\n}} else {{\nfoo\nif bar {{\n}} else {{\n}}\n\nz\ny\n{far}")); assert_eq!(d.docs["a"].live.len(), 1);
+        // Somebody else's code far away has some lines like Claude's: it shows at once.
+        for far in ["fn b() {\n}\n\n", "} else {\n", "fn b() {\n    return;\n}\n"] {
+            let mut d = open("a\n} else {\nfoo\nz\ny\n"); writes(&mut d, "1", "foo\n", "foo\nif bar {\n    return;\n} else {\n}\n\n", 99); d.read("a", disk(&format!("a\n}} else {{\nfoo\nz\ny\n{far}")));
+            assert_eq!(raw(&d), format!("a\n}} else {{\nfoo\nif bar {{\n    return;\n}} else {{\n}}\n\nz\ny\n{far}")); assert_eq!(d.docs["a"].live.len(), 1);
         }
     }
     /// Two calls, a formatter and somebody else, in any order, with the file read or not after each: a call that wasn't let through yet is never taken for
