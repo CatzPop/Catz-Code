@@ -216,6 +216,12 @@ pub struct Signs {
     pub quiet_since: Option<f64>,
     /// When the turn under way started (its `init` line).
     turn_from: Option<f64>,
+    /// When the first turn started: Claude Code has its MCP servers going by then.
+    first_turn: Option<f64>,
+    /// A task ended after the last turn: Claude Code starts a turn for that by itself.
+    stirred: bool,
+    /// Messages Claude Code took in and isn't through with (its own word for each, by their ids).
+    commands: HashSet<String>,
     /// How many tasks Claude Code's list of background tasks (commands, subagents, workflows) had last.
     listed: usize,
     /// Tasks that started and didn't end, also those in the foreground.
@@ -242,7 +248,7 @@ struct Wake {
     due: Option<f64>,
 }
 /// Tools whose result says that something goes on (or ends) that no other line of the stream tells.
-const HELD_BY: [&str; 5] = ["Monitor", "ScheduleWakeup", "CronCreate", "CronDelete", "TaskStop"];
+const HELD_BY: [&str; 7] = ["Monitor", "ScheduleWakeup", "CronCreate", "CronDelete", "TaskStop", "EnterPlanMode", "ExitPlanMode"];
 
 impl Signs {
     fn read(&mut self, m: &Value) {
@@ -250,13 +256,21 @@ impl Signs {
         let blocks = |kind: &'static str| m["message"]["content"].as_array().into_iter().flatten().filter(move |b| vstr(b, "type") == Some(kind));
         match (vstr(m, "type").unwrap_or(""), vstr(m, "subtype").unwrap_or("")) {
             ("system", "init") => {
-                self.turn_from = at("written_at");
+                let from = at("written_at").unwrap_or(0.0);
+                if let Some(quiet) = self.quiet_since { self.woke(quiet, from); }
+                self.turn_from = Some(from);
+                self.first_turn.get_or_insert(from);
                 if let Some(p) = vstr(m, "permissionMode") { self.mode_moved |= self.mode.as_deref().is_some_and(|o| o != p); self.mode = Some(p.into()); }
             }
             ("system", "background_tasks_changed") => match m["tasks"].as_array() { Some(t) => self.listed = t.len(), None => self.unread = true },
             ("system", "task_started") => match vstr(m, "task_id") { Some(t) => { self.tasks.insert(t.into()); } None => self.unread = true },
             // Only one that says how it ended: a `Monitor` also reports what it saw, without a status.
-            ("system", "task_notification") if matches!(vstr(m, "status"), Some("completed" | "failed" | "stopped" | "killed")) => self.task_over(vstr(m, "task_id")),
+            ("system", "task_notification") if matches!(vstr(m, "status"), Some("completed" | "failed" | "stopped" | "killed")) => { self.task_over(vstr(m, "task_id")); self.stirred |= self.turn_from.is_none(); }
+            ("command_lifecycle", _) => match (vstr(m, "command_uuid"), vstr(m, "state")) {
+                (Some(id), Some("completed" | "cancelled")) => { self.commands.remove(id); }
+                (Some(id), _) => { self.commands.insert(id.into()); }
+                _ => self.unread = true,
+            },
             ("assistant", _) => for b in blocks("tool_use") {
                 self.first_tool.get_or_insert(at("timestamp").unwrap_or(0.0));
                 if let (Some(id), Some(n)) = (vstr(b, "id"), vstr(b, "name")) { if HELD_BY.contains(&n) { self.calls.insert(id.into(), n.into()); } }
@@ -272,18 +286,26 @@ impl Signs {
             ("result", _) => {
                 self.done = m["is_error"].as_bool() != Some(true) && vstr(m, "result").and_then(|t| crate::transcript::split_state(t).1).is_some_and(|s| s.eq_ignore_ascii_case("done"));
                 self.quiet_since = at("written_at");
-                // No line says that a wakeup came. It comes at its time, or when the turn that runs then is over (seen in transcripts), so once a
-                // turn that started later is over, it has come.
-                if let Some(from) = self.turn_from.take() { self.wakes.retain(|w| w.due.is_none_or(|d| d > from)); }
+                (self.turn_from, self.stirred) = (None, false);
             }
             _ => {}
         }
+    }
+    /// A turn starts at `from`, the last one ended at `quiet`. No line says that a wakeup came. It comes at its time, or when the turn that runs then is
+    /// over (seen in transcripts). So one that was due a minute or more ago with no turn since has come before; and one that fell due since
+    /// the last turn ended is this turn. One due during a turn may still wait behind a message of the user's: it stays until a later turn tells.
+    fn woke(&mut self, quiet: f64, from: f64) {
+        self.wakes.retain(|w| w.due.is_none_or(|d| from <= d.max(quiet) + 60e3));
+        let this = self.wakes.iter().enumerate().filter_map(|(i, w)| Some((i, w.due.filter(|d| *d > quiet && *d <= from)?))).min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, _)) = this { self.wakes.remove(i); }
     }
     fn task_over(&mut self, id: Option<&str>) { if let Some(id) = id { self.tasks.remove(id); self.monitors.remove(id); } }
     /// A call of one of `HELD_BY` went through; `r` = its result. What can't be read counts as something that never ends.
     fn held(&mut self, tool: &str, r: &Value) {
         match tool {
             "Monitor" => { self.monitors.insert(vstr(r, "taskId").unwrap_or("").into()); }
+            // (A resumed chat gets the mode it is saved with.)
+            "EnterPlanMode" | "ExitPlanMode" => self.mode_moved = true,
             "TaskStop" => self.task_over(vstr(r, "task_id")),
             "CronDelete" => if let Some(id) = vstr(r, "id") { self.wakes.retain(|w| w.cron.as_deref() != Some(id)); },
             "CronCreate" => self.wakes.push(Wake { cron: Some(vstr(r, "id").unwrap_or("").into()), due: r["nextFireAt"].as_f64().filter(|_| r["recurring"].as_bool() == Some(false)) }),
@@ -370,28 +392,31 @@ pub fn stay_open(i: &IdleIn) -> Option<StayOpen> {
         .or_else(|| known(a.unsent, "its message box", Unsent))
         .or_else(|| known(a.on_screen, "what is on screen", OnScreen))
         // (Asked before the last turn ended: that turn can have started something since.)
-        .or_else(|| match i.procs.as_ref().filter(|p| s.quiet_since.is_some_and(|q| p.at >= q)) { None => Some(Unknown("its programs")), Some(p) => own_program(p, s.first_tool).map(Program) })
+        .or_else(|| match i.procs.as_ref().filter(|p| s.quiet_since.is_some_and(|q| p.at >= q)) { None => Some(Unknown("its programs")), Some(p) => own_program(p, s.first_turn, s.first_tool).map(Program) })
 }
 
 /// The first program in a chat's job that the chat itself may have started. Not one: `claude`, a console window's `conhost.exe`, Claude Code's own search
-/// server, and what `claude` started before the chat called its first tool, which are its MCP servers (looked at on 2026-12-25: they start with it, a tool
-/// never before its call is in the stream). What an MCP server starts later counts (a browser with a page open), and so does one whose parent is gone.
-fn own_program(p: &Procs, first_tool: Option<f64>) -> Option<String> {
+/// server, and its MCP servers: what `claude` started before the first turn, with what that started before the first tool call (looked at on 2026-12-25: they
+/// start with it, a tool never before its call is in the stream). So a program of a hook or of a `/command` counts, what an MCP server starts later
+/// (a browser with a page open), and one whose parent is gone.
+fn own_program(p: &Procs, first_turn: Option<f64>, first_tool: Option<f64>) -> Option<String> {
     let by: HashMap<u32, &chathost::Proc> = p.list.iter().map(|x| (x.pid, x)).collect();
     let claude = by.get(&p.claude_pid);
-    let of_claude = |x: &chathost::Proc| {
-        let mut x = x;
+    // The child of `claude` that `x` comes from (or is).
+    let top = |x: &'_ chathost::Proc| -> Option<u64> {
+        let mut x = by.get(&x.pid)?;
         for _ in 0..by.len() {
-            if x.pid == p.claude_pid { return true; }
             // (A "parent" that started later only got its number.)
-            match by.get(&x.parent) { Some(up) if up.started > 0 && up.started <= x.started => x = up, _ => return false }
+            let up = by.get(&x.parent).filter(|up| up.started > 0 && up.started <= x.started)?;
+            if up.pid == p.claude_pid { return Some(x.started); }
+            x = up;
         }
-        false
+        None
     };
     // FILETIME ticks -> Unix ms.
     let ms = |t: u64| t as f64 / 1e4 - 11_644_473_600_000.0;
     let search = |x: &chathost::Proc| claude.is_some_and(|c| c.name == x.name) && x.cmd.split_whitespace().any(|w| w == "--ant-search-server");
-    let its_own = |x: &chathost::Proc| x.pid == p.claude_pid || x.name == "conhost.exe" || (of_claude(x) && (search(x) || first_tool.is_none_or(|t| ms(x.started) < t)));
+    let its_own = |x: &chathost::Proc| x.pid == p.claude_pid || x.name == "conhost.exe" || top(x).is_some_and(|t| search(x) || (first_turn.is_some_and(|f| ms(t) < f) && first_tool.is_none_or(|f| ms(x.started) < f)));
     p.list.iter().find(|x| !its_own(x)).map(|x| if x.name.is_empty() { format!("process {}", x.pid) } else { x.name.clone() })
 }
 
@@ -450,6 +475,8 @@ pub struct Chat {
     pub signs: Signs,
     /// Replayed prompts of which nobody noted an answer: what it allowed isn't known.
     unnoted: HashSet<String>,
+    /// Ids of messages sent that Claude Code didn't say it took in (`Signs::commands` has them from there on).
+    untaken: HashSet<String>,
     /// An answer allowed something for this process only (or an older dashboard took it, which didn't note that).
     allowed: bool,
     /// The host's log was read to its end (`Chats::reattach`).
@@ -734,7 +761,7 @@ impl Chat {
         let window = model.as_deref().and_then(documented_window);
         let window_of = model.clone().unwrap_or_default();
         Chat { window, window_of, window_next: None, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, file_calls: vec![], msg_calls: vec![], tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
-            error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), signs: Signs::default(), unnoted: HashSet::new(), allowed: false, replayed: true, stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0, aside_images: vec![], pics: Default::default() }
+            error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), signs: Signs::default(), unnoted: HashSet::new(), untaken: HashSet::new(), allowed: false, replayed: true, stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0, aside_images: vec![], pics: Default::default() }
     }
 
     /// Send a message you typed. Mid-turn it goes to Claude at once (not queued): the running turn picks it up at its next tool
@@ -758,7 +785,10 @@ impl Chat {
     /// no turn is running, a credit chat is past the cap, or Claude for this chat has stopped.
     pub fn nudge(&mut self, text: &str) -> bool {
         if !self.busy || !self.turn_tokens.open || (self.credit && self.cap_hit) { return false; }
-        self.write(&json!({ "type": "user", "uuid": new_uuid(), "message": { "role": "user", "content": text } }))
+        let id = new_uuid();
+        let ok = self.write(&json!({ "type": "user", "uuid": &id, "message": { "role": "user", "content": text } }));
+        if ok { self.untaken.insert(id); }
+        ok
     }
 
     /// The next side call to start, if any: none while one runs or once the turn is over; else every waiting aside in one call.
@@ -773,8 +803,8 @@ impl Chat {
     /// What `stay_open` needs to know. No IO: the host was asked before (`chathost::ask_procs`), without the chat's lock.
     #[allow(dead_code)] // nothing closes chats yet
     pub fn idle_in(&self, around: Around, procs: Option<Procs>) -> IdleIn {
-        IdleIn { alive: self.alive && !self.stopping, replayed: self.replayed, turn: self.busy || self.turn_tokens.open, asks: !self.pending.is_empty(),
-            queued: !self.queue.is_empty() || !self.sending.is_empty() || !self.leftover.is_empty() || self.queue_unread || !self.model_reqs.is_empty(),
+        IdleIn { alive: self.alive && !self.stopping, replayed: self.replayed, turn: self.busy || self.turn_tokens.open || self.signs.turn_from.is_some() || self.signs.stirred, asks: !self.pending.is_empty(),
+            queued: !self.queue.is_empty() || !self.sending.is_empty() || !self.leftover.is_empty() || self.queue_unread || !self.model_reqs.is_empty() || !self.untaken.is_empty() || !self.signs.commands.is_empty(),
             allowed: self.allowed || !self.unnoted.is_empty(), signs: self.signs.clone(), around, procs }
     }
 
@@ -834,6 +864,7 @@ impl Chat {
         self.sending.push_back((self.lines + 1, content));
         self.save_queue();
         if !self.write(&line) { self.sending.pop_back(); return None; }
+        self.untaken.insert(id.clone());
         if let Some(k) = key { if let Some(s) = self.pics.lock().unwrap().iter_mut().find(|s| s.id.is_none() && s.key == k) { s.id = Some(id.clone()); } }
         Some(id)
     }
@@ -1078,6 +1109,7 @@ impl Chat {
                     else { self.error = Some(format!("Couldn't switch model: {}", vstr(r, "error").unwrap_or("unknown error"))); }
                 }
             }
+            "command_lifecycle" => { self.untaken.remove(vstr(m, "command_uuid").unwrap_or("")); }
             "control_cancel_request" => { let id = vstr(m, "request_id").unwrap_or(""); self.pending.retain(|p| p.request_id != id); self.tool_ids.remove(id); self.unnoted.remove(id); }
             "result" => {
                 self.busy = false;
@@ -1479,11 +1511,11 @@ mod tests {
     }
     /// The same with `more` before the last line.
     fn done_with(more: Vec<Value>) -> Vec<Value> { let mut v = a_done_turn(); let last = v.pop().unwrap(); v.extend(more); v.push(last); v }
-    fn proc(pid: u32, parent: u32, sec: u32, name: &str, cmd: &str) -> chathost::Proc { chathost::Proc { pid, parent, started: ((ms(0) + sec as f64 * 1e3 + 11_644_473_600_000.0) * 1e4) as u64, name: name.into(), cmd: cmd.into() } }
+    fn proc(pid: u32, parent: u32, sec: i32, name: &str, cmd: &str) -> chathost::Proc { chathost::Proc { pid, parent, started: ((ms(0) + sec as f64 * 1e3 + 11_644_473_600_000.0) * 1e4) as u64, name: name.into(), cmd: cmd.into() } }
     /// What a quiet chat has: Claude, two MCP servers (one through a shell) and the search server, which starts late.
     fn its_own() -> Procs {
-        Procs { at: ms(70), claude_pid: 10, list: vec![proc(10, 1, 0, "claude.exe", "claude.exe -p"), proc(11, 10, 0, "conhost.exe", ""), proc(12, 10, 1, "node.exe", "node mcp.js"),
-            proc(13, 10, 1, "cmd.exe", "cmd /c mcp.bat"), proc(14, 13, 2, "server.exe", "server"), proc(15, 10, 400, "claude.exe", "rg --ant-search-server")] }
+        Procs { at: ms(70), claude_pid: 10, list: vec![proc(10, 1, -9, "claude.exe", "claude.exe -p"), proc(11, 10, -9, "conhost.exe", ""), proc(12, 10, -8, "node.exe", "node mcp.js"),
+            proc(13, 10, -8, "cmd.exe", "cmd /c mcp.bat"), proc(14, 13, 2, "server.exe", "server"), proc(15, 10, 400, "claude.exe", "rg --ant-search-server")] }
     }
     fn nothing_around() -> Around { Around { doubt: Some(false), jobs: Some(0), step_waits: Some(false), unsent: Some(false), on_screen: Some(false) } }
     fn why(lines: &[Value], replay: bool) -> Option<StayOpen> {
@@ -1536,7 +1568,7 @@ mod tests {
         let changes: [(fn(&mut Chat), StayOpen); 6] = [
             (|c| c.busy = true, Turn), (|c| { c.on_message(&ask("r1", None), false); }, Asks),
             (|c| { c.queue.push_back(json!("next")); c.credit = true; c.cap_hit = true; }, Queued), (|c| c.sending.push_back((1, json!("x"))), Queued),
-            (|c| c.queue_unread = true, Queued), (|c| c.stopping = true, Ended)];
+            (|c| { c.untaken.insert("u1".into()); }, Queued), (|c| c.stopping = true, Ended)];
         for (n, (change, want)) in changes.into_iter().enumerate() {
             let mut c = blank();
             for l in a_done_turn() { c.on_message(&l, false); }
@@ -1554,10 +1586,15 @@ mod tests {
         let cron = |again: bool| vec![call(5, "k", "CronCreate"), came(5, "k", json!({ "id": "cron1", "recurring": again, "nextFireAt": ms(30) }))];
         let and = |mut a: Vec<Value>, b: Vec<Value>| { a.extend(b); a };
         let later = |mut a: Vec<Value>, from: u32| { a.extend([begin(from), end(from + 1, "done")]); a };
+        let said = |state: &str| at(6, json!({ "type": "command_lifecycle", "command_uuid": "u1", "state": state }));
         let failed = |id: &str| at(5, json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "is_error": true }] }, "tool_use_result": "Error: no" }));
         let cases: Vec<(&str, Vec<Value>, Option<StayOpen>)> = vec![
             ("a turn under way", { let mut v = a_done_turn(); v.extend([begin(10), call(10, "tu3", "Bash")]); v }, Some(Turn)),
-            ("no turn yet", vec![begin(0)], Some(NotDone)),
+            ("a turn that only just started", { let mut v = a_done_turn(); v.push(begin(10)); v }, Some(Turn)),
+            ("a task that ended after the turn", { let mut v = a_done_turn(); v.push(over(10, "t9")); v }, Some(Turn)),
+            ("a message not taken up yet", { let mut v = a_done_turn(); v.push(said("queued")); v }, Some(Queued)),
+            ("a message that was", done_with(vec![said("queued"), said("started"), said("completed")]), None),
+            ("no turn yet", vec![], Some(NotDone)),
             ("waits for the user", vec![begin(0), end(9, "reply: go-ahead to push")], Some(NotDone)),
             ("waits for something", vec![begin(0), end(9, "waiting: the build")], Some(NotDone)),
             ("no closing line", vec![begin(0), at(9, json!({ "type": "result", "is_error": false, "result": "Built it." }))], Some(NotDone)),
@@ -1576,6 +1613,10 @@ mod tests {
             ("a wakeup", done_with(wakeup(30)), Some(Wakeup)),
             ("a turn before the wakeup", later(done_with(wakeup(30)), 20), Some(Wakeup)),
             ("a turn that ran when it was due", { let mut v = done_with(wakeup(30)); v.extend([begin(20), end(40, "done")]); v }, Some(Wakeup)),
+            ("and a message right after that turn", { let mut v = done_with(wakeup(30)); v.extend([begin(20), end(40, "done"), begin(40), end(41, "done")]); v }, Some(Wakeup)),
+            ("and a turn long after that", { let mut v = done_with(wakeup(30)); v.extend([begin(20), end(40, "done"), begin(50), end(51, "done")]); v }, None),
+            ("two for the same minute, one turn", later(done_with(and(cron(false), wakeup(30))), 30), Some(Wakeup)),
+            ("a plan that was approved", done_with(vec![call(5, "p", "ExitPlanMode"), came(5, "p", json!({ "plan": "x" }))]), Some(Mode)),
             ("a wakeup that came", later(done_with(wakeup(30)), 30), None),
             ("a wakeup that was cancelled", done_with(and(wakeup(30), vec![call(6, "x", "ScheduleWakeup"), came(6, "x", json!({ "scheduledFor": 0, "stopped": true }))])), None),
             ("a wakeup that can't be read", later(done_with(vec![call(5, "w", "ScheduleWakeup"), came(5, "w", json!("Next wakeup scheduled"))]), 50), Some(Wakeup)),
@@ -1596,19 +1637,21 @@ mod tests {
 
     #[test]
     fn a_program_the_chat_started_keeps_it_open() {
-        let of = |more: Vec<chathost::Proc>| { let mut p = its_own(); p.list.extend(more); own_program(&p, Some(ms(2))) };
+        let of = |more: Vec<chathost::Proc>| { let mut p = its_own(); p.list.extend(more); own_program(&p, Some(ms(0)), Some(ms(2))) };
         assert_eq!(of(vec![]), None);
         for (what, p) in [
             ("a command", proc(20, 10, 300, "bash.exe", "bash -c x")),
             ("a game whose shell has ended", proc(20, 99, 300, "game.exe", "game")),
             ("the same with a number that another one has now", proc(20, 15, 300, "game.exe", "game")),
             ("a browser an MCP server opened", proc(20, 12, 300, "chrome.exe", "chrome")),
-            ("started early, but not by Claude", proc(20, 99, 1, "tool.exe", "tool")),
+            ("started early, but not by Claude", proc(20, 99, -7, "tool.exe", "tool")),
+            ("a server of a hook, before the first tool", proc(20, 10, 5, "server.exe", "server")),
             ("only named like the search server", proc(20, 10, 300, "game.exe", "game --ant-search-server")),
         ] { assert_eq!(of(vec![p.clone()]), Some(p.name), "{what}"); }
         assert_eq!(of(vec![chathost::Proc { pid: 20, ..Default::default() }]), Some("process 20".into()), "one Windows says nothing about");
         // A first call without a time: then nothing counts as started before it.
-        assert_eq!(own_program(&its_own(), Some(0.0)), Some("node.exe".into()));
+        assert_eq!(own_program(&its_own(), Some(ms(0)), Some(0.0)), Some("node.exe".into()));
+        assert_eq!(own_program(&its_own(), Some(0.0), None), Some("node.exe".into()));
     }
 
     /// "Always allow" that ends with the process is known after a restart; an answer an older dashboard noted, or nobody, counts as one.
