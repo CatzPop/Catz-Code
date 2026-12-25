@@ -345,16 +345,18 @@ impl Ui {
                 }
             });
         }
-        // The user's turn: the Git pane has the one button that says yes. (None shows a step's worktree: there the file itself is named.)
+        // The user's turn: the Git pane has the button that says yes, and where there is no git it is here. (None shows a step's worktree: there the file itself is named.)
         for why in auto.trust_waits.get(&p.path).into_iter().flat_map(|w| w.values()).collect::<std::collections::BTreeSet<_>>() {
             ui.add_space(6.0);
-            let mut open = false;
+            let (mut open, here) = (false, why.as_deref() == Some(crate::trust::ASK_HERE));
             notice(ui, YOU, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                     ui.label(RichText::new("Checks wait for you").font(semibold(12.5)).color(YOU));
-                    ui.label(RichText::new(why.as_deref().unwrap_or(TRUST_WAIT)).size(12.5).color(TEXT));
+                    ui.label(RichText::new(if here { TRUST_ASK } else { why.as_deref().unwrap_or(TRUST_WAIT) }).size(12.5).color(TEXT));
+                    // (`trust_folder` does nothing under PASSIVE, so not in a demo either.)
+                    if here && button(ui, "I trust this folder", Btn::Normal, true).on_hover_text(format!("{}\nThe checks that wait run by themselves then. The dashboard also runs git here from then on, if the folder gets a repository.", p.path)).clicked() { self.b.trust_folder(&p.path, &p.path); }
                     if why.is_none() { open = button(ui, "Open Git", Btn::Normal, true).on_hover_text("A check is a command from this folder's BOARD.md. It runs once git is on again: the Git pane says what keeps it off, and what to do.").clicked(); }
                 });
             });
@@ -763,7 +765,7 @@ impl Ui {
                         if !g.command.is_empty() { ui.label(RichText::new(&g.command).size(12.0).color(DIM2).monospace()); }
                     });
                     if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(if merge { *DIM } else { col })); }
-                    if let (P::Queued, Some(why)) = (&g.phase, snap.board_auto.trust_waits.get(&p.path).and_then(|w| w.get(&st.id))) { ui.label(RichText::new(why.as_deref().unwrap_or(TRUST_WAIT)).size(12.0).color(YOU)); }
+                    if let (P::Queued, Some(why)) = (&g.phase, snap.board_auto.trust_waits.get(&p.path).and_then(|w| w.get(&st.id))) { ui.label(RichText::new(match why.as_deref() { None => TRUST_WAIT, Some(crate::trust::ASK_HERE) => "Waits until you say that you trust this folder: the button is at the top of the board.", Some(w) => w }).size(12.0).color(YOU)); }
                     if let (P::Queued, Some(low)) = (&g.phase, snap.board_auto.low_mem) { ui.label(RichText::new(format!("Waits for memory: Windows has {} left", low.words())).size(12.0).color(DIM)); }
                     if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms(), &sref)).size(12.0).color(if r.overdue { YOU } else { *DIM })); }
                     else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r, &sref)).size(12.0).color(DIM)); }
@@ -818,6 +820,8 @@ fn paused_checks(snap: &Snapshot, p: &Project) -> Vec<u32> {
 pub const MERGE_SAYS: &str = "Passed, its merge waits for git";
 /// Why a board's checks don't begin (`BoardAuto::trust_waits`).
 const TRUST_WAIT: &str = "Checks don't run here while git is off in this folder. Its Git pane says why.";
+/// The same in a folder without git (`trust::ASK_HERE`), beside the button.
+const TRUST_ASK: &str = "Do you trust this folder? Each check is a command written in its BOARD.md. Yes, if you made it. If it came from somebody else, look first at the Check: lines in there.";
 
 fn notice(ui: &mut egui::Ui, col: Color32, add: impl FnOnce(&mut egui::Ui)) {
     let r = egui::Frame::new().fill(alpha(col, 0.07)).corner_radius(CornerRadius::same(6)).inner_margin(Margin { left: 14, right: 10, top: 5, bottom: 5 }).show(ui, |ui| { ui.set_width(ui.available_width()); add(ui) }).response.rect;

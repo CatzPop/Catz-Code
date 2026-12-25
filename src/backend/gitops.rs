@@ -152,7 +152,7 @@ impl Backend {
         self.git_publish(move |m| { match s { Some(s) => { m.insert(p, s); } None => { m.remove(&p); } } });
     }
 
-    /// The Git pane's "I trust this folder": git runs in `folder` from now on, which is the project's own or that of a repo inside it. Only that
+    /// "I trust this folder", in the Git pane or on the board of a folder without git: git and the board's checks run in `folder` from now on, which is the project's own or that of a repo inside it. Only that
     /// click may call this (`trust`).
     pub fn trust_folder(&self, project: &str, folder: &str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }

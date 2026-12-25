@@ -1,12 +1,15 @@
-//! "Do you trust this folder?": the app runs git in a folder only after the user said so once, with the button in the Git pane (`Backend::trust_folder`).
+//! "Do you trust this folder?": the app runs git in a folder only after the user said so once, with the button in the Git pane, or on its board where there is no git (`Backend::trust_folder`).
 //! A repo's `.git/config` names programs that git starts, and a folder from an archive can bring its own.
 //! `check` (with `git::far` in `git::may_run`) stands in front of every git the app starts (`git::git`, `worktree::git_within`, `changes::git_out` and `diff`, `board_ops::git_read`), so no
-//! caller can forget it. A board's `Check:` command waits for the same yes (`asks`, `AutoMem::untrusted`). A repo inside a trusted one is asked for by itself (`granted`, `git::links`). The list is `trusted-folders.json` in the data folder, by real path. Nothing else writes it: no phone route, no chat, no file in a project.
+//! caller can forget it. A board's `Check:` command waits for the same yes, in a folder without git too (`holds_checks`, `AutoMem::untrusted`). A repo inside a trusted one is asked for by itself (`granted`, `git::links`). The list is `trusted-folders.json` in the data folder, by real path. Nothing else writes it: no phone route, no chat, no file in a project.
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Why a git call wasn't made. Boards, diffs and toasts show it as it is.
 pub(crate) const OFF: &str = "Git is off in this folder until you say on the PC that you trust it: open its Git pane";
+
+/// Why a board's checks wait in a folder without git. The Git pane has nothing to ask there, so the board shows the button where it finds this text (`board_view`); the phone shows it as it is.
+pub(crate) const ASK_HERE: &str = "Its command comes from this folder's BOARD.md, so it runs once you say on the PC that you trust the folder: the button is on its board there.";
 
 /// The trusted folders. `dirs` None = not known: the file is damaged or can't be read now, or there is none yet and the project list can't be read. Then
 /// nothing is trusted, and the next look tries again. `saved` = the file has them (or is there already).
@@ -64,8 +67,12 @@ fn grant_in(file: &Path, known: &mut List, dir: &str) -> Result<(), String> {
 /// May git run in `dir`? Yes in a trusted folder and in the folders in it, but not in a repo of its own in there, unless that is a worktree git made for
 /// a trusted folder's repo. When that folder is only a part of its repo: in all of the repo, as git reads that `.git` anyway.
 pub(crate) fn check(dir: &Path) -> Result<(), String> { if list().is_none_or(|l| allowed(dir, &l)) { Ok(()) } else { Err(OFF.into()) } }
-/// Does `dir` wait for the user's yes? Where there is no repo nobody asks (the Git pane has nothing to show), so nothing waits there: a board's checks run in a folder without git, as ever.
-pub(crate) fn asks(dir: &Path) -> bool { check(dir).is_err() && std::fs::canonicalize(dir).is_ok_and(|d| repo_of(&d).is_some()) }
+/// Does git in `dir` wait for the user's yes? Not where there is no repo.
+pub(crate) fn asks(dir: &Path) -> bool { holds_checks(dir) && !no_repo(dir) }
+/// Do a board's checks in `dir` wait for the user's yes? With git or without: a project from a zip often has no `.git`, and its BOARD.md names commands all the same.
+pub(crate) fn holds_checks(dir: &Path) -> bool { check(dir).is_err() && std::fs::canonicalize(dir).is_ok() }
+/// No git in `dir` or above it: its Git pane can't ask, so the board does (`ASK_HERE`).
+pub(crate) fn no_repo(dir: &Path) -> bool { std::fs::canonicalize(dir).is_ok_and(|d| repo_of(&d).is_none()) }
 /// Did the user say yes to this very folder, with the Git pane's button for a repo inside a trusted one (`git::links`)?
 pub(crate) fn granted(dir: &Path) -> bool { list().is_some_and(|l| std::fs::canonicalize(dir).is_ok_and(|d| l.contains(&d))) }
 /// The trusted folders. None = only in a test that is about something else: git runs everywhere.
@@ -258,6 +265,21 @@ pub(crate) mod tests {
             std::fs::write(git.join("index"), index).unwrap();
             dir.into()
         });
+    }
+
+    #[test]
+    fn checks_wait_without_git_too() {
+        let d = folder("nogit"); std::fs::create_dir(d.join("sub")).unwrap();
+        only(&[]);
+        assert!(holds_checks(&d) && no_repo(&d) && !asks(&d), "the checks wait, and git has nothing to ask");
+        std::fs::create_dir(d.join(".git")).unwrap();
+        assert!(holds_checks(&d) && asks(&d) && !no_repo(&d) && !no_repo(&d.join("sub")));
+        std::fs::remove_dir(d.join(".git")).unwrap();
+        only(&[&d]);
+        assert!(!holds_checks(&d) && !holds_checks(&d.join("sub")));
+        only(&[]);
+        assert!(!holds_checks(&d.join("missing")), "nothing runs there");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -181,7 +181,7 @@ pub struct AutoMem {
     pub siblings_busy: bool,
     /// Set by the backend before each look (`LowMem`): starts, continues and checks with a command wait until there is memory again.
     pub low_mem: bool,
-    /// Set by the backend before each look (`trust::asks`): the user hasn't said yet that they trust this project's folder. So no check with a command
+    /// Set by the backend before each look (`trust::holds_checks`): the user hasn't said yet that they trust this project's folder. So no check with a command
     /// begins (the command comes from its BOARD.md). Starts and reviews don't wait for that.
     pub untrusted: bool,
     /// Set by the backend before each look (`git::far`): the steps whose check would run in a folder (the project's, or the step's worktree) with a file that leads

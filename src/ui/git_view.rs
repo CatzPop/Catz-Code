@@ -980,7 +980,7 @@ impl Ui {
     /// A click on "I trust ...". Not in a demo: its folders are made up. (No test: it takes a window; `trust_folder` itself does nothing under PASSIVE.)
     fn trust(&self, project: &str, folder: &str) { if self.demo.is_none() { self.b.trust_folder(project, folder); } }
 
-    /// Git hasn't run in this project: why, and the one click that lets it (`trust`). The only place that asks.
+    /// Git hasn't run in this project: why, and the one click that lets it (`trust`). Where there is no git the board asks (`trust::ASK_HERE`).
     fn git_trust(&mut self, ui: &mut egui::Ui, project: &str, st: &Status) {
         let w = (ui.available_width() - 24.0).min(560.0);
         let pad = ((ui.available_width() - w) / 2.0).max(12.0);

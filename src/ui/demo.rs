@@ -71,7 +71,7 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
 
 /// `--demo board`: sample boards for `--shot --view board` (never touches real files). The first project gets a staged
 /// board with every problem state; `board-plain` = one without stages (folds), `board-bad` = a file that doesn't parse,
-/// `board-none` = no boards at all, `board-memory` = the first one while Windows is low on memory instead of the limit pause, `board-trust` = its checks wait until the folder is trusted,
+/// `board-none` = no boards at all, `board-memory` = the first one while Windows is low on memory instead of the limit pause, `board-trust` = its checks wait until the folder is trusted, `board-trust-zip` = the same in a folder without git,
 /// `board-merge` = steps 1.2 (its chat ended; the map opens on it) and 2.1 (no chat) passed in their worktrees, and their merge waits for git,
 /// `board-stuck` / `board-stuck-git` = the first one with the note that nothing moves (`Backend::demo_stuck`).
 pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
@@ -81,7 +81,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     snap.board_unverified.clear();
     if which == "board-none" { return; }
     let Some(p) = snap.projects.first().map(|p| p.path.clone()) else { return };
-    let (full, memory) = (matches!(which, "board" | "board-memory" | "board-trust" | "board-merge" | "board-stuck" | "board-stuck-git"), which == "board-memory");
+    let (full, memory) = (matches!(which, "board" | "board-memory" | "board-trust" | "board-trust-zip" | "board-merge" | "board-stuck" | "board-stuck-git"), which == "board-memory");
     let raw = match which {
         "board-plain" => "# Board: Website relaunch\nMove the site to the new design.\n\n## [x] 1. Audit the old pages\nList every page and what links to it.\n\n## [x] 2. New layout and navigation\nHeader, footer, mobile menu.\n\n## [x] 3. Port the blog\nMarkdown posts with the old URLs kept.\n\n## [~] 4. Contact form that sends mail and survives a spam wave\nServer-side checks and a rate limit.\n\n## [ ] 5. Image pipeline\nResize on build, lazy-load.\n\n## [ ] 6. Redirects from the old URLs\nEvery old link keeps working.\n\n## [ ] 7. Launch checklist\nDNS, analytics, a rollback plan.\n",
         "board-bad" => "# Board: Space shooter\n\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [ ] 2. Player ship\nWASD movement, screen bounds.\n\n## [ ] 2. Shooting\nSpace fires bullets.\n\n## [?] 3. Enemies\nWaves.\n",
@@ -103,6 +103,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     if full {
         let until = now_ms() + 47.0 * 60e3;
         snap.board_auto.on.insert(p.clone());
+        if which == "board-trust-zip" { snap.board_auto.trust_waits.insert(p.clone(), [(1011, Some(crate::trust::ASK_HERE.into()))].into()); }
         if which == "board-trust" { snap.board_auto.trust_waits.insert(p.clone(), [(1010, None), (1011, Some(r"Git is off here: C:\demo\.worktrees\board-1011\got\.git leads to another PC or a device (\\files\share), and git would sign in there with your Windows account. If you don't know that file, delete the folder it came with".into()))].into()); }
         if memory { snap.board_auto.low_mem = Some(crate::board::LowMem { free: 5 << 29, limit: 64 << 30 }); }
         else { snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) }); }

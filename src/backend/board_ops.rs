@@ -661,7 +661,8 @@ impl Backend {
         let low = { let ask = *self.mem_ask.lock().unwrap(); let mut last = self.low_mem.lock().unwrap(); *last = ask(last.is_some()); *last };
         view.low_mem = low;
         // The projects whose checks wait for the user's yes to the folder (it looks at the disk, so before the lock).
-        let asks: HashSet<&String> = boards.keys().filter(|p| crate::trust::asks(std::path::Path::new(p))).collect();
+        let asks: HashSet<&String> = boards.keys().filter(|p| crate::trust::holds_checks(std::path::Path::new(p))).collect();
+        let no_repo: HashSet<&String> = asks.iter().copied().filter(|p| crate::trust::no_repo(std::path::Path::new(p))).collect();
         // And those where a file leads to another PC: a git in the check would go there.
         // Each check waits for the folder it runs in (`step_run_dir`). A worktree is looked at while its step is under way; a check asked for after that waits for a new look.
         let own: HashMap<&String, HashMap<u32, String>> = boards.iter().filter(|(p, _)| !asks.contains(p)).map(|(p, b)| (p, b.steps.iter().filter(|s| s.worktree).filter_map(|s| Some((s.id, own_run_dir(p, s.id)?))).collect())).collect();
@@ -774,7 +775,9 @@ impl Backend {
                 // Checks that waited for memory or for git to be on in the folder (or whose `Checks: shared` line was taken out): one after the other.
                 gate_work.push(GateWork::Check { project: path.clone(), id, command });
             }
-            let waits = m.git_waits();
+            let mut waits = m.git_waits();
+            // (No Git pane to ask there: the board does.)
+            if no_repo.contains(path) { for w in waits.values_mut() { *w = Some(crate::trust::ASK_HERE.into()); } }
             if !waits.is_empty() { view.trust_waits.insert(path.clone(), waits); }
             let usual = crate::gate::usual(&m.pass_secs);
             let steps = m.run_steps();
@@ -1556,7 +1559,7 @@ impl Backend {
             let Some(command) = board.check_for(id).map(String::from).or_else(|| (step.worktree || judge_on()).then(String::new)) else { b.toast(format!("Step {} has no check", step_name(&board, id)), false); return };
             // `Checks: shared`, or checks are held (`AutoMem::solo_waits`): the check waits its turn (a look at the board starts it).
             let shared = board.shared_checks && !command.trim().is_empty();
-            let untrusted = crate::trust::asks(std::path::Path::new(&project));
+            let untrusted = crate::trust::holds_checks(std::path::Path::new(&project));
             let own = own_run_dir(&project, id).filter(|_| step.worktree);
             let far = if untrusted { None } else { gitops::git_far_now(own.as_deref().unwrap_or(&project)) };
             let now_runs = {
@@ -2587,6 +2590,18 @@ mod tests {
         until("they run after the click", &|| [&new, &far].iter().all(|p| ran(p) && ticked(p, 1)));
         until("nothing waits any more", &|| b.snapshot.read().unwrap().board_auto.trust_waits.is_empty());
 
+        // One without git, as from a zip, waits for the same yes; the board asks for it itself, as there is no Git pane to do it.
+        let zip = home.join("zip"); fs::create_dir(&zip).unwrap(); fs::write(zip.join("BOARD.md"), "# Board: t\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n").unwrap();
+        let zip = zip.to_string_lossy().into_owned();
+        all.push(Project { name: "zip".into(), path: zip.clone() }); save_projects(&all).unwrap();
+        b.board_check_rerun(&zip, 1);
+        until("the board asks", &|| { b.poke(); assert!(!ran(&zip), "it ran without a yes"); b.snapshot.read().unwrap().board_auto.trust_waits.get(&zip).is_some_and(|w| w[&1].as_deref() == Some(crate::trust::ASK_HERE)) });
+        let t = Instant::now(); while t.elapsed() < Duration::from_secs(4) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
+        assert!(!ran(&zip) && gate(&zip, 1).is_some_and(|g| g.phase == P::Queued));
+        b.trust_folder(&zip, &zip);
+        until("it runs after the click", &|| ran(&zip) && ticked(&zip, 1));
+        until("nothing waits after it", &|| b.snapshot.read().unwrap().board_auto.trust_waits.is_empty());
+
         // A file in a trusted project leads to another PC: its checks wait too, and run when it is gone. (`one` ran all the while.)
         for p in [&new, &far] { fs::remove_file(std::path::Path::new(p).join("ran.txt")).unwrap(); fs::create_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
         let known = b.git_status_of(&new).unwrap(); assert!(!known.ask);
@@ -2647,10 +2662,11 @@ mod tests {
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(tree_ran() == [false; 3] && ticked(&tree, 2) && !tp.join("late.txt").exists() && [1, 2].iter().all(|id| paused(&tree, *id, crate::board::MERGE_WAITS)));
         // BOARD.md can't be read when its merge is tried: that is kept beside the wait, and the merge comes all the same.
-        { let (f, aside) = (crate::board::path_for(&tree), tp.join(".worktrees/aside.md")); fs::rename(&f, &aside).unwrap(); fs::create_dir(&f).unwrap();
+        // (Locked, not moved away: a tick that finds no file forgets the board, and the merges that wait with it.)
+        { let held = crate::util::hold_locked(&crate::board::path_for(&tree));
           b.board_merge_due(&tree, 1);
           { let mem = b.board_mem.lock().unwrap(); assert!(mem[&tree].undone_stands(1) && mem[&tree].merge_stands(1)); }
-          fs::remove_dir(&f).unwrap(); fs::rename(&aside, &f).unwrap(); }
+          drop(held); }
         for p in [&new, &far, &tree, &share] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
         until("the shared ones' merge", &|| { b.poke(); [1, 2].iter().all(|id| ticked(&share, *id) && gate(&share, *id).is_some_and(|g| g.phase == P::Passed)) });
         until("the project's too, and the merges", &|| { b.poke(); tree_ran()[2] && [1, 2, 3].iter().all(|id| ticked(&tree, *id) && gate(&tree, *id).is_some_and(|g| g.phase == P::Passed)) });
