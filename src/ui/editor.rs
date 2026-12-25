@@ -177,6 +177,7 @@ fn write_over(lines: &mut [Line], new: &Piece) {
 /// One replaced stretch.
 #[derive(Clone, Debug)]
 struct Change { at: Pos, old: Piece, new: Piece }
+impl Change { fn weight(&self) -> usize { bytes(&self.old) + bytes(&self.new) + 64 } }
 /// Where a piece put in at `at` ends.
 fn end_of(at: Pos, p: &Piece) -> Pos { let n = p.last().map_or(0, |l| l.0.len()); if p.len() > 1 { Pos { line: at.line + p.len() - 1, byte: n } } else { Pos { line: at.line, byte: at.byte + n } } }
 /// Where `p` is after the stretch `at..old` became `at..new`.
@@ -194,7 +195,7 @@ enum Kind { Type, Back, Del, Other }
 /// What one Ctrl+Z takes back.
 #[derive(Clone, Debug)]
 struct Group { kind: Kind, changes: Vec<Change>, before: Sel, after: Sel }
-impl Group { fn weight(&self) -> usize { self.changes.iter().map(|c| bytes(&c.old) + bytes(&c.new) + 64).sum() } }
+impl Group { fn weight(&self) -> usize { self.changes.iter().map(Change::weight).sum() } }
 /// Undo keeps this many bytes; the oldest go first.
 const UNDO_MAX: usize = 64 << 20;
 
@@ -575,7 +576,7 @@ impl Text {
         // From the bottom up: the places above stay right.
         for (o, n) in diff.into_iter().rev() {
             let even = o.len() == n.len();
-            let long = even && o.len() > LONG;
+            let above = list.len();
             let parts: Vec<(Range<usize>, Range<usize>)> = if even { o.clone().zip(n.clone()).map(|(i, k)| (i..i + 1, k..k + 1)).rev().collect() } else { vec![(o.clone(), n.clone())] };
             for (o, n) in parts {
                 let (from, to, text) = if even && self.lines[o.start].eol == new[n.start].eol {
@@ -586,14 +587,15 @@ impl Text {
                     (Pos { line: o.start, byte: p }, Pos { line: o.start, byte: x.len() - s }, y[p..y.len() - s].to_string())
                 } else { (self.start(o.start), self.start(o.end), new[n].iter().map(|l| format!("{}{}", l.text, l.eol.s())).collect()) };
                 if from == to && text.is_empty() { continue; }
-                if long { moves.push((from, to, end_of(from, &pieces(&text)))); continue; }
                 let c = Change { at: from, old: self.between(from, to), new: pieces(&text) };
                 moves.push((from, to, end_of(from, &c.new)));
                 list.push((to, c));
             }
-            // (The cursor still goes line by line.)
-            if long {
-                let (from, to) = (self.start(o.start), self.start(o.end));
+            // One change instead, unless undo would have to keep much more for it (long lines that differ in a letter). The cursor still goes line by line.
+            let (from, to) = (self.start(o.start), self.start(o.end));
+            let light = || { let whole = self.size(from, to) + new[n.clone()].iter().map(|l| l.text.len() + l.eol.s().len()).sum::<usize>(); whole <= 3 * list[above..].iter().map(|(_, c): &(Pos, Change)| c.weight()).sum::<usize>() };
+            if even && o.len() > LONG && light() {
+                list.truncate(above);
                 let mut p: Piece = new[n.clone()].iter().map(|l| (l.text.clone(), l.eol)).collect();
                 if p.last().is_some_and(|l| l.1 != Eol::None) { p.push((String::new(), Eol::None)); }
                 list.push((to, Change { at: from, old: self.between(from, to), new: p }));
@@ -1830,6 +1832,14 @@ mod tests {
                 assert!(t.redo()); assert_eq!((t.raw(), t.dirty(), t.len), (new.clone(), false, new.len()));
             }
         }
+    }
+    /// Long lines that differ in a letter stay as light in undo as they are: else a few reloads would push out what was typed before.
+    #[test]
+    fn long_lines_that_differ_a_little_keep_undo_light() {
+        let raw = |c: char| format!("{}{c}\n", "x".repeat(5000)).repeat(LONG + 200);
+        let mut t = Text::new("a.rs", disk(&raw('a'))); t.type_text("mine ");
+        let mine = t.raw(); for c in "bcdefghi".chars() { t.reload("a.rs", disk(&raw(c))); }
+        assert!(t.heavy < 2 << 20, "{}", t.heavy); for _ in 0..8 { assert!(t.undo()); } assert_eq!(t.raw(), mine); assert!(t.undo()); assert_eq!(t.raw(), raw('a'));
     }
     /// So many lines that they are written over in place: more, fewer or as many as there were, from the middle of a line to the middle of another.
     #[test]
