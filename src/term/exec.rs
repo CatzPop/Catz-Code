@@ -24,6 +24,9 @@
 //! marker needs the random nonce, which only the typed echo contains. Tabs become spaces for PowerShell and cmd (they would complete); the watch
 //! parser stays attached until the command ended, so a command that timed out keeps one extra parse of the terminal's output until `busy()`,
 //! `run` or `interrupt` notices it ended. `interrupt` sends Ctrl+C even when nothing of ours is running (it also clears a half-typed line).
+//! A Ctrl+C makes the terminal throw away input the shell hasn't read, and Git Bash needs about half a second for one typed line (more on a busy
+//! PC): `interrupt` first waits until the typed line was taken in (else bash loses its Enter and hangs without a prompt) and the command had
+//! time to start (else bash loses the Ctrl+C), and the next command is typed only when the shell has answered the Ctrl+C (else that command is what gets lost).
 use super::{nz, Session, Tap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,6 +44,10 @@ const READY_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL: Duration = Duration::from_millis(15);
 /// Output must have been silent this long before a command is typed.
 const SETTLE: Duration = Duration::from_millis(80);
+/// How long the shell gets to start a silent program after it read the line: Git Bash loses a Ctrl+C that comes in between.
+const STARTING: Duration = Duration::from_millis(500);
+/// The most `interrupt` waits for the shell to take in the typed line and start the command, and the next command for the shell's answer to a Ctrl+C.
+const CTRL_C_WAIT: Duration = Duration::from_secs(3);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -302,6 +309,8 @@ impl Watch {
         s.set_scrollback(0);
         s.cursor_position().0 as usize
     }
+    /// The cursor row's text left of the cursor.
+    fn left(&self) -> String { self.grab(0, Some(0)).left }
     /// Rows from absolute row `from` (0 = the first row after the parser started) to the bottom, or only the last `bottom` of them. If the
     /// scrollback filled up the start is gone (`cut`): you get what is left, minus the oldest screenful, which may still be what was on the
     /// screen before the command.
@@ -384,6 +393,13 @@ impl Pending {
         same || (!left.is_empty() && v.cursor_col <= left.chars().count() + 2 && looks_like_prompt(self.shell, left))
     }
 
+    /// Does the command run? The echo is complete and the cursor has left it (the shell read the Enter), and there is output, or `STARTING` went by.
+    fn started(&self) -> bool {
+        let v = self.view();
+        let Some(e) = v.echo_end else { return v.cut }; // so much came out that the echo is gone
+        v.cursor_line > e && (self.watch.quiet_for() >= STARTING || v.lines[e + 1..].iter().any(|l| !l.trim().is_empty()))
+    }
+
     /// Output so far (no end seen): everything after the echo.
     fn partial(&self) -> (String, bool) {
         let v = self.view();
@@ -420,10 +436,14 @@ pub struct Exec {
     state: Mutex<Option<Arc<Pending>>>,
     ready: AtomicBool,
     fixed_nonce: Option<String>,
+    /// When `interrupt` last sent a Ctrl+C that no command was typed after.
+    ctrl_c: Mutex<Option<Instant>>,
+    /// The row left of the cursor when the last command was typed: the shell's prompt.
+    prompt: Mutex<String>,
 }
 
 impl Exec {
-    pub fn new(session: Session, shell: Shell) -> Exec { Exec { session, shell, state: Mutex::new(None), ready: AtomicBool::new(false), fixed_nonce: None } }
+    pub fn new(session: Session, shell: Shell) -> Exec { Exec { session, shell, state: Mutex::new(None), ready: AtomicBool::new(false), fixed_nonce: None, ctrl_c: Mutex::new(None), prompt: Mutex::new(String::new()) } }
 
     /// Same nonce for every command (self-tests that need to print marker look-alikes). Never use it for real work.
     pub fn with_fixed_nonce(mut self, nonce: &str) -> Exec { self.fixed_nonce = Some(nonce.to_string()); self }
@@ -443,10 +463,30 @@ impl Exec {
     }
 
     /// Ctrl+C. If a command was running, wait up to `wait` for it to end and say how it went (`Running` = it did not stop); None = nothing was running.
+    /// A command typed a moment ago is first left to start (up to `CTRL_C_WAIT` more).
     pub fn interrupt(&self, wait: Duration) -> Option<Outcome> {
+        let p = lock(&self.state).clone();
+        if let Some(p) = &p {
+            let t = Instant::now();
+            while self.session.alive() && !p.started() && t.elapsed() < CTRL_C_WAIT { std::thread::sleep(POLL); }
+        }
+        *lock(&self.ctrl_c) = Some(Instant::now());
         self.session.send(b"\x03");
-        let p = lock(&self.state).clone()?;
-        Some(self.wait(&p, Instant::now() + wait))
+        p.map(|p| self.wait(&p, Instant::now() + wait))
+    }
+
+    /// Has the shell dealt with the Ctrl+C sent at `at`: something came since, and its prompt is there or nothing more comes?
+    fn answered(&self, at: Instant) -> bool {
+        let idle = self.session.idle_for();
+        idle < at.elapsed() && (idle >= PROMPT_QUIET || (idle >= SETTLE && self.at_prompt()))
+    }
+
+    /// Does the cursor's row read like the prompt the last command was typed at?
+    fn at_prompt(&self) -> bool {
+        let (_tap, watch) = self.session.tap(|state, cols, rows| (Arc::new(|_: &[u8]| {}) as super::TapFn, Watch::new(cols, rows, state)));
+        let left = watch.left();
+        let (left, prompt) = (left.trim_end(), lock(&self.prompt));
+        !left.is_empty() && (left == prompt.trim_end() || looks_like_prompt(self.shell, left))
     }
 
     fn ensure_ready(&self) -> Result<(), ExecError> {
@@ -466,6 +506,7 @@ impl Exec {
             if let Some(old) = st.as_ref() { if old.poll().is_none() { return Err(ExecError::Busy); } *st = None; }
             let nonce = self.fixed_nonce.clone().unwrap_or_else(new_nonce);
             let w = wire(self.shell, command, &nonce)?;
+            if let Some(at) = lock(&self.ctrl_c).take() { while self.session.alive() && at.elapsed() < CTRL_C_WAIT && !self.answered(at) { std::thread::sleep(POLL); } }
             // The previous command's prompt may still be arriving: start from a settled screen, or the "row before typing" is wrong.
             let settle = Instant::now();
             while self.session.idle_for() < SETTLE && settle.elapsed() < Duration::from_secs(1) { std::thread::sleep(POLL); }
@@ -475,6 +516,7 @@ impl Exec {
                 (Arc::new(move |b: &[u8]| w2.feed(b)) as super::TapFn, watch)
             });
             let baseline = watch.cursor_row();
+            *lock(&self.prompt) = watch.left();
             let p = Arc::new(Pending { watch, _tap: tap, shell: self.shell, nonce, tail: w.tail.clone(), echo_lines: w.lines.len(), first: w.first.clone(), baseline, checked_seq: AtomicU64::new(u64::MAX) });
             *st = Some(p.clone());
             self.session.send(&w.bytes);
@@ -624,6 +666,7 @@ mod tests {
     fn interrupt_sends_ctrl_c_and_reports_what_came_so_far() {
         let (f, x) = exec();
         assert!(x.interrupt(Duration::from_millis(100)).is_none(), "nothing running");
+        f.out(PROMPT);
         f.say(Reply::Hang);
         let r = x.run("sleep 30", Duration::from_millis(300)).unwrap();
         assert!(matches!(r, Outcome::Running { .. }));
@@ -632,6 +675,85 @@ mod tests {
         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); g.finish(130); });
         match x.interrupt(T) { Some(Outcome::Finished { output, exit: Some(130), .. }) => assert_eq!(output, "working..."), o => panic!("{o:?}") }
         assert_eq!(*lock(&f.typed), b"\x03", "Ctrl+C was typed");
+    }
+
+    /// A bash that takes 4 ms per typed character, and a terminal that throws away what it hasn't read when a Ctrl+C comes, as the real ones do.
+    /// `sleep` runs until the Ctrl+C; one that arrives in the middle of a line leaves bash without a prompt, one that comes while `sleep` is being started is lost.
+    struct SlowBash { session: std::sync::OnceLock<Session>, input: Mutex<VecDeque<u8>>, ctrl_c: AtomicBool, over: AtomicBool }
+
+    impl Link for SlowBash {
+        fn write(&self, b: &[u8]) {
+            for &c in b { if c == 3 { lock(&self.input).clear(); self.ctrl_c.store(true, Ordering::SeqCst); } else { lock(&self.input).push_back(c); } }
+        }
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+    }
+
+    impl SlowBash {
+        fn start() -> (Arc<SlowBash>, Exec) {
+            let b = Arc::new(SlowBash { session: Default::default(), input: Default::default(), ctrl_c: AtomicBool::new(false), over: AtomicBool::new(false) });
+            let s = Session::attach(b.clone(), 100, 30, Arc::new(|| {}));
+            let _ = b.session.set(s.clone());
+            s.feed(PROMPT.as_bytes());
+            let b2 = b.clone();
+            std::thread::spawn(move || b2.live());
+            let x = Exec::new(s, Shell::Bash);
+            x.ready.store(true, Ordering::SeqCst);
+            (b, x)
+        }
+        fn live(&self) {
+            let s = self.session.get().unwrap();
+            let (mut line, mut sleeping) = (String::new(), false);
+            while !self.over.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(4));
+                if self.ctrl_c.load(Ordering::SeqCst) {
+                    if !line.is_empty() { s.feed(b"^C"); return; }
+                    std::thread::sleep(Duration::from_millis(150)); // its answer takes a moment, and what was typed until then is gone
+                    lock(&self.input).clear();
+                    self.ctrl_c.store(false, Ordering::SeqCst);
+                    sleeping = false;
+                    s.feed(b"\r\n");
+                    std::thread::sleep(Duration::from_millis(120)); // the prompt itself runs git
+                    s.feed(PROMPT.as_bytes());
+                    continue;
+                }
+                if sleeping { continue; }
+                match lock(&self.input).pop_front() {
+                    None | Some(5) | Some(0x15) => {}
+                    Some(b'\r') => {
+                        let l = std::mem::take(&mut line);
+                        s.feed(b"\r\n");
+                        if l.starts_with("sleep") { std::thread::sleep(Duration::from_millis(100)); self.ctrl_c.store(false, Ordering::SeqCst); sleeping = true; continue; }
+                        let nonce = l.split("'@@%s:%d@@\\n' ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("").to_string();
+                        s.feed(format!("{}\r\n@@{nonce}:0@@\r\n{PROMPT}", l.split(';').next().unwrap_or("").trim_start_matches("echo ")).as_bytes());
+                    }
+                    Some(c) => { line.push(c as char); s.feed(&[c]); }
+                }
+            }
+        }
+    }
+    impl Drop for Over { fn drop(&mut self) { self.0.over.store(true, Ordering::SeqCst); } }
+    struct Over(Arc<SlowBash>);
+
+    #[test]
+    fn a_ctrl_c_waits_until_the_shell_has_started_the_typed_command() {
+        let (b, x) = SlowBash::start();
+        let _over = Over(b);
+        assert!(matches!(x.run("sleep 30", Duration::from_millis(40)), Ok(Outcome::Running { .. })));
+        match x.interrupt(T) { Some(Outcome::Finished { exit: None, .. }) => {} o => panic!("{o:?}") }
+        assert_eq!(fin(x.run("echo after", T)), ("after".into(), Some(0), false));
+    }
+
+    #[test]
+    fn a_command_right_after_a_ctrl_c_waits_for_the_shells_answer() {
+        let (b, x) = SlowBash::start();
+        let _over = Over(b);
+        assert_eq!(fin(x.run("echo one", T)).0, "one");
+        std::thread::sleep(Duration::from_millis(100)); // the prompt is quiet: nothing on the screen says "wait"
+        assert!(x.interrupt(T).is_none());
+        let t = Instant::now();
+        assert_eq!(fin(x.run("echo two", T)), ("two".into(), Some(0), false));
+        assert!(t.elapsed() < CTRL_C_WAIT, "{:?}: the prompt was recognized", t.elapsed());
     }
 
     #[test]

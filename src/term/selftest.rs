@@ -1,6 +1,7 @@
 //! `--term-selftest` (no tokens, temp folder only): real ConPTY runs of `cmd.exe`, checked through the emulator.
 //! `--term-selftest spike [--cmd "<command line>"] [--cols N] [--rows N] [--secs N] [--cwd DIR] [--keys down,enter]` runs a program (default: interactive
 //! `claude`, sending it NO prompt) for a few seconds and dumps what the emulator made of it, to judge rendering.
+//! `--term-selftest exec`: only the command runner. `--term-selftest interrupt [--shells N] [--rounds N]`: only its Ctrl+C, many shells at once.
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,7 @@ fn cmd_opts(cmdline: &str, cwd: Option<&std::path::Path>, cols: u16, rows: u16) 
 
 pub fn run(args: &[String]) -> bool {
     if args.iter().any(|a| a == "spike") { return spike(args); }
+    if args.iter().any(|a| a == "interrupt") { return interrupt_only(args); } // `--term-selftest interrupt [--shells N] [--rounds N]`: only Ctrl+C, in many shells at once (a race shows under load)
     if args.iter().any(|a| a == "exec") { return exec_only(); } // `--term-selftest exec`: just the command-runner cases (real shells, no tokens)
     let tmp = std::env::temp_dir().join(format!("catz-term-selftest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -235,6 +237,43 @@ fn exec_only() -> bool {
     let _ = std::fs::remove_dir_all(&tmp);
     println!("exec selftest: {}", if ok { "all ok" } else { "FAILED" });
     ok
+}
+
+/// The chats' shell and cmd, `--shells` of each side by side: Ctrl+C on a running command and on an idle prompt, each time followed at once by a command.
+fn interrupt_only(args: &[String]) -> bool {
+    let num = |name: &str, d: usize| arg_val(args, name).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (shells, rounds) = (num("--shells", 6), num("--rounds", 8));
+    let one = move |tag: String, spec: exec::ShellSpec| -> usize {
+        let opts = PtyOpts { cmdline: spec.cmdline, cwd: Some(std::env::temp_dir()), cols: 100, rows: 30, env: spec.env };
+        let session = match Session::spawn(opts, noop()) { Ok(s) => s, Err(e) => { println!("FAIL {tag}: spawn: {e}"); return 1; } };
+        let x = exec::Exec::new(session.clone(), spec.shell);
+        let sleep = if spec.shell == exec::Shell::Bash { "sleep 30" } else { "ping -n 30 127.0.0.1 >nul" };
+        let usable = |r: &Result<exec::Outcome, exec::ExecError>, want: &str| matches!(r, Ok(exec::Outcome::Finished { output, exit: Some(0), .. }) if output == want);
+        let (mut bad, mut slowest) = (0, Duration::ZERO);
+        for n in 1..=rounds {
+            let mut fail = |what: &str, r: String| { bad += 1; println!("FAIL {tag} round {n}: {what}: {r}\nscreen: {:?}", session.text()); };
+            let r = x.run(sleep, Duration::from_millis(250 * ((n as u64 - 1) % 5)));
+            if !matches!(r, Ok(exec::Outcome::Running { .. })) { fail("the command runs", format!("{r:?}")); }
+            let r = x.interrupt(Duration::from_secs(8));
+            if !matches!(r, Some(exec::Outcome::Finished { .. })) { fail("Ctrl+C ends it", format!("{r:?}")); break; }
+            let t = Instant::now();
+            let r = x.run("echo after", Duration::from_secs(10));
+            slowest = slowest.max(t.elapsed());
+            if !usable(&r, "after") { fail("a command after it", format!("{r:?}")); break; }
+            if x.interrupt(Duration::from_secs(1)).is_some() { fail("nothing was running", String::new()); }
+            let r = x.run("echo again", Duration::from_secs(10));
+            if !usable(&r, "again") { fail("a command right after Ctrl+C at the prompt", format!("{r:?}")); break; }
+        }
+        session.kill();
+        println!("{} {tag}: {rounds} rounds, {bad} failures, slowest echo {slowest:.1?}", if bad == 0 { "ok  " } else { "FAIL" });
+        bad
+    };
+    let picked = exec::pick_shell();
+    let cmd = exec::ShellSpec { shell: exec::Shell::Cmd, cmdline: format!("\"{}\"", std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into())), env: vec![] };
+    let threads: Vec<_> = (0..shells).flat_map(|i| [(i, picked.clone()), (i, cmd.clone())]).map(|(i, spec)| std::thread::spawn(move || one(format!("interrupt {:?} {i}", spec.shell), spec))).collect();
+    let bad: usize = threads.into_iter().map(|t| t.join().unwrap_or(1)).sum();
+    println!("interrupt selftest: {}", if bad == 0 { "all ok" } else { "FAILED" });
+    bad == 0
 }
 
 /// Every shell that is installed gets the same cases, so each wrapper is proven, not only the one chats use.
