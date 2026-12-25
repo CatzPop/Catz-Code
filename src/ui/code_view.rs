@@ -34,7 +34,7 @@ struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, no
     /// What is still to be done with the file, in order. The first one waits while a thread is `working` on what it needs; `ready` = what came back.
     todo: VecDeque<Todo>, working: bool, ready: Vec<Ready>, /** How often a thread was started for the first one. */ tries: u8 }
 #[derive(Debug)]
-enum Todo { Read(Read), /** "Take Claude's" */ Theirs, /** The last run's text, read when this one was typed in already. */ Late(Kept) }
+enum Todo { Read(Read), /** "Take Claude's": the text that was on screen then, and whether it was clicked (else `tick` asked, as nothing was unsaved). */ Theirs(Option<Arc<Disk>>, bool), /** The last run's text, read when this one was typed in already. */ Late(Kept) }
 /// What takes long in a big file: a text from what the disk holds, and `Editor::reload` (the text it is for, the new one, how far its colours go).
 #[derive(Clone)]
 enum Want { Open(Arc<Disk>), New(Snap, Arc<Disk>, usize) }
@@ -62,7 +62,7 @@ impl Doc {
         let new = |e: &mut Editor, d: &Arc<Disk>| Want::New(e.text.snap(), d.clone(), e.text.lexed());
         let empty = || Arc::new(Disk { hash: 0, raw: String::new(), enc: Enc::Utf8 });
         let r = match t {
-            Todo::Theirs => return match (&self.clash, &mut self.ed) { (Some(Clash { disk: Some(d), .. }), Some(e)) => vec![new(e, d)], _ => vec![] },
+            Todo::Theirs(..) => return match (&self.clash, &mut self.ed) { (Some(Clash { disk: Some(d), .. }), Some(e)) => vec![new(e, d)], _ => vec![] },
             Todo::Late(k) => return match &mut self.ed { Some(e) => vec![new(e, &k.text), Want::New(Snap::of(k.text.clone()), e.text.snap().disk().clone(), e.text.lexed())], None => vec![] },
             Todo::Read(r) => r,
         };
@@ -152,7 +152,7 @@ impl Desk {
                 continue;
             }
             d.tries = 0;
-            match t { Todo::Read(r) => self.read_now(k, r), Todo::Theirs => self.theirs_now(k), Todo::Late(old) => self.late_now(k, old) }
+            match t { Todo::Read(r) => self.read_now(k, r), Todo::Theirs(seen, clicked) => self.theirs_now(k, seen, clicked), Todo::Late(old) => self.late_now(k, old) }
         }
     }
     /// Each frame: take over what the threads have done.
@@ -211,16 +211,22 @@ impl Desk {
     /// "Keep mine": the text stays, now typed over what the file holds; Ctrl+S writes it.
     fn keep(&mut self, k: &str) {
         let Some(d) = self.docs.get_mut(k) else { return };
-        d.todo.retain(|t| !matches!(t, Todo::Theirs)); d.tries = 0;
+        d.todo.retain(|t| !matches!(t, Todo::Theirs(..))); d.tries = 0;
         if let (Some(Clash { disk: Some(disk), there, .. }), Some(e)) = (d.clash.take_if(|c| c.disk.is_some()), &mut d.ed) { e.text.saved(disk); (d.there, d.err) = (there, None); }
     }
     /// "Take Claude's": the file's text comes in as one undo step.
-    fn theirs(&mut self, k: &str) {
+    fn theirs(&mut self, k: &str, clicked: bool) {
         let Some(d) = self.docs.get_mut(k) else { return };
-        if d.clash.is_some() && !d.todo.iter().any(|t| matches!(t, Todo::Theirs)) { d.todo.push_back(Todo::Theirs); self.step(k); }
+        let Some(seen) = d.clash.as_ref().map(|c| c.disk.clone()) else { return };
+        if let Some(Todo::Theirs(s, c)) = d.todo.iter_mut().find(|t| matches!(t, Todo::Theirs(..))) { if clicked { (*s, *c) = (seen, true); } return; }
+        d.todo.push_back(Todo::Theirs(seen, clicked));
+        self.step(k);
     }
-    fn theirs_now(&mut self, k: &str) {
+    fn theirs_now(&mut self, k: &str, seen: Option<Arc<Disk>>, clicked: bool) {
         let Some(d) = self.docs.get_mut(k) else { return };
+        // It waited: something was typed that nobody gave up, or the file holds another text by now than the one that was picked. Then the choice stays.
+        if !clicked && d.unsaved() { return; }
+        if !d.clash.as_ref().is_some_and(|c| match (&c.disk, &seen) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => !d.unsaved(), _ => false }) { return; }
         let Some(c) = d.clash.take() else { return };
         d.err = None;
         match (c.disk, &mut d.ed) { (Some(disk), Some(e)) => { renewed(&mut d.ready, e, &d.path, disk); d.there = c.there; } _ => (d.ed, d.say) = (None, Some(c.say)) }
@@ -347,7 +353,7 @@ impl CodeUi {
         desk.pump();
         for g in files.take() { desk.got(g); }
         for (k, clean) in desk.docs.iter().map(|(k, d)| (k.clone(), d.clash.is_some() && !d.unsaved())).collect::<Vec<_>>() {
-            if clean { desk.theirs(&k); } // (typed back to what it was: nothing of the user's is left to pick)
+            if clean { desk.theirs(&k, false); } // (typed back to what it was: nothing of the user's is left to pick)
             if desk.docs[&k].again && desk.docs[&k].saving.is_none() { if let Some(a) = desk.save(&k) { files.ask(a); } else { desk.docs.get_mut(&k).unwrap().again = false; } }
         }
         let mut want: Vec<String> = desk.docs.values().filter(|d| d.seen.is_some_and(|t| t.elapsed() < Duration::from_millis(2500))).map(|d| d.path.clone()).collect();
@@ -564,7 +570,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     if out.edited { d.err = None; }
     // Whoever looks around in a file stays with it: Claude's next one doesn't take its place under the cursor.
     if out.edited || out.touched || looked { st.pick.entry(chat.into()).or_insert(path); }
-    match settle { Some(true) => desk.keep(&k), Some(false) => desk.theirs(&k), None => {} }
+    match settle { Some(true) => desk.keep(&k), Some(false) => desk.theirs(&k, true), None => {} }
     if out.save { if let Some(a) = desk.save(&k) { match (&io, a) { (Some(io), a) => io.ask(a), (None, Ask::Save { path, .. }) => desk.got(Got::Saved(path, Saved::Done(1))), _ => {} } } }
     if settle.is_some() || out.save { ui.ctx().request_repaint(); }
 }
@@ -685,7 +691,7 @@ pub fn bench() {
     t("written down", &mut d, &mut |d| { d.write_down(true, |v| { std::hint::black_box(&v); }); });
     news(&mut d, "changed under unsaved text", disk(other(2), 3));
     news(&mut d, "changed again", disk(other(3), 4));
-    t("take Claude's", &mut d, &mut |d| d.theirs("a.rs"));
+    t("take Claude's", &mut d, &mut |d| d.theirs("a.rs", true));
     t("undo that", &mut d, &mut |d| ed(d, &|e| { e.text.undo(); }));
     t("save", &mut d, &mut |d| { std::hint::black_box(d.save("a.rs")); });
     t("saved", &mut d, &mut |d| d.got(Got::Saved("a.rs".into(), Saved::Done(9))));
@@ -727,7 +733,7 @@ mod tests {
         typed(&mut d, "x"); assert!(d.save("a").is_none()); assert!(d.docs["a"].again); d.got(Got::Saved("a".into(), Saved::Done(5))); assert!(d.docs["a"].unsaved(), "typed on meanwhile"); assert_eq!(d.docs["a"].base(), Some(5));
         // The save finds another text; Take Claude's can be undone.
         assert!(d.save("a").is_some()); d.got(Got::Saved("a".into(), Saved::Clash(disk("later\n")))); assert!(d.docs["a"].clash.is_some());
-        let mine = raw(&d); d.theirs("a"); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("later\n", false)); assert!(d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo()); assert_eq!(raw(&d), mine);
+        let mine = raw(&d); d.theirs("a", true); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("later\n", false)); assert!(d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo()); assert_eq!(raw(&d), mine);
         // Deleted: kept, and written as a new file.
         d.read("a", Read::Gone); assert!(d.docs["a"].clash.is_some()); d.keep("a"); assert!(matches!(d.save("a"), Some(Ask::Save { base: None, .. })));
         d.got(Got::Saved("a".into(), Saved::Failed("held".into()))); assert_eq!(d.docs["a"].err.as_deref(), Some("Not saved: held")); assert!(d.docs["a"].unsaved());
@@ -742,7 +748,7 @@ mod tests {
         let mut n = again(); n.read("a", disk("claude")); assert!(n.docs["a"].clash.is_some()); assert_eq!(raw(&n), "mine one\r\n");
         // A clash that isn't settled is still one after the next restart.
         let mut m = Desk::default(); m.load(&n.to_json()); m.read("a", disk("claude")); assert!(m.docs["a"].clash.is_some());
-        let mut n = again(); n.read("a", Read::Gone); assert!(n.docs["a"].clash.is_some()); n.theirs("a"); assert!(!n.docs["a"].unsaved());
+        let mut n = again(); n.read("a", Read::Gone); assert!(n.docs["a"].clash.is_some()); n.theirs("a", true); assert!(!n.docs["a"].unsaved());
     }
     #[test]
     fn a_file_that_comes_back_keeps_its_undo_and_lost_text_is_shown() {
@@ -752,7 +758,7 @@ mod tests {
         let v = d.to_json(); let mut n = Desk::default(); n.load(&v); n.read("a", Read::No("Too big".into())); assert_eq!(raw(&n), "one\n"); assert!(n.docs["a"].clash.as_ref().is_some_and(|c| c.disk.is_none())); assert_eq!(n.to_json(), v);
         n.read("a", disk("mine one\n")); assert!(n.docs["a"].clash.is_none() && n.docs["a"].unsaved());
         // A failed save's note goes when there is nothing left to save; what couldn't be tidied up is told.
-        n.got(Got::Saved("a".into(), Saved::Failed("held".into()))); n.read("a", disk("claude")); n.theirs("a"); assert!(n.docs["a"].err.is_none());
+        n.got(Got::Saved("a".into(), Saved::Failed("held".into()))); n.read("a", disk("claude")); n.theirs("a", true); assert!(n.docs["a"].err.is_none());
         typed(&mut n, "x"); assert!(n.save("a").is_some()); n.got(Got::Saved("a".into(), Saved::Left(1, "a.tmp1".into()))); assert!(n.docs["a"].err.as_ref().unwrap().contains("a.tmp1"));
     }
     #[test]
@@ -779,7 +785,7 @@ mod tests {
                 let new: String = (0..rnd(9)).map(|_| ["one\n", "two\r\n", "three\n", "x\r", "\n", "é"][rnd(6)]).collect();
                 let (what, mut old) = (rnd(12), open("last run\n")); typed(&mut old, "my "); let v = old.to_json();
                 for d in [&mut a, &mut b] {
-                    match what { 0..=3 => d.read("a", disk(&new)), 4 => d.read("a", Read::Gone), 5 => d.read("a", Read::No("Too big".into())), 6 => d.theirs("a"), 7 => d.keep("a"), 8 => d.load(&v), 9 => if d.save("a").is_some() { d.got(Got::Saved("a".into(), Saved::Clash(disk(&new)))); }, _ => if d.docs["a"].ed.is_some() { typed(d, &new); } }
+                    match what { 0..=3 => d.read("a", disk(&new)), 4 => d.read("a", Read::Gone), 5 => d.read("a", Read::No("Too big".into())), 6 => d.theirs("a", true), 7 => d.keep("a"), 8 => d.load(&v), 9 => if d.save("a").is_some() { d.got(Got::Saved("a".into(), Saved::Clash(disk(&new)))); }, _ => if d.docs["a"].ed.is_some() { typed(d, &new); } }
                     settled(d);
                 }
                 assert_eq!(look(&a), look(&b), "{what}");
@@ -792,9 +798,15 @@ mod tests {
         // Typed meanwhile: no reload over it, but a choice.
         let mut d = slow("one\n"); d.read("a", disk("two\n")); assert_eq!(raw(&d), "one\n"); typed(&mut d, "mine "); settled(&mut d); assert_eq!(raw(&d), "mine one\n"); assert_eq!(d.docs["a"].clash.as_ref().unwrap().ed.text.raw(), "two\n");
         // Take Claude's, and typed on: Ctrl+Z has that too. Clicked twice it is once.
-        d.theirs("a"); d.theirs("a"); assert_eq!(d.docs["a"].todo.len(), 1); assert!(d.save("a").is_none()); typed(&mut d, "x"); settled(&mut d); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("two\n", false)); d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo(); assert_eq!(raw(&d), "mine xone\n");
+        d.theirs("a", true); d.theirs("a", true); assert_eq!(d.docs["a"].todo.len(), 1); assert!(d.save("a").is_none()); typed(&mut d, "x"); settled(&mut d); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("two\n", false)); d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo(); assert_eq!(raw(&d), "mine xone\n");
+        // Asked for because nothing was unsaved, and then typed on: the choice stays.
+        d.read("a", disk("four\n")); settled(&mut d); while d.docs["a"].unsaved() { assert!(d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.redo()); }
+        assert!(d.docs["a"].clash.is_some()); d.theirs("a", false); typed(&mut d, "new "); let now = raw(&d); settled(&mut d); assert_eq!(raw(&d), now); assert!(d.docs["a"].clash.is_some());
+        // Picked while newer news waits: that one was never on screen, so nothing is taken, and nothing is lost.
+        for (r, text) in [(disk("six\n"), Some("six\n")), (Read::No("Too big".into()), None)] { d.read("a", disk("five\n")); d.read("a", r); d.theirs("a", true); settled(&mut d); assert_eq!(raw(&d), now); assert_eq!(d.docs["a"].clash.as_ref().map(|c| c.disk.as_ref().map(|d| d.raw.as_str())), Some(text)); }
+        while raw(&d) != "mine xone\n" { assert!(d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo()); }
         // Keep mine drops it.
-        d.read("a", disk("three\n")); settled(&mut d); d.theirs("a"); d.keep("a"); settled(&mut d); assert_eq!(raw(&d), "mine xone\n"); assert!(d.docs["a"].clash.is_none());
+        d.read("a", disk("three\n")); settled(&mut d); d.theirs("a", true); d.keep("a"); settled(&mut d); assert_eq!(raw(&d), "mine xone\n"); assert!(d.docs["a"].clash.is_none());
         // News in between: only the newest counts, and a save that is done is newer than what was read before it.
         assert!(d.save("a").is_some()); for t in ["a\n", "b\n", "c\n"] { d.read("a", disk(t)); } assert_eq!(d.docs["a"].todo.len(), 2); d.got(Got::Saved("a".into(), Saved::Done(5))); settled(&mut d); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved(), d.docs["a"].clash.is_none(), d.docs["a"].base()), ("mine xone\n", false, true, Some(5)));
         for t in ["a\n", "b\n", "c\n"] { d.read("a", disk(t)); } settled(&mut d); assert_eq!(raw(&d), "c\n");
