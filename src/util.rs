@@ -578,13 +578,16 @@ impl Family {
             // (Windows won't even list them, ten times in a row: all at once, then, the browser too. Left like that on purpose: a PC that is this far gone
             // gives nothing to go by, and the push has to end. A hook ended like that has failed, which stops a push too.)
             let Some(all) = self.members(keep) else { return self.end(left()) };
-            let (spared, young) = (all.iter().any(|m| m.kept), all.iter().any(|m| m.young));
-            let (others, barred): (Vec<Member>, Vec<Member>) = all.into_iter().filter(|m| !m.kept).partition(|m| m.can_end);
+            let spared = all.iter().any(|m| m.kept);
+            let (kept, rest): (Vec<Member>, Vec<Member>) = all.into_iter().partition(|m| m.kept);
+            let young: Vec<Member> = kept.into_iter().filter(|m| m.young).collect();
+            let (others, barred): (Vec<Member>, Vec<Member>) = rest.into_iter().partition(|m| m.can_end);
             // Only what can't be ended by itself is left, or a browser that may still show itself.
-            if others.is_empty() && (young || !barred.is_empty()) {
+            if others.is_empty() && !(young.is_empty() && barred.is_empty()) {
                 // (The job can end those: that takes all in it, so not with a browser among them.)
                 if !spared { return self.end(left()); }
-                if left().is_zero() { return barred.is_empty(); }
+                // (No time to wait for its window: it goes. It started while all else was being ended, so it's hardly a sign-in's.)
+                if left().is_zero() { end(&young); return barred.is_empty(); }
                 none = false;
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
@@ -593,7 +596,7 @@ impl Family {
             if others.is_empty() { if none { return true; } none = true; std::thread::sleep(std::time::Duration::from_millis(20)); continue; }
             none = false;
             // (Something won't go. The rest must not go on without it.)
-            if left().is_zero() { if !spared { return self.end(left()); } end(&others); return false; }
+            if left().is_zero() { if !spared { return self.end(left()); } end(&others); end(&young); return false; }
             // Their children, and when there are none any more, what lost its parent before (or has one that can't be ended), from its own top down.
             let ids: Vec<u32> = others.iter().map(|m| m.pid).collect();
             let (next, rest): (Vec<Member>, Vec<Member>) = others.into_iter().partition(|m| last.contains(&m.parent));
@@ -1129,7 +1132,7 @@ pub(crate) mod tests_pipe {
     /// The browser is one that a launcher started which is gone by now. And one that has only just started gets a moment to show its window.
     #[test]
     fn a_stopped_command_leaves_a_launched_browser_open() {
-        for shows in [true, false] {
+        for (shows, grace, most) in [(true, 100, 120), (false, 3, 120), (false, 100, 10)] {
             let (dir, web) = stand_ins("launched", &["launcher.exe", "58.0.3135.65/opera.exe"]);
             let mut c = cmd(&format!("{} /c start /b {} /c {PING}& {PING}", web[0].display(), web[1].display())).spawn().unwrap();
             let all = Family::of(&c).unwrap();
@@ -1138,9 +1141,11 @@ pub(crate) mod tests_pipe {
             let looks = std::cell::Cell::new(0);
             // (Its window comes late, or never.)
             let shown = || { looks.set(looks.get() + 1); Some(if shows && looks.get() > 5 { [web_pid].into() } else { Default::default() }) };
-            let keep = Browser { exe: web[0].clone(), shown: &shown, grace: Duration::from_secs(if shows { 100 } else { 3 }) };
-            assert!(all.end_from_the_top(&mut c, Duration::from_secs(120), Some(&keep)));
+            let keep = Browser { exe: web[0].clone(), shown: &shown, grace: Duration::from_secs(grace) };
+            assert!(all.end_from_the_top(&mut c, Duration::from_secs(most), Some(&keep)));
             assert!(looks.get() > 5 || !shows);
+            // (At the end of its time it doesn't wait for the last ones to be gone.)
+            if !shows { until_run(&all, "opera.exe", 0); until_run(&all, "ping.exe", 0); }
             let left = all.members(None).unwrap();
             assert_eq!((left.iter().filter(|m| runs(m, "opera.exe")).count(), left.iter().filter(|m| runs(m, "ping.exe")).count()), if shows { (1, 1) } else { (0, 0) });
             assert!(all.end(Duration::from_secs(120)));

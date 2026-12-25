@@ -385,7 +385,7 @@ impl Backend {
     }
 }
 /// The locks in the git folder of the repo `p` is in that were written since then, as "a.lock, b.lock in <folder>". None = there are none.
-/// On the index and the settings, and on a branch, which can be in a folder of its own (`refs/heads/x/y.lock`). A worktree has its own index and HEAD.
+/// On the index and the settings, and on a branch, which can be in a folder of its own (`refs/heads/x/y.lock`). A worktree has its own index and HEAD: the main checkout's are another git's.
 fn locks_left(p: &std::path::Path, since: std::time::SystemTime) -> Option<String> {
     fn look(dir: &std::path::Path, deep: bool, since: std::time::SystemTime, out: &mut Vec<PathBuf>) {
         for f in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -398,7 +398,10 @@ fn locks_left(p: &std::path::Path, since: std::time::SystemTime) -> Option<Strin
     let all = crate::trust::common(p)?;
     let own = git::own_dir(crate::trust::repo_of(p)?).and_then(|d| fs::canonicalize(d).ok()).filter(|d| *d != all);
     let mut v = vec![];
-    for d in own.iter().chain([&all]) { look(d, false, since, &mut v); for refs in ["refs", "reftable"] { look(&d.join(refs), true, since, &mut v); } }
+    look(&all, false, since, &mut v);
+    if own.is_some() { v.retain(|l| ["config.lock", "packed-refs.lock", "shallow.lock"].iter().any(|n| l.ends_with(n))); }
+    if let Some(d) = &own { look(d, false, since, &mut v); }
+    for d in own.iter().chain([&all]) { for refs in ["refs", "reftable"] { look(&d.join(refs), true, since, &mut v); } }
     let names: Vec<String> = v.iter().map(|l| l.strip_prefix(&all).unwrap_or(l).to_string_lossy().replace('\\', "/")).collect();
     // (A toast is short.)
     let more = if names.len() > 2 { format!(" and {} more", names.len() - 2) } else { String::new() };
@@ -504,8 +507,11 @@ mod tests {
         assert_eq!((left(&dir), left(&dir.join("sub")), left(&wt)), (Some("refs/heads/feat/one.lock".into()), Some("refs/heads/feat/one.lock".into()), Some("refs/heads/feat/one.lock".into())));
         put("worktrees/side/index.lock", 0);
         assert_eq!((left(&dir).unwrap(), left(&wt).unwrap()), ("refs/heads/feat/one.lock".into(), "worktrees/side/index.lock, refs/heads/feat/one.lock".into()));
-        for f in ["packed-refs.lock", "refs/remotes/origin/main.lock"] { put(f, 0); }
-        assert!(left(&dir).unwrap().ends_with(" and 1 more"));
+        for f in ["index.lock", "HEAD.lock"] { put(f, 0); }
+        assert_eq!(left(&wt).unwrap(), "worktrees/side/index.lock, refs/heads/feat/one.lock", "the main checkout's are another git's");
+        put("packed-refs.lock", 0);
+        assert!(left(&wt).unwrap().starts_with("packed-refs.lock, worktrees/side/index.lock and 1 more"));
+        assert!(left(&dir).unwrap().ends_with(" and 2 more"));
         let _ = fs::remove_dir_all(&base);
     }
 
