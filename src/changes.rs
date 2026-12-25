@@ -171,9 +171,10 @@ fn command_paths(cmd: &str, cwd: &str, ps: bool) -> Vec<String> { command_walk(c
 
 /// What a command's text says: `paths` = [`command_paths`], `dirs` = every folder it works in as far as it is known (`cwd`, then each `cd` and
 /// `git -C`, in order), `lost` = the text of what runs in a folder that can't be known (after `cd $x/src`), `loose` = as `paths`, but seen from such a
-/// folder, `into` = what a `>` writes, `git` = the git commands it runs (`commit`, `revert`), `script` = it runs a script, which can write any file it is given.
+/// folder, `into` = what a `>` writes, `git` = the git commands it runs (`commit`, `revert`), `commits` = the folder of each `git commit` (None = not known),
+/// `script` = it runs a script, which can write any file it is given.
 #[derive(Clone, Debug, Default)]
-struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: String, loose: Vec<String>, into: Vec<String>, git: Vec<String>, script: bool }
+struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: String, loose: Vec<String>, into: Vec<String>, git: Vec<String>, commits: Vec<Option<String>>, script: bool }
 
 /// Does the simple command `words` run a script or a program that runs one (`python fix.py`, `nice -n 19 node x.js`, `./fix.sh`)? Not a test run or a
 /// checker, which only reads the files it is given, unless it updates snapshots: that is told by the program, or by what an interpreter or launcher starts
@@ -215,7 +216,7 @@ fn loose_name(n: &str) -> Option<String> {
 fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
     let mut out = vec![];
     let (mut git, mut lost, mut loose, mut into, mut script_run) = (vec![], String::new(), vec![], vec![], false);
-    let mut dirs = vec![cwd.to_string()];
+    let (mut dirs, mut commits) = (vec![cwd.to_string()], vec![]);
     let mut cwd: Option<String> = Some(cwd.to_string());
     let mut back = cwd.clone(); // where `cd -` goes
     let (mut subshells, mut pushed) = (vec![], vec![]);
@@ -250,6 +251,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
             dirs.extend(dir.clone());
             if dir.is_none() && cwd.is_some() { lost.extend(text); lost.push('\n'); }
             git.extend(rest.first().cloned().flatten());
+            if matches!(rest.first(), Some(Some(v)) if v == "commit") { commits.push(dir.clone()); }
             kind = match rest.first() { Some(Some(s)) if s == "mv" || s == "rm" => s.clone(), _ => continue };
             rest = &rest[1..];
         }
@@ -316,7 +318,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
         }
     }
     if cwd.is_none() { lost.extend(&chars[from.min(chars.len())..]); }
-    Walk { paths: out, dirs, lost, loose, into, git, script: script_run }
+    Walk { paths: out, dirs, lost, loose, into, git, commits, script: script_run }
 }
 
 /// Add the files the shell changed (full paths, `code::Parser::touched`) to a chat's touched paths, named as [`add_touched`] does.
@@ -346,7 +348,7 @@ pub struct ShellFile { pub path: String, pub created: bool, pub patch: Value }
 /// A finished shell command. `files` = what Claude Code logged for it (`bashEditDiff`) and the command names; times in ms (0 = unknown).
 /// `background` = it runs on: it comes once more, from [`Shells::ended`], when it is over (`late`).
 #[derive(Clone, Debug)]
-pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the repos of listed projects (real paths) it went into where git is off until the user trusts them (`trust`) or takes a file away that leads to another PC (`git::far`): this waits for that */ asks: Vec<PathBuf>, /** what it did elsewhere is answered: only `asks` is left */ part: bool, /** the log says which files changed while it ran */ logged: bool, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
+pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the repos of listed projects (real paths) it went into where git is off until the user trusts them (`trust`) or takes a file away that leads to another PC (`git::far`): this waits for that */ asks: Vec<PathBuf>, /** what it did elsewhere is answered: only `asks` is left */ part: bool, /** it ran in the background and ended with an error */ failed: bool, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
 
 /// Pairs the shell calls of a transcript with their results, line by line.
 #[derive(Clone, Default)]
@@ -361,9 +363,10 @@ impl ShellRun {
     pub fn late(&self) -> bool { self.late }
     /// Does it bring in commits from elsewhere? Then `Repos::more` needs the lines its log has, to tell which of its files those wrote.
     pub fn brings(&self) -> bool { ["merge", "pull", "rebase"].iter().any(|v| self.cmd.contains(v)) }
-    /// When it ran, what it says and which files the log has for it, for `Repos::shells`. None = by its text it writes nothing.
+    /// When it ran, what it says and which files the log has for it, for `Repos::shells`. None = by its text it writes nothing, or it
+    /// failed in the background: how far it came isn't known.
     pub fn trace(&self) -> Option<std::sync::Arc<ShellRun>> {
-        may_write(&self.cmd, &self.cwd, self.tool == "PowerShell").then(|| std::sync::Arc::new(ShellRun { id: self.id.clone(), tool: self.tool.clone(), start: self.start, end: self.end, files: self.files.iter().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: Value::Null }).collect(), background: self.background, cmd: self.cmd.clone(), cwd: self.cwd.clone(), out: String::new(), late: self.late, asks: vec![], part: false, logged: self.logged, fails: None }))
+        (!self.failed && may_write(&self.cmd, &self.cwd, self.tool == "PowerShell")).then(|| std::sync::Arc::new(ShellRun { id: self.id.clone(), tool: self.tool.clone(), start: self.start, end: self.end, files: self.files.iter().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: Value::Null }).collect(), background: self.background, cmd: self.cmd.clone(), cwd: self.cwd.clone(), out: String::new(), late: self.late, asks: vec![], part: false, failed: false, fails: None }))
     }
 }
 
@@ -398,7 +401,7 @@ impl Shells {
         // (A failed command's result is plain text.)
         let out = ["stdout", "stderr"].iter().filter_map(|k| r[*k].as_str()).chain(r.as_str()).collect::<Vec<_>>().join("\n");
         let background = r["backgroundTaskId"].is_string();
-        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, late: false, asks: vec![], part: false, logged: d.is_object() && d["unavailable"].as_bool() != Some(true), fails: None };
+        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, late: false, asks: vec![], part: false, failed: false, fails: None };
         // (What it waits with needs the paths, not the lines.)
         if background { self.running.insert(id.into(), ShellRun { files: run.files.iter().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: Value::Null }).collect(), ..run.clone() }); }
         Some(run)
@@ -426,7 +429,7 @@ impl Shells {
         for t in texts.into_iter().filter(|t| t.trim_start().starts_with("<task-notification")).flat_map(|t| t.split("<task-notification>")) {
             let tag = |k: &str| t.split_once(&format!("<{k}>")).and_then(|(_, r)| r.split_once(&format!("</{k}>"))).map(|(v, _)| v.trim());
             let (Some(id), Some(status)) = (tag("tool-use-id"), tag("status")) else { continue };
-            if let Some(run) = self.running.remove(id).filter(|_| matches!(status, "completed" | "failed")) { out.push(ShellRun { end: stamp(e), background: false, late: true, ..run }); }
+            if let Some(run) = self.running.remove(id).filter(|_| matches!(status, "completed" | "failed")) { out.push(ShellRun { end: stamp(e), background: false, late: true, failed: status == "failed", ..run }); }
         }
         out
     }
@@ -559,8 +562,6 @@ pub const COMMIT_FILES: usize = 100;
 /// A git command that failed or timed out in a repo isn't tried there again for this long, and a shell command goes without its answer after so many failures.
 const RETRY_SECS: u64 = 20;
 const GIVE_UP: u32 = 3;
-/// A command that took no longer hardly waited for the user's yes.
-const SHORT_MS: f64 = 10_000.0;
 
 /// What `Repos::more` found: the files, the paths of a commit's files past `COMMIT_FILES`, and those of the log's files that aren't the command's after
 /// all: its merge brought them.
@@ -643,13 +644,13 @@ impl Repos {
 
     /// Is a file (`paths` = the ways to write its path), written at `t` while the background command `run` ran, more likely the work of another chat's shell
     /// command? That one ran then too and writes the file by itself (`sed -i a.rs`), or is a script that is given the file and ran in front. Of one in front
-    /// the log must have the file as well: its time from call to result can be mostly the wait for the user's yes, or no. Where the log says nothing (it failed), a
-    /// short one that writes the file by itself will do. The rest counts for both: two background scripts that are given one file can't be told apart, nor
-    /// can what a command wrote that took long and then failed, was stopped or still runs.
+    /// the log must have the file as well: its time from call to result can be mostly the wait for the user's yes, or no. The rest counts for both, as a file
+    /// that shows twice is better than one that shows nowhere: two background scripts that are given one file can't be told apart, and what a command
+    /// wrote that failed, was stopped or still runs isn't known.
     fn by_other_shell(&self, chat: &str, run: &ShellRun, named: &Named, paths: &[String], t: f64) -> bool {
         run.late && !paths.iter().any(|p| named.writes(p)) && self.shells.iter().filter(|(c, s)| c != chat && t >= s.start && t <= s.end).any(|(_, s)| {
             let n = Named::new(&s.cmd, &s.cwd, s.tool == "PowerShell");
-            paths.iter().any(|p| if s.late { n.writes(p) } else if !s.logged { s.end - s.start <= SHORT_MS && n.writes(p) }
+            paths.iter().any(|p| if s.late { n.writes(p) }
                 else { (n.writes(p) || n.walk.script && n.has(p)) && s.files.iter().any(|f| paths.iter().any(|p| same(&f.path, p))) })
         })
     }
@@ -743,7 +744,7 @@ impl Repos {
             let read: Vec<bool> = roots.iter().map(|r| self.read_log(run, r).is_some()).collect();
             if logs { for (all, _) in spelled.iter().zip(&read).filter(|r| *r.1) { failed |= self.commits_of(run, all, &makes, &known, &mut out).is_none(); } }
             if brings {
-                let gone = gone_folders(&named.walk.dirs, &run.cmd);
+                let gone = gone_folders(&named.walk.commits);
                 for ((r, _), m) in roots.iter().zip(&read).zip(&mut moves).filter(|r| *r.0.1) {
                     m.0 = self.moves(run, r);
                     m.1 = self.made[r].made.iter().filter(|m| made_here(m) && meanwhile(run, m.at)).flat_map(|m| m.files.clone()).collect();
@@ -872,7 +873,7 @@ impl Repos {
 
     /// The commits `run` made itself (with the message in the command) that are only known from its own `moves` in `root`: made in a worktree that it then
     /// removed, whose reflog is gone with it. Not those a rebase wrote again: their first form is in the log of one of `roots`. When the folder can't be known
-    /// (`cd $W`, or the command removed several), nor whether the chat's Edits already show there, they aren't listed as commits, and the files they changed count when the command names them.
+    /// (`cd $W`, or it committed in several that are gone), nor whether the chat's Edits already show there, they aren't listed as commits, and the files they changed count when the command names them.
     fn merged(&mut self, run: &ShellRun, root: &str, roots: &[String], moves: &[Move]) -> Option<Vec<Made>> {
         let there: HashSet<String> = roots.iter().filter_map(|r| self.made.get(r)).flat_map(|l| &l.made).filter(|m| made_here(m) && meanwhile(run, m.at)).map(|m| m.subject.clone()).collect();
         let mut out: Vec<Made> = vec![];
@@ -967,18 +968,14 @@ impl Repos {
     }
 }
 
-/// The folders among `dirs` that are no longer there: of each the top one, which a removed worktree was. When there
-/// are several, only those the command names after a `worktree remove` (the others can be anything, a temp folder).
-fn gone_folders(dirs: &[String], cmd: &str) -> Vec<String> {
+/// The folders among `dirs` (`Walk::commits`) that are no longer there: of each the top one, which a removed worktree was. None of them when one isn't known.
+fn gone_folders(dirs: &[Option<String>]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
+    if dirs.contains(&None) { return out; }
     // (`/tmp/x` is a path of Git Bash: not known.)
-    for d in dirs.iter().map(Path::new).filter(|d| d.is_absolute() && !d.exists()) {
+    for d in dirs.iter().flatten().map(Path::new).filter(|d| !d.exists()) {
+        if !d.is_absolute() { return vec![]; }
         if let Some(top) = d.ancestors().take_while(|a| !a.exists()).last().map(root_text).filter(|t| !out.iter().any(|o| same(o, t))) { out.push(top); }
-    }
-    if out.len() > 1 {
-        let cmd = plain(cmd);
-        let removed: Vec<&str> = cmd.split("worktree remove").skip(1).flat_map(|c| c.split([';', '&', '|', '\n']).next().unwrap_or("").split(['/', ' ', '"', '\''])).collect();
-        out.retain(|o| o.rsplit('/').next().is_some_and(|n| removed.contains(&n.to_lowercase().as_str())));
     }
     out
 }
@@ -1233,9 +1230,12 @@ mod tests {
             let mut p = crate::code::Parser::default();
             p.feed_jsonl(&std::fs::read_to_string(f).unwrap());
             let logged = crate::code::files(&p.edits).len();
+            let before = p.edits.clone();
             let t = std::time::Instant::now();
             p.look("me", &mut repos, LONG);
             println!("{f}: {logged} files from the log, {} with disk and git ({} ms)", crate::code::files(&p.edits).len(), t.elapsed().as_millis());
+            // (What the log listed and a merge had written.)
+            for x in before.iter().filter(|x| !p.edits.iter().any(|e| e.tool_id == x.tool_id && e.path == x.path)) { println!("  taken away: {} {:?} of {}", x.path, x.counts(), x.tool_id); }
             for x in crate::code::files(&p.edits) { println!("  {} +{} -{} ({} edits)", x.path, x.added, x.removed, x.edits.len()); }
         }
     }
@@ -1710,7 +1710,7 @@ mod tests {
         // (The folder can't be known: what the command names shows where it was merged.)
         r.run(&mut p, "lost", &cmd("$W"), 4, 8);
         // (Two that are gone: which one a commit was made in isn't known either.)
-        r.run(&mut p, "two", &format!("cd gone2 && ls; cd ..; {} && git worktree remove gone2", cmd("gone")), 4, 8);
+        r.run(&mut p, "two", &format!("cd gone2 && git commit -qam 'fix: z'; cd ..; {} && git worktree remove gone2", cmd("gone")), 4, 8);
         let mut q = crate::code::Parser::default();
         r.run(&mut q, "temp", &format!("cd scratch && ls; cd ..; {}; rm -r scratch", cmd("gone")), 4, 8);
         p.look("me", &mut asks(&r.root), LONG);
@@ -1728,19 +1728,21 @@ mod tests {
         let (mut mine, mut other) = (crate::code::Parser::default(), crate::code::Parser::default());
         r.launch(&mut mine, "slow", "python fix.py a.rs b.rs c.rs d.rs e.rs f.rs g.rs h.rs", 1);
         r.launch(&mut mine, "sure", "sleep 9; sed -i s/a/b/ a.rs", 1);
-        r.launch(&mut other, "long", "python all.py e.rs", 1);
+        r.launch(&mut other, "long", "python all.py e.rs", 1); r.launch(&mut other, "tried", "cargo test && sed -i s/one/two/ g.rs", 1);
         for (f, m) in files.iter().zip([4, 5, 6, 7, 8, 8, 8, 8]) { r.put(f, "two\n", m); }
-        // (With what the log has. Two waited long: one got the user's no, the other wrote f.rs before the script did. The last failed after its `sed`.)
+        // (With what the log has. One got the user's no, one wrote f.rs before the script did, one failed after its `sed` or before it: not known.)
         for (id, cmd, from, to, file) in [("sed", "sed -i s/one/two/ a.rs", 4, 4, "a.rs"), ("script", "python fix.py b.rs", 5, 5, "b.rs"), ("test", "cargo test c.rs", 6, 6, "c.rs"), ("before", "sed -i s/one/two/ d.rs", 2, 3, "d.rs"), ("no", "sed -i s/one/two/ g.rs", 2, 9, "g.rs"), ("quiet", "sed -i s/one/two/ f.rs", 2, 9, ""), ("fail", "sed -i s/one/two/ h.rs && cargo test", 8, 8, "")] {
             let mut l = bash(id, &r.root, cmd, [&Repo::at(from), &Repo::at(to)], "", json!({"changedFiles":if file.is_empty() { vec![] } else { vec![format!("{}\\{file}", r.root)] }}));
             if matches!(id, "no" | "fail") { l[1]["message"]["content"][0]["is_error"] = json!(true); l[1]["toolUseResult"] = json!("Error: x"); }
             for e in &l { other.feed(e); }
         }
         Repo::over(&mut mine, "slow", 9); Repo::over(&mut mine, "sure", 9); Repo::over(&mut other, "long", 9);
+        other.feed_jsonl(&over("tried", &Repo::at(9)).to_string().replace("completed", "failed"));
         let mut repos = asks(&r.root);
         repos.shells(mine.ran.iter().map(|x| ("me", x)).chain(other.ran.iter().map(|x| ("other", x))).collect::<Vec<_>>());
         mine.look("me", &mut repos, LONG); other.look("other", &mut repos, LONG);
-        assert_eq!((r.of(&mine, "slow"), r.of(&mine, "sure")), (vec!["c.rs".to_string(), "d.rs".into(), "e.rs".into(), "f.rs".into(), "g.rs".into()], vec!["a.rs".to_string()]));
+        assert_eq!(r.of(&other, "tried"), ["g.rs"]);
+        assert_eq!((r.of(&mine, "slow"), r.of(&mine, "sure")), (vec!["c.rs".to_string(), "d.rs".into(), "e.rs".into(), "f.rs".into(), "g.rs".into(), "h.rs".into()], vec!["a.rs".to_string()]));
         assert_eq!(r.of(&other, "fail"), ["h.rs"]);
         assert_eq!((r.of(&other, "sed"), r.of(&other, "script"), r.of(&other, "long")), (vec!["a.rs".to_string()], vec!["b.rs".to_string()], vec!["e.rs".to_string()]));
     }
@@ -1755,6 +1757,9 @@ mod tests {
         r.run(&mut p, "it", "git commit -qam 'fix: a'", 25, 27);
         for _ in 0..GIVE_UP + 2 { assert!(!p.look("me", &mut repos, LONG)); }
         assert!(p.waits() && !p.due(&mut repos), "nothing to ask git for meanwhile");
+        let mut slow = crate::code::Parser::default();
+        r.launch(&mut slow, "slow", "python fix.py a.rs", 25); Repo::over(&mut slow, "slow", 27);
+        assert!(!slow.look("me", &mut repos, LONG) && slow.waits() && !slow.due(&mut repos), "nor for one in the background that is over");
         // Also in a project the user trusts: what was done there shows without waiting.
         let other = Repo::new("shell-trust-2", &["b.rs"]);
         other.put("b.rs", "new\n", 26); other.git(&["commit", "-qam", "fix: b"], 26);

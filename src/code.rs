@@ -218,7 +218,9 @@ impl Parser {
     /// Is there one that isn't answered for all it went into, also where git is off?
     pub fn open(&self) -> bool { !self.runs.is_empty() }
     /// Are there some that don't wait for the user's yes to their folder (`Repos::holds`)?
-    pub fn due(&self, repos: &mut crate::changes::Repos) -> bool { self.runs.iter().any(|r| !repos.holds(r)) }
+    pub fn due(&self, repos: &mut crate::changes::Repos) -> bool { self.runs.iter().any(|r| !repos.holds(r) && !(r.late() && self.unanswered(&r.id, &self.runs))) }
+    /// Does the first look at the background command `id` still wait? The last one goes by what that found.
+    fn unanswered(&self, id: &str, runs: &[ShellRun]) -> bool { runs.iter().any(|r| r.id == id && !r.late() && !r.answered()) }
 
     /// What the edit tools wrote, for `Repos::edits`: (file, start, end).
     pub fn written(&self) -> impl Iterator<Item = (&str, f64, f64)> { self.edits.iter().filter(|e| is_edit_tool(&e.tool) && e.state == State::Done).filter_map(|e| Some((e.path.as_str(), e.ts_start?, e.ts_end?))) }
@@ -236,8 +238,7 @@ impl Parser {
         let mut runs = std::mem::take(&mut self.runs).into_iter();
         while from.elapsed() < time {
             let Some(mut run) = runs.next() else { break };
-            // (The last look goes by what the first one found.)
-            if run.late() && waiting.iter().any(|r: &ShellRun| r.id == run.id && !r.answered()) { waiting.push(run); continue; }
+            if run.late() && self.unanswered(&run.id, &waiting) { waiting.push(run); continue; }
             let end = run.end;
             // (Its first look can have been a moment ago.)
             run.files.retain(|f| !brought.contains(&(run.id.clone(), key(&f.path))));
