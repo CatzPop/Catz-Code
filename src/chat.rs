@@ -52,7 +52,7 @@ pub struct LiveView {
 /// and `live_tool` is only the newest.
 #[derive(Clone, Debug)]
 pub struct FileCall { pub id: String, pub state: CallState, /** All of it, once it is written to its end. */ pub view: Option<Arc<LiveView>>,
-    /// Not run yet for sure: it waits for the user's OK, or its turn comes after a call that does (`Chat::hold_calls`).
+    /// Not run yet for sure: it waits for the user's OK, or its turn comes after a call that isn't through (`Chat::hold_calls`).
     pub held: bool }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallState { Open, Done, /** Its result said so, or there was none when the turn went on or ended. */ Failed }
@@ -217,7 +217,7 @@ pub struct Chat {
     pub live_tool: Option<LiveTool>,
     /// The calls that write a file, oldest first, also those that are over.
     pub file_calls: Vec<FileCall>,
-    /// The ids of all calls of the message under way, in their order.
+    /// The ids of the calls of the message under way that have no result yet, in their order.
     msg_calls: Vec<String>,
     /// Tool run times seen live: (tool_use id, input finished ms, result ms; 0 = still running). Not from replays (wrong clock), capped.
     pub tool_times: Vec<(String, f64, f64)>,
@@ -561,13 +561,17 @@ impl Chat {
 
     /// No result comes any more for the file calls that have none.
     fn end_calls(&mut self) { for c in self.file_calls.iter_mut().filter(|c| c.state == CallState::Open) { (c.state, c.held) = (CallState::Failed, false); } }
-    /// Which file calls can't have run yet. Claude Code runs the calls of a message that change something one after the other, so those behind one that waits
-    /// for an OK wait, too. (A subagent's prompt says nothing of them: its call isn't in the message.)
+    /// Which file calls can't have run yet: one that waits for an OK, and all behind a call without a result (a command that runs, or waits itself), as Claude
+    /// Code starts one that changes something only once those before it are through. (A subagent's prompt or result says nothing of them: its call isn't in
+    /// the message.)
     fn hold_calls(&mut self) {
         let asked = |id: &String| self.pending.iter().any(|p| self.tool_ids.get(&p.request_id) == Some(id));
-        let wait = self.msg_calls.iter().position(asked).map_or(&[][..], |i| &self.msg_calls[i..]);
+        let wait = &self.msg_calls[usize::from(!self.msg_calls.first().is_some_and(asked)).min(self.msg_calls.len())..];
         for c in &mut self.file_calls { c.held = c.state == CallState::Open && wait.contains(&c.id); }
     }
+    /// The file calls of a chat that said these lines.
+    #[cfg(test)]
+    pub fn calls_after(lines: &[Value]) -> Vec<FileCall> { let mut c = tests::blank(); for l in lines { c.on_message(l, false); } c.file_calls }
     /// The turn is over: asides not answered yet never will be (a side call still running is ignored when it returns).
     fn drop_asides(&mut self) { self.aside_images.clear(); for a in self.asides.iter_mut().filter(|a| a.state != AsideState::Done) { a.state = AsideState::Done; } }
 
@@ -816,6 +820,7 @@ impl Chat {
                 }
                 let done: Vec<&str> = m["message"]["content"].as_array().into_iter().flatten().filter(|b| vstr(b, "type") == Some("tool_result")).filter_map(|b| vstr(b, "tool_use_id")).collect();
                 if !done.is_empty() {
+                    self.msg_calls.retain(|id| !done.contains(&id.as_str()));
                     if self.live_tool.as_ref().is_some_and(|t| done.contains(&t.id.as_str())) { self.live_tool = None; }
                     if !replay { let now = now_ms(); for t in self.tool_times.iter_mut().filter(|t| t.2 == 0.0 && done.contains(&t.0.as_str())) { t.2 = now; } }
                     let ids = &self.tool_ids;
@@ -1148,7 +1153,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn blank() -> Chat { Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, None, "h".into(), 0) }
+    pub(super) fn blank() -> Chat { Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, None, "h".into(), 0) }
     fn ask(rid: &str, tool_id: Option<&str>) -> Value {
         let mut r = json!({ "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } });
         if let Some(t) = tool_id { r["tool_use_id"] = json!(t); }
@@ -1807,19 +1812,33 @@ mod tests {
             for (id, name) in calls { c.on_message(&ev(json!({ "type": "content_block_start", "content_block": { "type": "tool_use", "id": id, "name": name } })), false); c.on_message(&ev(json!({ "type": "content_block_stop" })), false); }
         };
         let held = |c: &Chat| c.file_calls.iter().filter(|c| c.held).map(|c| c.id.clone()).collect::<Vec<_>>().join(" ");
-        let mut c = blank(); start(&mut c, &[("e1", "Edit"), ("b", "Bash"), ("e2", "Write"), ("e3", "Edit")]); assert_eq!(held(&c), "");
-        c.on_message(&ask("r0", Some("of-a-subagent")), false); c.on_message(&ask("r1", None), false); assert_eq!(held(&c), "");
+        let mut c = blank(); start(&mut c, &[("e1", "Edit"), ("b", "Bash"), ("e2", "Write"), ("e3", "Edit")]); assert_eq!(held(&c), "e2 e3", "behind a call without a result");
+        c.on_message(&ask("r0", Some("of-a-subagent")), false); c.on_message(&ask("r1", None), false); assert_eq!(held(&c), "e2 e3");
         c.on_message(&ask("r2", Some("e1")), false); assert_eq!(held(&c), "e1 e2 e3");
-        c.on_message(&json!({ "type": "control_cancel_request", "request_id": "r2" }), false); assert_eq!(held(&c), "");
-        // Another tool's prompt: the one before it is through.
-        c.on_message(&ask("r3", Some("b")), false); assert_eq!(held(&c), "e2 e3"); c.on_message(&result_for("b"), false); assert_eq!(held(&c), "");
+        c.on_message(&json!({ "type": "control_cancel_request", "request_id": "r2" }), false); assert_eq!(held(&c), "e2 e3"); c.on_message(&result_for("e1"), false);
+        // Another tool's prompt.
+        c.on_message(&ask("r3", Some("b")), false); assert_eq!(held(&c), "e2 e3"); c.on_message(&result_for("b"), false); assert_eq!(held(&c), "e3");
         c.on_message(&ask("r4", Some("e2")), false); assert_eq!(held(&c), "e2 e3");
         // Still being written while the first one is asked about.
         c.on_message(&ev(json!({ "type": "content_block_start", "content_block": { "type": "tool_use", "id": "e4", "name": "Edit" } })), false); assert_eq!(held(&c), "e2 e3 e4");
         // The user says yes: from then on it may be in the file.
-        let (tx, _rx) = std::sync::mpsc::channel(); c.out = Some(tx); c.answer("r4", true, false, None).unwrap(); assert_eq!(held(&c), "");
+        let (tx, _rx) = std::sync::mpsc::channel(); c.out = Some(tx); c.answer("r4", true, false, None).unwrap(); assert_eq!(held(&c), "e3 e4"); c.on_message(&result_for("e2"), false); assert_eq!(held(&c), "e4");
         c.on_message(&ask("r5", Some("e3")), false); assert_eq!(held(&c), "e3 e4"); c.on_message(&json!({ "type": "result", "is_error": false }), false); assert_eq!(held(&c), "");
         start(&mut c, &[("e5", "Edit")]); c.on_message(&ask("r6", Some("e5")), false); assert_eq!(held(&c), "e5"); c.ended(false, ""); assert_eq!(held(&c), "");
+    }
+
+    /// Nobody is asked, but a call before it runs: an edit's turn comes with the results of all calls before it, also of those that write no file.
+    #[test]
+    fn file_calls_are_held_behind_a_call_that_runs() {
+        let mut c = blank(); let held = |c: &Chat| c.file_calls.iter().filter(|c| c.held).map(|c| c.id.clone()).collect::<Vec<_>>().join(" ");
+        let begin = |c: &mut Chat, id: &str, name: &str| { c.on_message(&json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "content_block_start", "content_block": { "type": "tool_use", "id": id, "name": name } } }), false); };
+        let message = json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_start", "message": {} } });
+        c.on_message(&message, false); begin(&mut c, "b", "Bash"); begin(&mut c, "a", "Agent"); begin(&mut c, "e1", "Edit"); assert_eq!(held(&c), "e1");
+        let mut sub = result_for("b"); sub["parent_tool_use_id"] = json!("a"); c.on_message(&sub, false); assert_eq!(held(&c), "e1", "a subagent's result");
+        c.on_message(&result_for("a"), false); assert_eq!(held(&c), "e1", "one of the two still runs"); c.on_message(&result_for("b"), false); assert_eq!(held(&c), "");
+        // One that begins once those before it are through, and one behind it; then the next message.
+        begin(&mut c, "e2", "Write"); assert_eq!(held(&c), "e2"); c.on_message(&result_for("e1"), false); assert_eq!(held(&c), "");
+        begin(&mut c, "e3", "Edit"); c.on_message(&message, false); begin(&mut c, "e4", "Edit"); assert_eq!(held(&c), "", "nothing of the message before counts");
     }
 
     #[test]

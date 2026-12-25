@@ -184,8 +184,8 @@ impl Doc {
         }).collect()
     }
     /// Which calls are written to their end by now, and which of them haven't run for sure: what is left are those the file can have.
-    /// (`calls` may be a moment older than the text that is judged next. Then a call counts as held that was let through just now: it shows twice until its
-    /// result.)
+    /// (`calls` may be a moment older than the text that is judged next. Then a call counts as held that was let through just now, or whose turn came just now:
+    /// it shows twice until its result.)
     fn written(&mut self, calls: &[FileCall], newest: &dyn Fn(&str) -> bool) {
         let Some(e) = &mut self.ed else { return };
         for l in &mut self.live {
@@ -1276,6 +1276,30 @@ mod tests {
         }
         // Its place is gone: the two can't be shown together, and Claude's code is what the user is asked about. It stays until the answer.
         let mut d = start(); let was = raw(&d); asks(&mut d, &[("1", true)]); d.read("a", disk("a\nbar\nz\ny\n")); assert_eq!(raw(&d), was); assert!(d.docs["a"].aside.is_some()); results(&mut d, &[("1", CallState::Failed)]); assert_eq!(state(&d), is("a\nbar\nz\ny\n", false, false));
+    }
+    /// An edit behind a command that still runs, as the chat itself tells it: it isn't in the file, so somebody else's change shows at once. From the
+    /// command's result on it may be.
+    #[test]
+    fn a_call_behind_a_running_command_holds_nobody_elses_change_back() {
+        let ev = |e: serde_json::Value| serde_json::json!({ "type": "stream_event", "parent_tool_use_id": null, "event": e });
+        let mut said = vec![ev(serde_json::json!({ "type": "message_start", "message": {} }))];
+        for (id, name) in [("b", "Bash"), ("1", "Edit")] {
+            said.push(ev(serde_json::json!({ "type": "content_block_start", "content_block": { "type": "tool_use", "id": id, "name": name } })));
+            said.push(ev(serde_json::json!({ "type": "content_block_stop" })));
+        }
+        let hear = |d: &mut Desk, said: &[serde_json::Value]| d.heard(&crate::chat::Chat::calls_after(said), &|_| false);
+        let over = |id: &str| serde_json::json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }] } });
+        let new = "foo\nconsole.log(\"starting server\")\nrun();\n"; let both = |now: &str| now.replacen("foo\n", new, 1);
+        // Far away one of Claude's lines, or at Claude's place something else.
+        for now in ["a\nfoo\nz\ny\nconsole.log(\"starting server\")\n", "a\nfoo\nother\nz\ny\n"] {
+            let start = || { let mut d = open("a\nfoo\nz\ny\n"); writes(&mut d, "1", "foo\n", new, 99); d };
+            let mut d = start(); hear(&mut d, &said); d.read("a", disk(now)); assert_eq!(raw(&d), both(now), "held back"); assert!(d.docs["a"].aside.is_none() && d.docs["a"].live.len() == 1);
+            // The command is through, and the edit lands.
+            let mut then = said.clone(); then.push(over("b")); hear(&mut d, &then); assert_eq!(raw(&d), both(now));
+            d.read("a", disk(&both(now))); then.push(over("1")); hear(&mut d, &then); answer(&mut d, &both(now)); assert_eq!(state(&d), is(&both(now), false, false)); assert!(d.docs["a"].live.is_empty());
+            // While the edit itself runs nobody can tell.
+            let mut d = start(); hear(&mut d, &then[..then.len() - 1]); d.read("a", disk(now)); assert!(d.docs["a"].aside.is_some());
+        }
     }
     /// Two calls, a formatter and somebody else, in any order, with the file read or not after each: a call that wasn't let through yet is never taken for
     /// landed, none of them shows twice, and at the end the text is the file's.
