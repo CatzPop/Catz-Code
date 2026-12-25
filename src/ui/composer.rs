@@ -9,12 +9,15 @@ impl Ui {
         let mut stop = false;
         let te_id = box_id(key);
         // The chat got a new id: the cursor, the undo steps and the keyboard come along from the box it had. An old chat opened again keeps its own.
-        self.box_from.retain(|_, old| old != key);
-        if let Some(old) = self.box_from.remove(key).map(|k| box_id(&k)) {
+        for l in self.box_from.values_mut() { l.retain(|old| old != key); }
+        if let Some(old) = self.box_from.remove(key) {
             use egui::text_edit::TextEditState;
-            let had = ui.memory(|m| m.has_focus(old));
-            if let Some(st) = TextEditState::load(ui.ctx(), old).filter(|_| had || TextEditState::load(ui.ctx(), te_id).is_none()) { st.store(ui.ctx(), te_id); }
-            ui.data_mut(|d| d.remove::<TextEditState>(old));
+            let old: Vec<egui::Id> = old.iter().map(|k| box_id(k)).collect();
+            let typing = old.iter().copied().find(|o| ui.memory(|m| m.has_focus(*o)));
+            let had = typing.is_some();
+            let st = typing.into_iter().chain(old.iter().copied()).find_map(|o| TextEditState::load(ui.ctx(), o));
+            if let Some(st) = st.filter(|_| had || TextEditState::load(ui.ctx(), te_id).is_none()) { st.store(ui.ctx(), te_id); }
+            ui.data_mut(|d| for o in old { d.remove::<TextEditState>(o); });
             if had { ui.memory_mut(|m| m.request_focus(te_id)); }
         }
         let focused = ui.memory(|m| m.has_focus(te_id));
@@ -122,12 +125,9 @@ impl Ui {
         let has_images = self.attach.get(key).is_some_and(|a| !a.is_empty()) || self.att_paths.get(key).is_some_and(|a| !a.is_empty());
         if send && self.att_busy.load(SeqCst) > 0 { self.b.toast("Still loading an image, one moment", false); return false; }
         if send && text.is_empty() && !has_images { return false; }
-        if send { self.note_send(key); if let Some(t) = self.drafts.get_mut(key) { *t = t.trim_end_matches('\n').to_string(); } }
+        if send { if let Some(t) = self.drafts.get_mut(key) { *t = t.trim_end_matches('\n').to_string(); } }
         send
     }
-
-    /// Before a send from the box `key`: where it goes back to if it fails (`poll`).
-    pub(super) fn note_send(&mut self, key: &str) { self.sent_at.insert(key.into(), self.renames.len()); }
 
     /// Folder dialog off the UI thread (it's modal); the picks come back through `dir_rx` in `poll`.
     pub(super) fn pick_folders(&self, ctx: &egui::Context, target: Option<String>) {
@@ -262,7 +262,7 @@ impl Ui {
     }
 
     /// Send Claude the message of a push popup.
-    pub(super) fn send_push(&mut self, id: &str, cwd: &str, text: &str) { self.note_send(id); self.b.chat_send(Some(id), text, vec![], Some(cwd), None, None, vec![], id); }
+    pub(super) fn send_push(&mut self, id: &str, cwd: &str, text: &str) { self.b.chat_send(Some(id), text, vec![], Some(cwd), None, None, vec![], id); }
 }
 
 /// The message box's widget. Stable: focus survives cards appearing above; undo stays per session.

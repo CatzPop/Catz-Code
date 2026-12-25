@@ -336,10 +336,10 @@ pub struct Ui {
     follow_due: HashSet<String>,
     /// Every new id `follow_ids` has moved a message box to, oldest first: (old, new). What comes back later finds its box by it (`box_now`).
     renames: Vec<(String, String)>,
-    /// How many `renames` there were at the last send from a chat's box: a failed send comes back with only the chat's id.
-    sent_at: HashMap<String, usize>,
-    /// Message boxes whose cursor, undo and keyboard focus are still under the old id: new id -> old (`composer` takes them, in its own window).
-    box_from: HashMap<String, String>,
+    /// How many `renames` there were when a chat was last on screen under this id: a failed send comes back with only the id.
+    shown_at: HashMap<String, usize>,
+    /// Message boxes whose cursor, undo and keyboard focus are still under an old id: new id -> the old ones (`composer` takes them, in its own window).
+    box_from: HashMap<String, Vec<String>>,
     /// Tests: drawn in place of the backend's snapshot, which its threads replace at any time.
     #[cfg(test)]
     test_snap: Option<Arc<Snapshot>>,
@@ -555,7 +555,7 @@ impl Ui {
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
-        Ui { b, docked_prev: 0, followed: HashMap::new(), follow_due: HashSet::new(), renames: vec![], sent_at: HashMap::new(), box_from: HashMap::new(), #[cfg(test)] test_snap: None, home_page: false, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
+        Ui { b, docked_prev: 0, followed: HashMap::new(), follow_due: HashSet::new(), renames: vec![], shown_at: HashMap::new(), box_from: HashMap::new(), #[cfg(test)] test_snap: None, home_page: false, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, confirm_close: None, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
@@ -635,8 +635,8 @@ impl Ui {
         // (called every frame until the snapshot has the new id; it is one rename)
         if self.renames.iter().rev().find(|r| r.0 == old).is_none_or(|r| r.1 != id) {
             self.renames.push((old.into(), id.into()));
-            let from = self.box_from.remove(old).unwrap_or_else(|| old.into());
-            self.box_from.entry(id.into()).or_insert(from);
+            let mut from = self.box_from.remove(old).unwrap_or_default(); from.push(old.into());
+            self.box_from.entry(id.into()).or_default().append(&mut from);
         }
         move_draft(&mut self.drafts, old, id);
         if let Some(b) = self.push_branch.remove(old) { self.push_branch.entry(id.into()).or_insert(b); }
@@ -646,6 +646,13 @@ impl Ui {
             for p in now.drain(..) { if !a.iter().any(|x| x.0 == p.0) { a.push(p); } }
             *now = a;
         }
+    }
+    /// The chats on screen under their own id, not about to go along to a new one (`shown_at`).
+    fn note_shown(&mut self) {
+        let (waits, n) = (self.new_ids(), self.renames.len());
+        let mut ids: Vec<String> = self.panes.views.iter().filter_map(|v| if let Sel::Session(id) | Sel::Tab(id, _) = v { Some(id.clone()) } else { None }).collect();
+        ids.extend(self.home.state().sel_chat.clone());
+        for id in ids { if !waits.contains_key(&id) { self.shown_at.insert(id, n); } }
     }
     /// A chat's new id, taken over by all that shows the chat, once: whoever opens the old chat again gets the old one. A pane with the chat itself
     /// goes at once (what is sent there must reach the running chat). One with a tab waits until the snapshot has the new id: until then it would say
@@ -668,7 +675,7 @@ impl Ui {
                 if !known && (self.chat_tab.contains_key(&i) || !matches!(self.panes.views[i], Sel::Session(_))) { continue; }
                 let v = match &self.panes.views[i] { Sel::Session(x) if x == old => Sel::Session(id.clone()), Sel::Tab(x, t) if x == old => Sel::Tab(id.clone(), *t), _ => continue };
                 // Not `set_pane`: nobody clicked, so the Home page, the tab in front and the keyboard stay as they are.
-                let composer = self.focus_composer; // (a message box that has the keyboard hands it on itself: `box_from`)
+                let composer = self.focus_composer || (self.text_focus_prev && self.panes.last == i && matches!(v, Sel::Session(_)) && !self.chat_tab.contains_key(&i)); // (`box_from` hands the keyboard on in the same frame, if the box is drawn in it)
                 if matches!(v, Sel::Session(_)) && !self.follow_due.remove(id) { self.follow_due.insert(id.clone()); }
                 self.edit_panes(|p| { if let Some(o) = p.find(&v) { p.set(o, Sel::None); } p.views[i] = v; });
                 self.focus_composer = composer;
@@ -683,7 +690,7 @@ impl Ui {
         let snap = self.latest(); self.follow_ids(&snap);
         self.attention = attention(&self.b.snapshot.read().unwrap());
         for (key, text, mut images) in self.b.take_failed_sends() {
-            let from = self.sent_at.get(&key).copied().unwrap_or(0);
+            let from = self.shown_at.get(&key).copied().unwrap_or(0);
             let key = self.box_now((key, from));
             // Never lose typed text or attached images: put them back, before anything added since.
             let d = self.drafts.entry(key.clone()).or_default();
@@ -722,6 +729,7 @@ impl Ui {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         let mut snap = self.latest();
         self.follow_ids(&snap); // (it may be newer than the one `poll` saw, and the home view goes by it)
+        self.note_shown();
         if self.demo.as_deref() == Some("many") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("max") { let mut s = (*snap).clone(); demo_max(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("empty") { let mut s = (*snap).clone(); s.projects.clear(); s.sessions.clear(); s.boards.clear(); s.board_tasks.clear(); snap = Arc::new(s); }
@@ -1390,25 +1398,28 @@ mod tests {
                 b.phone_remap.lock().unwrap().insert("f".into(), "g".into()); frame(&mut app, &s, kind("a")); wants(&app, "g"); assert!(app.is_follow("g") && !app.is_follow("g"));
                 assert_eq!((app.drafts.get("g").map(String::as_str), app.drafts.get("f")), (Some("half"), None)); assert!(!app.focus_composer);
                 frame(&mut app, &s, kind("-")); assert_eq!(app.drafts["g"], "ha-lf", "the box still has the keyboard, and the cursor its place");
+                // A second new id before the snapshot has the first one: the box is on its way for the second time.
+                b.phone_remap.lock().unwrap().insert("g".into(), "g2".into()); frame(&mut app, &s, kind("+")); wants(&app, "g2"); assert_eq!(app.drafts["g2"], "ha-+lf");
+                b.phone_remap.lock().unwrap().insert("g2".into(), "g3".into()); frame(&mut app, &s, kind("*")); wants(&app, "g3"); assert_eq!(app.drafts["g3"], "ha-+*lf");
                 // So do the pictures and files, the branch typed and the inspector's reply; what the new id has already stays, behind it.
                 let pic = |n: u8| crate::attach::from_bytes(&crate::attach::test_png([n, 2, 3]), "a.png").unwrap();
                 let uids = |app: &Ui, id: &str| app.attach.get(id).map(|a| a.iter().map(|i| i.uid).collect::<Vec<_>>()).unwrap_or_default();
                 let (one, two, late, sent) = (pic(1), pic(2), pic(3), pic(4)); let ids = [&sent, &one, &two, &late].map(|i| i.uid).to_vec();
-                app.attach.insert("g".into(), vec![one]); app.attach.insert("h".into(), vec![two]); app.drafts.insert("h".into(), "new".into());
-                app.att_paths.insert("g".into(), vec![("x".into(), false)]); app.att_paths.insert("h".into(), vec![("x".into(), false), ("y".into(), true)]);
-                app.push_branch.insert("g".into(), "side".into()); app.home.state().drafts.insert("reply:g".into(), "hi".into());
-                let started = app.box_key("g"); app.note_send("g");
-                b.phone_remap.lock().unwrap().insert("g".into(), "h".into());
-                let s = found(&["h", "g", &a], &claude); frame(&mut app, &s, vec![]); wants(&app, "h");
-                assert_eq!((app.drafts["h"].as_str(), app.push_branch["h"].as_str(), app.home.state().drafts["reply:h"].as_str(), app.att_paths["h"].len()), ("ha-lf\nnew", "side", "hi", 2));
+                app.attach.insert("g3".into(), vec![one]); app.attach.insert("h".into(), vec![two]); app.drafts.insert("h".into(), "new".into());
+                app.att_paths.insert("g3".into(), vec![("x".into(), false)]); app.att_paths.insert("h".into(), vec![("x".into(), false), ("y".into(), true)]);
+                app.push_branch.insert("g3".into(), "side".into()); app.home.state().drafts.insert("reply:g3".into(), "hi".into());
+                let started = app.box_key("g3");
+                b.phone_remap.lock().unwrap().insert("g3".into(), "h".into());
+                let s = found(&["h", "g3", &a], &claude); frame(&mut app, &s, vec![]); wants(&app, "h");
+                assert_eq!((app.drafts["h"].as_str(), app.push_branch["h"].as_str(), app.home.state().drafts["reply:h"].as_str(), app.att_paths["h"].len()), ("ha-+*lf\nnew", "side", "hi", 2));
                 // What comes back with the old id, a picture read meanwhile and a send that failed, lands in the renamed chat.
-                app.att_tx.send((started, Ok(late))).unwrap(); b.failed_sends.lock().unwrap().push(("g".into(), "again".into(), vec![sent])); frame(&mut app, &s, vec![]);
-                assert_eq!((app.drafts["h"].as_str(), uids(&app, "h")), ("ha-lf\nnew\nagain", ids)); assert!(!app.drafts.contains_key("g") && !app.attach.contains_key("g"));
+                app.att_tx.send((started, Ok(late))).unwrap(); b.failed_sends.lock().unwrap().push(("g3".into(), "again".into(), vec![sent])); frame(&mut app, &s, vec![]);
+                assert_eq!((app.drafts["h"].as_str(), uids(&app, "h")), ("ha-+*lf\nnew\nagain", ids)); assert!(!app.drafts.contains_key("g3") && !app.attach.contains_key("g3"));
                 // The old chat opened again keeps what is started from it now.
-                app.select(view("g")); frame(&mut app, &s, vec![]); let (own, back) = (pic(5), pic(6)); let ids = [&back, &own].map(|i| i.uid).to_vec();
-                app.att_tx.send((app.box_key("g"), Ok(own))).unwrap(); frame(&mut app, &s, vec![]); app.note_send("g");
-                b.failed_sends.lock().unwrap().push(("g".into(), "old".into(), vec![back])); frame(&mut app, &s, vec![]);
-                assert_eq!((app.drafts["g"].as_str(), uids(&app, "g"), app.drafts["h"].as_str()), ("old", ids, "ha-lf\nnew\nagain"));
+                app.select(view("g3")); frame(&mut app, &s, vec![]); let (own, back) = (pic(5), pic(6)); let ids = [&back, &own].map(|i| i.uid).to_vec();
+                app.att_tx.send((app.box_key("g3"), Ok(own))).unwrap(); frame(&mut app, &s, vec![]);
+                b.failed_sends.lock().unwrap().push(("g3".into(), "old".into(), vec![back])); frame(&mut app, &s, vec![]);
+                assert_eq!((app.drafts["g3"].as_str(), uids(&app, "g3"), app.drafts["h"].as_str()), ("old", ids, "ha-+*lf\nnew\nagain"));
             }
             // The old chat is still in the list: opened again it is itself, with nothing picked.
             app.select(view(&a)); frame(&mut app, &s, vec![]); frame(&mut app, &s, vec![]); assert!(app.panes.find(&view(&a)).is_some());
