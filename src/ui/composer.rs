@@ -7,7 +7,16 @@ impl Ui {
     pub(super) fn composer(&mut self, ui: &mut egui::Ui, key: &str, busy: bool, show_stop: bool, extra: impl FnOnce(&mut egui::Ui)) -> bool {
         let mut send = false;
         let mut stop = false;
-        let te_id = egui::Id::unique(("composer", key)); // stable: focus survives cards appearing above; undo stays per session
+        let te_id = box_id(key);
+        // The chat got a new id: the cursor, the undo steps and the keyboard come along from the box it had. An old chat opened again keeps its own.
+        self.box_from.retain(|_, old| old != key);
+        if let Some(old) = self.box_from.remove(key).map(|k| box_id(&k)) {
+            use egui::text_edit::TextEditState;
+            let had = ui.memory(|m| m.has_focus(old));
+            if let Some(st) = TextEditState::load(ui.ctx(), old).filter(|_| had || TextEditState::load(ui.ctx(), te_id).is_none()) { st.store(ui.ctx(), te_id); }
+            ui.data_mut(|d| d.remove::<TextEditState>(old));
+            if had { ui.memory_mut(|m| m.request_focus(te_id)); }
+        }
         let focused = ui.memory(|m| m.has_focus(te_id));
         // Images: pasted while typing here, or dropped anywhere on the window while this composer is showing.
         let (pasted, dropped, hovering) = ui.input(|i| (
@@ -19,14 +28,14 @@ impl Ui {
         let mine = ui.input(|i| i.pointer.hover_pos()).map_or(self.cur_pane == self.panes.last, |p| self.pane_rect.contains(p));
         let (dropped, hovering) = if mine { (dropped, hovering) } else { (vec![], false) };
         for img in pasted {
-            let (tx, k, busy) = (self.att_tx.clone(), key.to_string(), self.att_busy.clone());
+            let (tx, k, busy) = (self.att_tx.clone(), self.box_key(key), self.att_busy.clone());
             busy.fetch_add(1, SeqCst);
             std::thread::spawn(move || { let _ = tx.send((k, crate::attach::from_color_image(&img, "Pasted image"))); busy.fetch_sub(1, SeqCst); });
         }
         if !dropped.is_empty() { self.load_files(key, dropped); }
-        while let Ok((k, files)) = self.pick_rx.try_recv() { self.load_files(&k, files); }
+        while let Ok((k, files)) = self.pick_rx.try_recv() { let k = self.box_now(k); self.load_files(&k, files); }
         while let Ok((k, r)) = self.att_rx.try_recv() {
-            match r { Ok(img) => self.attach.entry(k).or_default().push(img), Err(e) => self.b.toast(e, true) }
+            match r { Ok(img) => { let k = self.box_now(k); self.attach.entry(k).or_default().push(img); } Err(e) => self.b.toast(e, true) }
         }
         if self.att_busy.load(SeqCst) > 0 { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
         if self.demo.as_deref() == Some("attach") && !self.attach.contains_key(key) {
@@ -102,7 +111,7 @@ impl Ui {
         if stop && key != "new" { self.b.chat_interrupt(key); }
         if let Some(folder) = pick {
             // Off the UI thread: the dialog is modal. The picks come back through `pick_rx` (images are decoded from there).
-            let (tx, k, ctx) = (self.pick_tx.clone(), key.to_string(), ui.ctx().clone());
+            let (tx, k, ctx) = (self.pick_tx.clone(), self.box_key(key), ui.ctx().clone());
             std::thread::spawn(move || {
                 let d = rfd::FileDialog::new();
                 let files = if folder { d.set_title("Attach folders").pick_folders() } else { d.set_title("Attach files").pick_files() }.unwrap_or_default();
@@ -113,13 +122,16 @@ impl Ui {
         let has_images = self.attach.get(key).is_some_and(|a| !a.is_empty()) || self.att_paths.get(key).is_some_and(|a| !a.is_empty());
         if send && self.att_busy.load(SeqCst) > 0 { self.b.toast("Still loading an image, one moment", false); return false; }
         if send && text.is_empty() && !has_images { return false; }
-        if send { if let Some(t) = self.drafts.get_mut(key) { *t = t.trim_end_matches('\n').to_string(); } }
+        if send { self.note_send(key); if let Some(t) = self.drafts.get_mut(key) { *t = t.trim_end_matches('\n').to_string(); } }
         send
     }
 
+    /// Before a send from the box `key`: where it goes back to if it fails (`poll`).
+    pub(super) fn note_send(&mut self, key: &str) { self.sent_at.insert(key.into(), self.renames.len()); }
+
     /// Folder dialog off the UI thread (it's modal); the picks come back through `dir_rx` in `poll`.
     pub(super) fn pick_folders(&self, ctx: &egui::Context, target: Option<String>) {
-        let (tx, ctx) = (self.dir_tx.clone(), ctx.clone());
+        let (tx, ctx, target) = (self.dir_tx.clone(), ctx.clone(), target.map(|t| self.box_key(&t)));
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new().set_title("Folders Claude can also use in this chat").pick_folders().unwrap_or_default();
             let picked: Vec<String> = picked.iter().map(|p| p.to_string_lossy().to_string()).collect();
@@ -136,7 +148,7 @@ impl Ui {
                 if !list.iter().any(|(p, _)| p == &f) { list.push((f, dir)); }
                 continue;
             }
-            let (tx, k, busy) = (self.att_tx.clone(), key.to_string(), self.att_busy.clone());
+            let (tx, k, busy) = (self.att_tx.clone(), self.box_key(key), self.att_busy.clone());
             busy.fetch_add(1, SeqCst);
             std::thread::spawn(move || { let _ = tx.send((k, crate::attach::from_file(&f))); busy.fetch_sub(1, SeqCst); });
         }
@@ -250,8 +262,11 @@ impl Ui {
     }
 
     /// Send Claude the message of a push popup.
-    pub(super) fn send_push(&mut self, id: &str, cwd: &str, text: &str) { self.b.chat_send(Some(id), text, vec![], Some(cwd), None, None, vec![], id); }
+    pub(super) fn send_push(&mut self, id: &str, cwd: &str, text: &str) { self.note_send(id); self.b.chat_send(Some(id), text, vec![], Some(cwd), None, None, vec![], id); }
 }
+
+/// The message box's widget. Stable: focus survives cards appearing above; undo stays per session.
+fn box_id(key: &str) -> egui::Id { egui::Id::unique(("composer", key)) }
 
 /// Nothing to merge into main from here: `cur` is main itself, or no branch is checked out.
 fn on_main(cur: &str) -> bool { cur == "main" || cur == "master" || cur.starts_with("detached") }

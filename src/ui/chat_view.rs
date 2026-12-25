@@ -154,7 +154,7 @@ impl Ui {
                     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if button(ui, "Compact", Btn::Ghost, false).on_hover_text("Send /compact: Claude sums up the conversation so far and carries on from the summary").clicked() {
-                            self.b.chat_send(Some(id), "/compact", vec![], s.as_ref().map(|s| s.cwd.as_str()), None, None, vec![], id);
+                            self.note_send(id); self.b.chat_send(Some(id), "/compact", vec![], s.as_ref().map(|s| s.cwd.as_str()), None, None, vec![], id);
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(egui::Label::new(RichText::new(format!("{} of context: every message re-reads it. A new chat, or Compact, makes each next one cheaper.", tok_short(c.context))).size(11.5).color(DIM)).wrap());
