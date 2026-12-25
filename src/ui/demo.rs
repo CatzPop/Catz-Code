@@ -100,7 +100,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     if full {
         let until = now_ms() + 47.0 * 60e3;
         snap.board_auto.on.insert(p.clone());
-        if which == "board-trust" { snap.board_auto.trust_waits.insert(p.clone()); }
+        if which == "board-trust" { snap.board_auto.trust_waits.insert(p.clone(), [(1010, None), (1011, Some(r"Git is off here: C:\demo\.worktrees\board-1011\got\.git leads to another PC or a device (\\files\share), and git would sign in there with your Windows account. If you don't know that file, delete the folder it came with".into()))].into()); }
         if memory { snap.board_auto.low_mem = Some(crate::board::LowMem { free: 5 << 29, limit: 64 << 30 }); }
         else { snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) }); }
         snap.board_auto.held.insert(p.clone(), vec![1007]);

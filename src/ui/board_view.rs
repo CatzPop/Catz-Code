@@ -343,8 +343,8 @@ impl Ui {
                 }
             });
         }
-        // The user's turn: the Git pane has the one button that says yes.
-        if auto.trust_waits.contains(&p.path) {
+        // The user's turn: the Git pane has the one button that says yes. (None shows a step's worktree: there the file itself is named.)
+        for why in auto.trust_waits.get(&p.path).into_iter().flat_map(|w| w.values()).collect::<std::collections::BTreeSet<_>>() {
             ui.add_space(6.0);
             let mut open = false;
             notice(ui, YOU, |ui| {
@@ -352,8 +352,8 @@ impl Ui {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                     ui.label(RichText::new("Checks wait for you").font(semibold(12.5)).color(YOU));
-                    ui.label(RichText::new(TRUST_WAIT).size(12.5).color(TEXT));
-                    open = button(ui, "Open Git", Btn::Normal, true).on_hover_text("A check is a command from this folder's BOARD.md. It runs once git is on again: the Git pane says what keeps it off, and what to do.").clicked();
+                    ui.label(RichText::new(why.as_deref().unwrap_or(TRUST_WAIT)).size(12.5).color(TEXT));
+                    if why.is_none() { open = button(ui, "Open Git", Btn::Normal, true).on_hover_text("A check is a command from this folder's BOARD.md. It runs once git is on again: the Git pane says what keeps it off, and what to do.").clicked(); }
                 });
             });
             if open { self.select(Sel::Git(p.path.clone())); }
@@ -760,7 +760,7 @@ impl Ui {
                         if !g.command.is_empty() { ui.label(RichText::new(&g.command).size(12.0).color(DIM2).monospace()); }
                     });
                     if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(col)); }
-                    if g.phase == P::Queued && snap.board_auto.trust_waits.contains(&p.path) { ui.label(RichText::new(TRUST_WAIT).size(12.0).color(YOU)); }
+                    if let (P::Queued, Some(why)) = (&g.phase, snap.board_auto.trust_waits.get(&p.path).and_then(|w| w.get(&st.id))) { ui.label(RichText::new(why.as_deref().unwrap_or(TRUST_WAIT)).size(12.0).color(YOU)); }
                     if let (P::Queued, Some(low)) = (&g.phase, snap.board_auto.low_mem) { ui.label(RichText::new(format!("Waits for memory: Windows has {} left", low.words())).size(12.0).color(DIM)); }
                     if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms(), &sref)).size(12.0).color(if r.overdue { YOU } else { *DIM })); }
                     else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r, &sref)).size(12.0).color(DIM)); }

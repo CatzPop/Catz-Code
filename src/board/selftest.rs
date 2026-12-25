@@ -712,7 +712,7 @@ Files: `ui.rs` if needed
         // ...and while memory is low: every check waits, then one after the other
         for (what, b) in [("each step its own check", &plain), ("`Checks: shared`", &sh)] {
             let (mut m, r, begun) = { let mut m = AutoMem::default(); m.low_mem = true; both_finish(m, b, now) };
-            check(&format!("low memory, {what}: finished steps wait their turn"), r.is_none() && begun.is_empty() && m.solo_waits() && [1, 2].iter().all(|id| ph(&m, *id) == Some(P::Queued)));
+            check(&format!("low memory, {what}: finished steps wait their turn"), r.is_none() && begun.is_empty() && m.solo_waits(1) && [1, 2].iter().all(|id| ph(&m, *id) == Some(P::Queued)));
             m.low_mem = false;
             let both = st(&[(1, C::Finished), (2, C::Finished)]);
             let (r, begun) = tick(&mut m, b, &both, tf);

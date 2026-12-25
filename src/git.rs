@@ -37,15 +37,18 @@ pub struct Status {
     /// With `ask`: it isn't about trust of the folder, `far` stopped git.
     pub far: Option<Far>,
 }
+const PANE_SAYS: &str = "; this folder's Git pane says more";
 /// Why no git runs in a folder the user trusts (`far`). Only `why` is set: it couldn't be told just now (git was too slow, or didn't start).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Far { /** the file or link that leads away */ pub file: String, /** where to; "" = the file can't be read */ pub to: String, /** the repo it belongs to: a yes to that one lets git run (`trust::granted`). "" = no yes helps */ pub repo: String, /** all of it in words, for errors */ pub why: String }
 impl Far {
+    /// `why` for a folder that no Git pane shows (a step's worktree).
+    pub fn alone(&self) -> &str { self.why.strip_suffix(PANE_SAYS).unwrap_or(&self.why) }
     fn new(file: &Path, to: String, repo: Option<&Path>) -> Far {
         let slash = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.into()).to_string_lossy().replace('/', "\\"); // (`b/c/../next` is `b/next`)
         let file = slash(file);
         let what = if to.is_empty() { format!("{file} can't be read, and it could send git to another PC") } else { format!("{file} leads to another PC or a device ({to}), and git would sign in there with your Windows account") };
-        Far { why: format!("Git is off here: {what}. If you don't know that file, delete the folder it came with; this folder's Git pane says more"), file, to, repo: repo.map(slash).unwrap_or_default() }
+        Far { why: format!("Git is off here: {what}. If you don't know that file, delete the folder it came with{PANE_SAYS}"), file, to, repo: repo.map(slash).unwrap_or_default() }
     }
 }
 /// A repo inside the repo that waits for the user's yes: its name in there, its folder, and the config file with the settings git would go by ("" = not found).
@@ -217,8 +220,9 @@ fn root_git_takes(dir: &Path, root: PathBuf) -> Result<Top, String> {
 /// The folder git works in, its git dir, and that one again when a git started in `root` has to be told it.
 struct Top { root: PathBuf, own: Option<PathBuf>, named: Option<PathBuf> }
 /// `git_led` in `root`, with the git dir `named` when it has to be told.
-fn git_in(root: &Path, named: Option<&Path>) -> Git { told(git_led(root), root, named) }
-fn told(mut c: Git, root: &Path, named: Option<&Path>) -> Git { if let Some(g) = named { c.arg(format!("--git-dir={}", g.display())).arg(format!("--work-tree={}", root.display())); } c }
+fn git_in(root: &Path, named: Option<&Path>) -> Git { told(git_led(root), named) }
+/// (No `--work-tree`: the `core.worktree` in there says it. The flag would go on to the user's hooks as "the folder you are in", wrong for one that changes it.)
+fn told(mut c: Git, named: Option<&Path>) -> Git { if let Some(g) = named { c.arg(format!("--git-dir={}", g.display())); } c }
 /// (Also for the user's own submodules in there, which have a `.git` of their own.)
 fn links_in(dir: &Path) -> Result<Links, String> {
     let Some(root) = top_of(dir)? else { return Ok(Links::default()) };
@@ -715,7 +719,7 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
     else {
         // `add -u` would look in every repo inside this one: the changed files by name.
         let names: String = changes_now(dir)?.iter().filter(|c| !matches!(c.y, '.' | '?')).flat_map(|c| [Some(&c.path), c.from.as_ref().filter(|_| c.y == 'R')]).flatten().map(|p| format!("{p}\0")).collect();
-        let mut a = told(git_led_loud(&l.root), &l.root, l.named.as_deref()); a.args(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]);
+        let mut a = told(git_led_loud(&l.root), l.named.as_deref()); a.args(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]);
         run_in(a, Some(names), 60)?;
     }
     // (One that is gone by now is skipped.)
@@ -857,7 +861,7 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
         gone.extend(old);
     }
     if gone.is_empty() && there.is_empty() && staged.is_empty() { return Err("None of the ticked files has changes any more".into()); }
-    let step = |index: &OwnIndex, args: &[&str], stdin: Option<String>, secs: u64| { let mut c = told(git_led_loud(&top), &top, gd.as_deref()); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, stdin, secs) };
+    let step = |index: &OwnIndex, args: &[&str], stdin: Option<String>, secs: u64| { let mut c = told(git_led_loud(&top), gd.as_deref()); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, stdin, secs) };
     let list = |names: &[&str]| Some(names.iter().map(|n| format!("{n}\0")).collect::<String>());
     const RESET: [&str; 4] = ["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"];
     let stage = |index: &OwnIndex| -> Result<(), String> {
@@ -1712,6 +1716,10 @@ mod tests {
         commit_paths(&slash(&q), "some", &["f".into(), "h".into()], &["g".into()]).unwrap();
         let o = Command::new("git").arg("-C").arg(&q).args(["show", "--name-only", "--format=%s", "HEAD"]).output().unwrap(); assert_eq!(String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>(), ["some", "f", "h"]);
         let left = st(&slash(&q)); assert!(left.files == ["g"] && left.added == 1 && !base.join("up/.git/index").exists(), "{left:?}");
+        // A hook that works in a folder further in: its git finds the same root.
+        put(&q, ".git/hooks/pre-commit", "#!/bin/sh\nmkdir -p web && cd web && echo made > gen && git add gen\n"); put(&other, "f", "7\n");
+        commit_paths(&slash(&q), "hook", &["f".into()], &["g".into()]).unwrap(); std::fs::remove_file(q.join(".git/hooks/pre-commit")).unwrap();
+        let o = Command::new("git").arg("-C").arg(&q).args(["show", "--name-only", "--format=%s", "HEAD"]).output().unwrap(); assert_eq!(String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>(), ["hook", "f", "web/gen"]);
         fine("removed");
         // Git gave no answer: that isn't a yes, and no file is named.
         let s = nested("got"); by_hand(&s, &["config", "include.path", "more"]); PROGRAM.set(Some("no-such-git".into())); let f = far(&dir); PROGRAM.set(None); assert!(f.is_err_and(|f| f.file.is_empty() && f.why == NO_ANSWER)); gone("got");

@@ -152,11 +152,12 @@ pub(super) fn step_dir(project: &str, step: &crate::board::Step) -> Result<Strin
 /// Where step `id`'s check runs and its fixes go: the worktree of a `Worktree: yes` step that has one, else the project folder.
 /// `board` = what `step_board` says.
 pub(super) fn step_run_dir(project: &str, board: &Result<Option<crate::board::Board>, String>, id: u32) -> String {
-    let wt = crate::worktree::dir(std::path::Path::new(project), id);
     // (No telling: a worktree that is there was made for the step.)
     let own = match board { Ok(b) => b.as_ref().and_then(|b| b.step(id)).is_some_and(|s| s.worktree), Err(_) => true };
-    if own && wt.is_dir() { wt.to_string_lossy().into_owned() } else { project.to_string() }
+    if own { own_run_dir(project, id) } else { None }.unwrap_or_else(|| project.to_string())
 }
+/// The worktree of step `id`, when it is there.
+fn own_run_dir(project: &str, id: u32) -> Option<String> { let wt = crate::worktree::dir(std::path::Path::new(project), id); wt.is_dir().then(|| wt.to_string_lossy().into_owned()) }
 
 /// A listed chat is on the step: it works, waits for the user, or waits for the usage limit to reset.
 pub(super) fn chat_on_it(t: &crate::board::Task) -> bool {
@@ -588,7 +589,12 @@ impl Backend {
         // The projects whose checks wait for the user's yes to the folder (it looks at the disk, so before the lock).
         let asks: HashSet<&String> = boards.keys().filter(|p| crate::trust::asks(std::path::Path::new(p))).collect();
         // And those where a file leads to another PC: a git in the check would go there.
-        let (far, unlooked) = self.git_far(&boards.keys().filter(|p| !asks.contains(p)).collect::<Vec<_>>());
+        // Each check waits for the folder it runs in (`step_run_dir`). A worktree is looked at while its step is under way; a check asked for after that waits for a new look.
+        let own: HashMap<&String, HashMap<u32, String>> = boards.iter().filter(|(p, _)| !asks.contains(p)).map(|(p, b)| (p, b.steps.iter().filter(|s| s.worktree).filter_map(|s| Some((s.id, own_run_dir(p, s.id)?))).collect())).collect();
+        let pending: HashSet<(String, u32)> = self.board_mem.lock().unwrap().iter().flat_map(|(p, m)| m.gates.iter().filter(|(_, g)| g.phase.pending()).map(move |(id, _)| (p.clone(), *id))).collect();
+        let mut dirs: HashSet<String> = own.keys().map(|p| p.to_string()).collect();
+        for (p, o) in &own { dirs.extend(o.iter().filter(|(id, _)| pending.contains(&(p.to_string(), **id)) || boards[*p].step(**id).is_some_and(|s| s.status == crate::board::Status::Working)).map(|(_, d)| d.clone())); }
+        let looked = self.git_far(&dirs);
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k) || unread.contains(k));
         let (mut gates_changed, mut queue_changed) = (false, false);
@@ -604,8 +610,12 @@ impl Backend {
             m.siblings_busy = sessions.iter().any(|s| s.live && s.level == Level::Busy && same_path(&s.cwd, path));
             m.after_crash = crate::autostart::after_crash();
             m.low_mem = low.is_some();
-            m.untrusted = asks.contains(path) || far.contains(path);
-            m.unlooked = unlooked.contains(path);
+            m.untrusted = asks.contains(path);
+            (m.far, m.unlooked) = Default::default();
+            if !m.untrusted { for s in &b.steps {
+                let at = own.get(path).and_then(|o| o.get(&s.id));
+                match looked.get(at.unwrap_or(path)) { None => { m.unlooked.insert(s.id); } Some(Some(why)) => { m.far.insert(s.id, at.map(|_| why.clone())); } Some(None) => {} }
+            } }
             m.stop_reset = limits_stop_reset(limits);
             let queue_before = m.saved_queue();
             let look_before = m.saved_look();
@@ -686,7 +696,8 @@ impl Backend {
                 // Checks that waited for memory or for git to be on in the folder (or whose `Checks: shared` line was taken out): one after the other.
                 gate_work.push(GateWork::Check { project: path.clone(), id, command });
             }
-            if m.untrusted && m.gates.values().any(|g| g.phase == crate::board::CheckPhase::Queued) { view.trust_waits.insert(path.clone()); }
+            let waits = m.git_waits();
+            if !waits.is_empty() { view.trust_waits.insert(path.clone(), waits); }
             let usual = crate::gate::usual(&m.pass_secs);
             let steps = m.run_steps();
             if let Some(r) = m.run.as_mut().filter(|_| !steps.is_empty()) {
@@ -1371,7 +1382,7 @@ impl Backend {
                 // `Checks: shared`, or checks are held (`AutoMem::solo_waits`): it waits its turn like any other check.
                 let queued = command.as_ref().is_some_and(|c| !c.trim().is_empty()) && self.board_mem.lock().unwrap().get_mut(project).is_some_and(|m| {
                     // (Not on a step that is "to do": nothing waits for one, `drop_reset`.)
-                    let waits = board.shared_checks || (step.status != Status::Todo && m.solo_waits());
+                    let waits = board.shared_checks || (step.status != Status::Todo && m.solo_waits(id));
                     if waits { m.gate_requeue(id, now_ms()); }
                     waits
                 });
@@ -1396,12 +1407,15 @@ impl Backend {
             let Some(command) = board.check_for(id).map(String::from).or_else(|| (step.worktree || judge_on()).then(String::new)) else { b.toast(format!("Step {} has no check", step_name(&board, id)), false); return };
             // `Checks: shared`, or checks are held (`AutoMem::solo_waits`): the check waits its turn (a look at the board starts it).
             let shared = board.shared_checks && !command.trim().is_empty();
-            let untrusted = crate::trust::asks(std::path::Path::new(&project)) || gitops::git_far_now(&project);
+            let untrusted = crate::trust::asks(std::path::Path::new(&project));
+            let own = own_run_dir(&project, id).filter(|_| step.worktree);
+            let far = if untrusted { None } else { gitops::git_far_now(own.as_deref().unwrap_or(&project)) };
             let now_runs = {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
-                (m.untrusted, m.unlooked) = (untrusted, false); // (there may have been no look at this board yet)
-                if step.status == crate::board::Status::Todo && (shared || !command.trim().is_empty() && m.solo_waits()) {
+                m.untrusted = untrusted; m.unlooked.remove(&id); m.far.remove(&id); // (there may have been no look at this board yet)
+                if let Some(why) = far { m.far.insert(id, own.is_some().then_some(why)); }
+                if step.status == crate::board::Status::Todo && (shared || !command.trim().is_empty() && m.solo_waits(id)) {
                     drop(mem);
                     b.toast(format!("Step {} is to do: start it first, its check runs when its chat finishes", step_name(&board, id)), false);
                     return;
@@ -2346,17 +2360,17 @@ mod tests {
         *b.mem_ask.lock().unwrap() = |_| None;
         b.poke();
         until("they run when there is memory again", &|| [(&one, 2), (&one, 4), (&two, 2)].iter().all(|(p, id)| paused(p, *id, "nobody to send the fix to")));
-        assert!(b.snapshot.read().unwrap().board_auto.low_mem.is_none() && !b.board_mem.lock().unwrap()[&one].solo_waits());
+        assert!(b.snapshot.read().unwrap().board_auto.low_mem.is_none() && !b.board_mem.lock().unwrap()[&one].solo_waits(1));
 
         // A project listed since then, which nobody trusts yet: its checks wait and the board says so, asked for by hand too. They run after the click.
         let (new, far) = (project("new", "# Board: t\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n"), project("far", "# Board: t\nChecks: shared\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n"));
         let mut all = load_projects(); all.extend([&new, &far].map(|p| Project { name: "x".into(), path: p.clone() })); save_projects(&all).unwrap();
         let ran = |p: &str| std::path::Path::new(p).join("ran.txt").exists();
         for p in [&new, &far] { b.board_check_rerun(p, 1); }
-        until("the board says why they wait", &|| { b.poke(); let s = b.snapshot.read().unwrap(); [&new, &far].iter().all(|p| s.board_auto.trust_waits.contains(*p) && s.board_auto.checks.get(*p).is_some_and(|c| c[&1].phase == P::Queued)) });
+        until("the board says why they wait", &|| { b.poke(); let s = b.snapshot.read().unwrap(); [&new, &far].iter().all(|p| s.board_auto.trust_waits.contains_key(*p) && s.board_auto.checks.get(*p).is_some_and(|c| c[&1].phase == P::Queued)) });
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(4) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
-        assert!(!ran(&new) && !ran(&far) && !b.snapshot.read().unwrap().board_auto.trust_waits.contains(&one));
+        assert!(!ran(&new) && !ran(&far) && !b.snapshot.read().unwrap().board_auto.trust_waits.contains_key(&one));
         for p in [&new, &far] { b.trust_folder(p, p); }
         until("they run after the click", &|| [&new, &far].iter().all(|p| ran(p) && ticked(p, 1)));
         until("nothing waits any more", &|| b.snapshot.read().unwrap().board_auto.trust_waits.is_empty());
@@ -2372,13 +2386,29 @@ mod tests {
         for c in &common { fs::remove_file(c).unwrap(); }
         assert!(kept == Some(known) && none.ask && none.far.is_some_and(|f| f.file.is_empty() && !f.why.is_empty()));
         for p in [&new, &far] { fs::write(std::path::Path::new(p).join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap(); }
+        // Steps in worktrees wait for their own folder only: step 1's has such a file and step 2's hasn't, whatever is in the project's (step 3).
+        let tree = project("tree", "# Board: t\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nCheck: echo ran> ..\\ran1.txt\nFiles: a.txt\n\n## [~] 2. b\nWorktree: yes\nCheck: echo ran> ..\\ran2.txt\nFiles: b.txt\n\n## [~] 3. c\nCheck: echo ran> .worktrees\\ran3.txt\nFiles: c.txt\n");
+        crate::trust::grant(&tree).unwrap();
+        let tp = std::path::Path::new(&tree); let trees = [1, 2].map(|id| crate::worktree::create(tp, id).unwrap());
+        for d in [tp, &trees[0]] { fs::create_dir(d.join("got")).unwrap(); fs::write(d.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap(); }
+        let mut all = load_projects(); all.push(Project { name: "tree".into(), path: tree.clone() }); save_projects(&all).unwrap();
+        let tree_ran = || [1, 2, 3].map(|n| tp.join(format!(".worktrees/ran{n}.txt")).exists());
         crate::git::look_again();
         let st = b.git_status_of(&new).unwrap(); assert!(st.ask && !st.branch.is_empty() && st.files.is_empty() && st.far.is_some_and(|f| f.file.ends_with("got\\.git") && f.repo.ends_with("got")));
         for p in [&new, &far] { b.board_check_rerun(p, 1); }
-        until("the board says that they wait", &|| { b.poke(); let s = b.snapshot.read().unwrap(); [&new, &far].iter().all(|p| s.board_auto.trust_waits.contains(*p) && s.board_auto.checks.get(*p).is_some_and(|c| c[&1].phase == P::Queued)) });
+        for id in [1, 3, 2] { b.board_check_rerun(&tree, id); }
+        until("the board says that they wait", &|| { b.poke(); let s = b.snapshot.read().unwrap(); [&new, &far].iter().all(|p| s.board_auto.trust_waits.contains_key(*p) && s.board_auto.checks.get(*p).is_some_and(|c| c[&1].phase == P::Queued)) });
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
-        assert!(!ran(&new) && !ran(&far) && !b.snapshot.read().unwrap().board_auto.trust_waits.contains(&one));
-        for p in [&new, &far] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
+        assert!(!ran(&new) && !ran(&far) && !b.snapshot.read().unwrap().board_auto.trust_waits.contains_key(&one));
+        assert_eq!(tree_ran(), [false, true, false], "each by the folder it runs in");
+        { let s = b.snapshot.read().unwrap(); let w = &s.board_auto.trust_waits[&tree]; assert!(w.len() == 2 && w[&3].is_none() && w[&1].as_ref().is_some_and(|w| w.contains(r"board-1\got\.git leads to another PC") && !w.contains("Git pane")), "{w:?}"); }
+        // A worktree whose own `.git` leads somewhere else by now is no worktree of the project's repo.
+        let (was, own) = (fs::read(trees[0].join(".git")).unwrap(), trees[0].to_string_lossy().into_owned());
+        fs::remove_dir_all(trees[0].join("got")).unwrap(); fs::write(trees[0].join(".git"), "gitdir: //./C:/nowhere\n").unwrap();
+        assert!(gitops::git_far_now(&own).is_some_and(|w| w.contains("its .git file"))); fs::write(trees[0].join(".git"), was).unwrap();
+        until("the worktree's goes when its own file is gone", &|| { b.poke(); tree_ran()[0] }); assert!(!tree_ran()[2]);
+        for p in [&new, &far, &tree] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
+        until("the project's too", &|| { b.poke(); tree_ran()[2] });
         until("they run when the file is gone", &|| { b.poke(); [&new, &far].iter().all(|p| ran(p)) && b.snapshot.read().unwrap().board_auto.trust_waits.is_empty() });
 
         // The trust card of a project listed through a junction: of the repo it leads to, and with its place in it.

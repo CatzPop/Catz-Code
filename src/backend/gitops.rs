@@ -37,8 +37,8 @@ static WATCHED: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> = std::sync
 /** The branch menu's branches per project (status sig, read time) and the merge card's previews ((project, from, into) -> sig, preview or error). */
 static BRANCHES: std::sync::LazyLock<Mutex<HashMap<String, Slot<(u64, Instant, Arc<Vec<git::Branch>>)>>>> = std::sync::LazyLock::new(Default::default);
 static PREVIEWS: std::sync::LazyLock<Mutex<HashMap<(String, String, String), Slot<(u64, Instant, Arc<Result<git::MergePreview, String>>)>>>> = std::sync::LazyLock::new(Default::default);
-/// Does a file in a board's folder keep git off (`git::far`)? The last answer per folder and when, and the folders a thread is at (`git_far`).
-static FAR: std::sync::LazyLock<Mutex<(HashSet<String>, HashMap<String, (bool, Instant)>)>> = std::sync::LazyLock::new(Default::default);
+/// Does something keep git off in a folder where a board's checks run (`git_far_now`)? The last answer per folder (Some = why) and when, and the folders a thread is at (`git_far`).
+static FAR: std::sync::LazyLock<Mutex<(HashSet<String>, HashMap<String, (Option<String>, Instant)>)>> = std::sync::LazyLock::new(Default::default);
 /// How old such an answer may be before the folder is looked at again.
 const FAR_EVERY: Duration = Duration::from_secs(5);
 const WATCH_EVERY: Duration = Duration::from_secs(3);
@@ -105,20 +105,21 @@ impl Backend {
         s
     }
 
-    /// The boards' folders (those the user trusts) where a file keeps git off, and those nobody has looked at yet. By the last look: the look itself walks
-    /// folders and runs git, so a thread does that, one for each folder (a slow disk holds up its own board only), and wakes the state thread when it changes something.
-    pub(super) fn git_far<'a>(&self, boards: &[&'a String]) -> (HashSet<&'a String>, HashSet<&'a String>) {
+    /// What keeps git off in each of these folders, where boards' checks run (None = nothing); one that nobody has looked at yet isn't in it. By the last look: the look itself walks
+    /// folders and runs git, so a thread does that, one for each folder (a slow disk holds up its own checks only), and wakes the state thread when it changes something.
+    pub(super) fn git_far(&self, dirs: &HashSet<String>) -> HashMap<String, Option<String>> {
         let mut g = FAR.lock().unwrap();
-        let due: Vec<String> = boards.iter().filter(|p| !g.0.contains(**p) && g.1.get(**p).is_none_or(|a| a.1.elapsed() >= FAR_EVERY)).map(|p| p.to_string()).collect();
-        let far = boards.iter().filter(|p| g.1.get(**p).is_some_and(|a| a.0)).copied().collect();
-        let unlooked = boards.iter().filter(|p| !g.1.contains_key(**p)).copied().collect();
+        // (An answer nobody kept up to date, on the worktree of a step that was through, says nothing when that step is checked again.)
+        g.1.retain(|p, a| dirs.contains(p) || a.1.elapsed() < FAR_EVERY);
+        let due: Vec<String> = dirs.iter().filter(|p| !g.0.contains(*p) && g.1.get(*p).is_none_or(|a| a.1.elapsed() >= FAR_EVERY)).cloned().collect();
+        let known = dirs.iter().filter_map(|p| Some((p.clone(), g.1.get(p)?.0.clone()))).collect();
         struct Over(String); impl Drop for Over { fn drop(&mut self) { FAR.lock().unwrap_or_else(|e| e.into_inner()).0.remove(&self.0); } }
         for p in due {
             g.0.insert(p.clone());
-            let (me, was) = (self.arc(), g.1.get(&p).map(|a| a.0));
+            let (me, was) = (self.arc(), g.1.get(&p).map(|a| a.0.clone()));
             std::thread::spawn(move || { let p = Over(p); if was != Some(git_far_now(&p.0)) { me.poke(); } });
         }
-        (far, unlooked)
+        known
     }
 
     /// Refresh every project's git state, then fetch the repos whose remote hasn't been looked at for a while. Own thread: runs git.
@@ -153,7 +154,7 @@ impl Backend {
     pub fn trust_folder(&self, project: &str, folder: &str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let (me, p, f) = (self.arc(), project.to_string(), folder.to_string());
-        std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { git::look_again(); FAR.lock().unwrap().1.remove(&p); me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
+        std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { git::look_again(); FAR.lock().unwrap().1.retain(|d, _| !std::path::Path::new(d).starts_with(&p)); me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
     }
 
     /// What is running on this project's repo right now ("Pushing…"), for the Git pane; see `busy_say`.
@@ -352,14 +353,17 @@ impl Backend {
     }
 }
 
-/// Look now whether a file in `project` keeps git off, and keep the answer for `Backend::git_far`. It waits for git: not on the state thread.
-pub(super) fn git_far_now(project: &str) -> bool {
-    let dir = std::path::Path::new(project);
-    // (No git before the user trusts the folder: that is the question then. One that couldn't be told holds nothing that wasn't held.)
-    let r = if crate::trust::check(dir).is_err() { Ok(()) } else { git::far(dir) };
+/// Look now whether something keeps git off in `folder`, a trusted project or the worktree of a step in one, and keep the answer for `Backend::git_far`:
+/// why, or None. It waits for git: not on the state thread.
+pub(super) fn git_far_now(folder: &str) -> Option<String> {
+    let dir = std::path::Path::new(folder);
+    // (The `.git` file of a worktree can be another one by now, and that one nobody trusts.)
+    let r = if crate::trust::check(dir).is_err() { Ok(crate::trust::asks(dir).then(|| format!("Git is off in {folder}: its .git file doesn't lead to this project's repo any more"))) }
+        else { match git::far(dir) { Ok(()) => Ok(None), Err(f) if f.file.is_empty() => Err(()), Err(f) => Ok(Some(f.alone().to_string())) } };
     let mut g = FAR.lock().unwrap();
-    let far = match r { Ok(()) => false, Err(f) if f.file.is_empty() => g.1.get(project).is_some_and(|a| a.0), Err(_) => true };
-    g.1.insert(project.to_string(), (far, Instant::now()));
+    // (One that couldn't be told holds nothing that wasn't held.)
+    let far = r.unwrap_or_else(|_| g.1.get(folder).and_then(|a| a.0.clone()));
+    g.1.insert(folder.to_string(), (far.clone(), Instant::now()));
     far
 }
 

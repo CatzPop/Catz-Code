@@ -181,12 +181,14 @@ pub struct AutoMem {
     pub siblings_busy: bool,
     /// Set by the backend before each look (`LowMem`): starts, continues and checks with a command wait until there is memory again.
     pub low_mem: bool,
-    /// Set by the backend before each look (`trust::asks`, `git::far`): the user hasn't said yet that they trust this project's folder, or a file in it leads
-    /// to another PC, which a git in a check would go to. So no check with a command
-    /// begins there (the command comes from its BOARD.md). Starts and reviews don't wait for that.
+    /// Set by the backend before each look (`trust::asks`): the user hasn't said yet that they trust this project's folder. So no check with a command
+    /// begins (the command comes from its BOARD.md). Starts and reviews don't wait for that.
     pub untrusted: bool,
-    /// Set by the backend before each look: nobody has looked yet for such a file (`Backend::git_far`). Checks wait for that moment, and nothing says so.
-    pub unlooked: bool,
+    /// Set by the backend before each look (`git::far`): the steps whose check would run in a folder (the project's, or the step's worktree) with a file that leads
+    /// to another PC, which a git in the check would go to. Those checks wait too. Why, for a worktree; None = the project's Git pane says it.
+    pub far: std::collections::HashMap<u32, Option<String>>,
+    /// Set by the backend before each look: the steps in whose folder nobody has looked yet for such a file (`Backend::git_far`). Their checks wait for that moment, and nothing says so.
+    pub unlooked: std::collections::HashSet<u32>,
     /// Set by the backend before each look: this run of the app was started after a crash. Only such a restart counts against `RESTART_TRIES`.
     pub after_crash: bool,
     /// Steps whose check a crash cut short and that wait in the queue while checks are held (memory only): their try counts once it begins (`check_began`).
@@ -470,7 +472,7 @@ pub enum CheckPhase {
     /// The check is running.
     Running,
     /// The check waits its turn. `Checks: shared`: one run at a time per project; the next run stands for every step waiting with its command.
-    /// Any other board: only while memory is low or the folder isn't trusted yet, and until the checks held for that are through (`AutoMem::next_solo`).
+    /// Any other board: only while memory is low or git is off in the folder it runs in, and until the checks held for that are through (`AutoMem::next_solo`).
     Queued,
     /// The check passed (or there is none) and the reviewer is reading how the chat ended.
     Reviewing,
@@ -621,23 +623,29 @@ impl AutoMem {
     }
     /// Step `id`'s check runs again as it is (the gate said so): back in the queue, whatever it was doing.
     pub fn gate_requeue(&mut self, id: u32, now: f64) { self.ran.remove(&id); if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Queued; g.at = now; } }
-    /// No check with a command begins now: memory is low, or git is off in the folder (`untrusted`) or may be.
-    fn checks_held(&self) -> bool { self.low_mem || self.untrusted || self.unlooked }
-    /// A board without `Checks: shared`: a check with a command has to wait its turn. While checks are held (`checks_held`), and after that until the checks
-    /// held for it are through: all at once they would fill it again.
-    pub fn solo_waits(&self) -> bool { self.checks_held() || self.gates.values().any(|g| g.phase == CheckPhase::Queued) }
+    /// Git is off in the folder where step `id`'s check runs (`untrusted`, `far`), or may be.
+    fn folder_off(&self, id: u32) -> bool { self.untrusted || self.far.contains_key(&id) || self.unlooked.contains(&id) }
+    /// Step `id`'s check doesn't begin now if it has a command: memory is low, or git is off in its folder.
+    fn check_held(&self, id: u32) -> bool { self.low_mem || self.folder_off(id) }
+    /// The steps whose check waits for the user to do something about their folder, and why (`far`).
+    pub fn git_waits(&self) -> std::collections::BTreeMap<u32, Option<String>> {
+        self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && (self.untrusted || self.far.contains_key(id))).map(|(id, _)| (*id, self.far.get(id).cloned().flatten())).collect()
+    }
+    /// A board without `Checks: shared`: step `id`'s check, one with a command, has to wait its turn. While it is held (`check_held`), and after that until the checks
+    /// held for memory are through: all at once they would fill it again. One that waits for its own folder holds up no other.
+    pub fn solo_waits(&self, id: u32) -> bool { self.check_held(id) || self.gates.iter().any(|(i, g)| g.phase == CheckPhase::Queued && !self.folder_off(*i)) }
     /// A board without `Checks: shared` (or a check with no command: a review, a merge): step `id`'s check is wanted. True = it begins now, false = it waits its turn (`next_solo`).
     pub fn solo_ask(&mut self, id: u32, ctx: &GateCtx, now: f64) -> bool {
-        let waits = !ctx.command.trim().is_empty() && self.solo_waits();
+        let waits = !ctx.command.trim().is_empty() && self.solo_waits(id);
         if waits { self.gate_queue(id, ctx, now); } else { self.gate_begin(id, ctx, now); }
         !waits
     }
     /// A board without `Checks: shared`: the waiting check that begins now, with the command the board has for it now: the one that has
-    /// waited longest, one at a time, and none while checks are held (`checks_held`). (Also what is left in the queue when that line is taken out.)
+    /// waited longest, one at a time, and none that is held (`check_held`). (Also what is left in the queue when that line is taken out.)
     /// Not for a step whose chat is at work again (it had time for that while the check waited): its turn comes when the chat is through.
     pub fn next_solo(&mut self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> Option<(u32, String)> {
-        if self.checks_held() || !b.errors.is_empty() || self.gates.values().any(|g| g.phase == CheckPhase::Running && !g.command.trim().is_empty()) { return None; }
-        let (id, _, command) = self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && !matches!(chats.get(id), Some(ChatState::Busy | ChatState::NeedsYou))).filter_map(|(id, g)| Some((*id, g.at, b.check_for(*id)?.to_string())))
+        if !b.errors.is_empty() || self.gates.values().any(|g| g.phase == CheckPhase::Running && !g.command.trim().is_empty()) { return None; }
+        let (id, _, command) = self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && !self.check_held(**id) && !matches!(chats.get(id), Some(ChatState::Busy | ChatState::NeedsYou))).filter_map(|(id, g)| Some((*id, g.at, b.check_for(*id)?.to_string())))
             .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))?;
         let g = self.gates.get_mut(&id)?;
         g.phase = CheckPhase::Running; g.command = command.clone(); g.at = now;
@@ -688,13 +696,13 @@ impl AutoMem {
         self.gate_queue(id, ctx, now);
     }
     /// `Checks: shared`: steps whose check a restart cut short go back in the queue (`has_check` = the step still has a check command),
-    /// once no fix is under way (one of them may have been waiting for it). While checks are held they only wait, so no try is used up yet. True = something changed.
+    /// once no fix is under way (one of them may have been waiting for it). While they are held they only wait, so no try is used up yet. True = something changed.
     pub fn requeue_restarted(&mut self, has_check: impl Fn(u32) -> bool, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> bool {
         if self.fix_under_way(None, chats, now) { return false; }
-        let (mut any, held) = (false, self.checks_held());
+        let (mut any, held) = (false, self.gates.keys().copied().filter(|id| self.check_held(*id)).collect::<std::collections::HashSet<_>>());
         for (id, g) in self.gates.iter_mut() {
             if matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && has_check(*id) && g.attempt.restarts < RESTART_TRIES {
-                if self.after_crash { if held { self.requeued.insert(*id); } else { g.attempt.restarts += 1; } }
+                if self.after_crash { if held.contains(id) { self.requeued.insert(*id); } else { g.attempt.restarts += 1; } }
                 g.phase = CheckPhase::Queued; g.at = now; any = true;
             }
         }
@@ -704,14 +712,14 @@ impl AutoMem {
     /// other waiting step with the same command in the same folder (a `Worktree: yes` step runs in its own, so alone). They become
     /// `Running`. Only steps waiting right now: a step that asks later waits for the run after this one.
     pub fn next_run(&mut self, b: &Board, limit_secs: u32, now: f64) -> Option<Run> { self.pick_run(b, limit_secs, now, true) }
-    /// `next_run`, none while checks are held (`checks_held`); `main` = a run in the project folder may start (false: only a worktree step's).
+    /// `next_run`, without the steps whose check is held (`check_held`); `main` = a run in the project folder may start (false: only a worktree step's).
     fn pick_run(&mut self, b: &Board, limit_secs: u32, now: f64, main: bool) -> Option<Run> {
         // (A board file that can't be trusted decides nothing, as in `gate_look`.)
-        if self.checks_held() || self.run.is_some() || !b.errors.is_empty() { return None; }
+        if self.low_mem || self.run.is_some() || !b.errors.is_empty() { return None; }
         // A step set back to "to do" has nothing to run; the rest run the board's command as it is now (one with no command left is the backend's to sort out).
         self.drop_reset(b);
         for (id, g) in self.gates.iter_mut().filter(|(_, g)| g.phase == CheckPhase::Queued) { if let Some(c) = b.check_for(*id) { g.command = c.to_string(); } }
-        let mut queued: Vec<(u32, f64)> = self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && b.check_for(**id).is_some() && b.step(**id).is_some_and(|s| main || s.worktree)).map(|(id, g)| (*id, g.at)).collect();
+        let mut queued: Vec<(u32, f64)> = self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && !self.check_held(**id) && b.check_for(**id).is_some() && b.step(**id).is_some_and(|s| main || s.worktree)).map(|(id, g)| (*id, g.at)).collect();
         queued.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         let head = queued.first()?.0;
         let command = self.gates[&head].command.clone();
@@ -850,8 +858,9 @@ impl AutoMem {
     ///   (One that has to wait first, `solo_waits`, uses up its try when it begins.)
     pub fn restarted_again(&mut self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, judge: bool, now: f64) -> Vec<GateAct> {
         if !b.errors.is_empty() { return vec![]; }
-        let (mut acts, waits, untrusted) = (vec![], self.solo_waits(), self.untrusted);
+        let mut acts = vec![];
         for s in b.steps.iter().filter(|s| s.status != Status::Todo && chats.get(&s.id) == Some(&ChatState::Finished) && !self.worked.contains(&s.id)) {
+            let (waits, untrusted) = (self.solo_waits(s.id), self.untrusted || self.far.contains_key(&s.id));
             let Some(g) = self.gates.get_mut(&s.id).filter(|g| matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && (s.status != Status::Done || now - g.at < RESTART_DONE_MS || untrusted && b.check_for(s.id).is_some())) else { continue };
             match b.check_for(s.id) {
                 Some(_) if b.shared_checks || g.attempt.restarts >= RESTART_TRIES => {}
@@ -2012,7 +2021,7 @@ mod shared_tests {
         m.gate_pause(1, STOPPED, 10.0);
         assert_eq!(m.next_solo(&b, &none, 11.0), Some((3, "npm test".into())));
         // None waits any more: as ever, each starts at once.
-        assert!(!m.solo_waits() && m.solo_ask(1, &ctx("cargo check"), 12.0) && m.solo_ask(2, &ctx("cargo check"), 12.0));
+        assert!(!m.solo_waits(1) && m.solo_ask(1, &ctx("cargo check"), 12.0) && m.solo_ask(2, &ctx("cargo check"), 12.0));
         // `Checks: shared`: no run while memory is low, then one as ever.
         let b = parse(BOARD);
         let mut m = AutoMem { low_mem: true, ..Default::default() };
@@ -2057,12 +2066,38 @@ mod shared_tests {
     #[test]
     fn checks_wait_for_the_first_look_at_the_folder() {
         let b = parse("# Board: t\nCheck: cargo test\n\n## [x] 1. one\nFiles: a.rs\n");
-        let mut m = AutoMem { unlooked: true, ..Default::default() };
+        let mut m = AutoMem { unlooked: [1].into(), ..Default::default() };
         assert!(!m.solo_ask(1, &ctx("cargo test"), 1.0) && m.next_solo(&b, &std::collections::HashMap::new(), 2.0).is_none());
-        m.unlooked = false;
+        m.unlooked.clear();
         assert_eq!(m.next_solo(&b, &std::collections::HashMap::new(), 3.0), Some((1, "cargo test".into())));
-        m.unlooked = true; m.gate_pause(1, RESTARTED, 0.0);
+        m.unlooked.insert(1); m.gate_pause(1, RESTARTED, 0.0);
         assert!(m.restarted_again(&b, &std::collections::HashMap::from([(1, ChatState::Finished)]), true, RESTART_DONE_MS * 3.0).is_empty());
+    }
+
+    /// A step in its own worktree waits for that folder, the others for the project's: neither holds up the other.
+    #[test]
+    fn a_check_waits_for_the_folder_it_runs_in() {
+        let none = std::collections::HashMap::new();
+        for head in ["", "Checks: shared\n"] {
+            let b = parse(&format!("# Board: t\n{head}Check: cargo test\n\n## [~] 1. one\nWorktree: yes\nFiles: a.rs\n\n## [~] 2. two\nWorktree: yes\nFiles: b.rs\n\n## [~] 3. three\nFiles: c.rs\n"));
+            // The next check that begins, and it is through.
+            let next = |m: &mut AutoMem, now: f64| {
+                let id = if b.shared_checks { let r = m.next_run(&b, 600, now)?; m.run_end(r.seq, None); assert_eq!(r.steps.len(), 1); r.steps[0].0 } else { m.next_solo(&b, &none, now)?.0 };
+                m.gates.remove(&id); Some(id)
+            };
+            let why = Some("x leads away".to_string());
+            for (far, goes, waits) in [(vec![(1, why.clone())], vec![2, 3], vec![1]), (vec![(3, None)], vec![1, 2], vec![3])] {
+                let mut m = AutoMem { far: far.iter().cloned().collect(), ..Default::default() };
+                for id in [1, 2, 3] { m.gate_queue(id, &ctx("cargo test"), id as f64); }
+                assert!(m.git_waits().into_iter().eq(far.clone()));
+                let got: Vec<u32> = std::iter::from_fn(|| next(&mut m, 9.0)).collect();
+                assert!(got == goes && waits.iter().all(|id| phase(&m, *id) == CheckPhase::Queued), "{got:?}");
+                // It stands there alone: a check asked for now in another folder begins at once.
+                if !b.shared_checks { assert!(!m.solo_waits(goes[0]) && m.solo_ask(goes[0], &ctx("cargo test"), 10.0) && !m.solo_ask(waits[0], &ctx("cargo test"), 10.0)); m.gates.remove(&goes[0]); }
+                m.far.clear(); assert!(m.git_waits().is_empty());
+                assert_eq!(next(&mut m, 11.0), Some(waits[0]));
+            }
+        }
     }
 
     #[test]
