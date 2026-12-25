@@ -21,7 +21,7 @@ pub enum Enc { Utf8, Utf8Bom, Utf16Le, Utf16Be, /** Windows-1252; the five bytes
 pub struct Disk { pub hash: u64, pub raw: String, pub enc: Enc }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Read { Text(Arc<Disk>), Gone, /** why it can't be shown */ No(String) }
+pub enum Read { Text(Arc<Disk>), Gone, /** why it can't be shown */ No(String), /** somebody holds it right now: the watch tries again */ Busy(String) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Saved { /** the new hash */ Done(u64), /** not written: the file isn't the one that was opened any more, this is what it holds */ Clash(Read), Failed(String) }
@@ -63,14 +63,16 @@ fn encode(raw: &str, enc: Enc) -> Result<Vec<u8>, String> {
     })
 }
 
-fn read_of(b: Vec<u8>) -> Read { match decode(&b) { Ok((raw, enc)) => Read::Text(Arc::new(Disk { hash: hash(&b), raw, enc })), Err(e) => Read::No(e) } }
-
-pub fn read(path: &Path) -> Read {
-    let md = match std::fs::metadata(path) { Ok(m) => m, Err(e) if e.kind() == ErrorKind::NotFound => return Read::Gone, Err(e) => return Read::No(format!("Can't be opened: {e}")) };
-    if md.is_dir() { return Read::No("This is a folder".into()); }
-    if md.len() > MAX_BYTES { return Read::No(format!("Too big to show here ({} MB)", md.len() >> 20)); }
-    match std::fs::read(path) { Ok(b) => read_of(b), Err(e) if e.kind() == ErrorKind::NotFound => Read::Gone, Err(e) => Read::No(format!("Can't be opened: {e}")) }
+fn read_of(b: &[u8]) -> Read { match decode(b) { Ok((raw, enc)) => Read::Text(Arc::new(Disk { hash: hash(b), raw, enc })), Err(e) => Read::No(e) } }
+/// The bytes, or what the file is instead.
+fn bytes(path: &Path) -> Result<Vec<u8>, Read> {
+    let no = |e: std::io::Error| if e.kind() == ErrorKind::NotFound { Read::Gone } else { Read::Busy(format!("Can't be opened: {e}")) };
+    let md = std::fs::metadata(path).map_err(no)?;
+    if md.is_dir() { return Err(Read::No("This is a folder".into())); }
+    if md.len() > MAX_BYTES { return Err(Read::No(format!("Too big to show here ({} MB)", md.len() >> 20))); }
+    std::fs::read(path).map_err(no)
 }
+pub fn read(path: &Path) -> Read { match bytes(path) { Ok(b) => read_of(&b), Err(r) => r } }
 
 fn wide(p: &Path) -> Vec<u16> { use std::os::windows::ffi::OsStrExt; p.as_os_str().encode_wide().chain(Some(0)).collect() }
 /// `new` takes the place of `old`, which keeps its rights and dates, and what `old` was goes to `aside`.
@@ -80,9 +82,11 @@ fn swap_in(old: &Path, new: &Path, aside: &Path) -> std::io::Result<()> {
     if ok != 0 { return Ok(()); }
     let e = std::io::Error::last_os_error();
     // (It can fail half way, with the old file moved aside already.)
-    if !old.exists() && aside.exists() { let _ = std::fs::rename(aside, old); }
+    if !old.exists() && aside.exists() && !again(|| std::fs::rename(aside, old).is_ok()) { return Err(std::io::Error::other(format!("{e}. What the file held is in {}", aside.display()))); }
     Err(e)
 }
+/// Try for half a second: a virus scanner or an indexer holds a new file for a moment.
+fn again(mut f: impl FnMut() -> bool) -> bool { (0..10).any(|i| { if i > 0 { std::thread::sleep(Duration::from_millis(50)); } f() }) }
 /// Give `new` the name `to`, which must be free.
 fn move_new(new: &Path, to: &Path) -> std::io::Result<()> {
     let (n, t) = (wide(new), wide(to));
@@ -90,32 +94,39 @@ fn move_new(new: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Write the text if the file still holds what was opened (`base`: its hash; None = there was no file).
-pub fn save(path: &Path, base: Option<u64>, raw: &str, enc: Enc) -> Saved { save_with(path, base, raw, enc, || ()) }
-/// `between` runs after the look at the file and before the write (tests).
-fn save_with(path: &Path, base: Option<u64>, raw: &str, enc: Enc, between: impl FnOnce()) -> Saved {
+pub fn save(path: &Path, base: Option<u64>, raw: &str, enc: Enc) -> Saved { save_with(path, base, raw, enc, |_| ()) }
+/// `before(n)` runs right before the n-th write to the file's name (tests).
+fn save_with(path: &Path, base: Option<u64>, raw: &str, enc: Enc, mut before: impl FnMut(u32)) -> Saved {
     let data = match encode(raw, enc) { Ok(d) => d, Err(e) => return Saved::Failed(e) };
-    // Through a link: the file it leads to is replaced, not the link.
-    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let now = match std::fs::read(path) { Ok(b) => Some(b), Err(e) if e.kind() == ErrorKind::NotFound => None, Err(e) => return Saved::Failed(e.to_string()) };
-    if now.as_deref().map(hash) != base { return Saved::Clash(now.map_or(Read::Gone, read_of)); }
-    let (tmp, aside) = (crate::util::tmp_for(path), crate::util::tmp_for(path));
-    let written = std::fs::File::create(&tmp).and_then(|mut f| { f.write_all(&data)?; f.sync_all() });
-    between();
-    let done = written.and_then(|_| if base.is_some() { swap_in(path, &tmp, &aside) } else { move_new(&tmp, path) });
-    if let Err(e) = done {
-        let _ = std::fs::remove_file(&tmp);
-        // Deleted, or made, since the look.
-        let here = path.exists();
-        return if here != base.is_some() { Saved::Clash(read(path)) } else { Saved::Failed(e.to_string()) };
+    // Through a link: the file it leads to is replaced, not the link. A file that isn't there: its folder's real path (Windows takes a long path only so).
+    let real = std::fs::canonicalize(path).ok().or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)));
+    let path = &real.unwrap_or_else(|| path.to_path_buf());
+    let now = match bytes(path) { Ok(b) => Some(b), Err(Read::Gone) => None, Err(Read::Busy(e)) => return Saved::Failed(e), Err(r) => return Saved::Clash(r) };
+    if now.as_deref().map(hash) != base { return Saved::Clash(now.map_or(Read::Gone, |b| read_of(&b))); }
+    let (mut new, mut aside) = (crate::util::tmp_for(path), crate::util::tmp_for(path));
+    let written = std::fs::File::create(&new).and_then(|mut f| { f.write_all(&data)?; f.sync_all() });
+    if written.is_ok() { before(1); }
+    if let Err(e) = written.and_then(|_| if base.is_some() { swap_in(path, &new, &aside) } else { move_new(&new, path) }) {
+        let _ = std::fs::remove_file(&new);
+        // Deleted, or made, since the look. (With the old file still aside `e` says where.)
+        return if path.exists() != base.is_some() && !aside.exists() { Saved::Clash(read(path)) } else { Saved::Failed(e.to_string()) };
     }
-    if base.is_some() {
-        // What was really replaced: somebody wrote between the look and the swap, so theirs goes back.
-        if let Ok(old) = std::fs::read(&aside) { if Some(hash(&old)) != base {
-            return match swap_in(path, &aside, &tmp) { Ok(()) => { let _ = std::fs::remove_file(&tmp); Saved::Clash(read_of(old)) } Err(e) => Saved::Failed(format!("the file changed while it was saved, and what it held is in {}: {e}", aside.display())) };
-        } }
-        let _ = std::fs::remove_file(&aside);
+    if base.is_none() { return Saved::Done(hash(&data)); }
+    // Look at what was really replaced. Somebody wrote between the look and the swap: theirs goes back, and what that replaces is looked at in turn, until
+    // it is what was put there last. Nothing is deleted unseen. (None = too big to be ours.)
+    let (mut expect, mut put) = (base, Some(hash(&data)));
+    for n in 2..12 {
+        let mut held = Err(Read::Gone);
+        again(|| { held = bytes(&aside); !matches!(held, Err(Read::Busy(_) | Read::Gone)) });
+        let held = match held { Ok(b) => Some(hash(&b)), Err(Read::No(_)) => None, Err(_) => break };
+        if held == expect { let _ = again(|| std::fs::remove_file(&aside).is_ok()); return if n == 2 { Saved::Done(hash(&data)) } else { Saved::Clash(read(path)) }; }
+        before(n);
+        // (`new`'s name is free since the last swap.)
+        if let Err(e) = swap_in(path, &aside, &new) { return if path.exists() { Saved::Failed(format!("the file changed while it was saved, and what it held is in {}: {e}", aside.display())) } else { let _ = move_new(&aside, path); Saved::Clash(read(path)) }; }
+        std::mem::swap(&mut new, &mut aside);
+        (expect, put) = (put, held);
     }
-    Saved::Done(hash(&data))
+    Saved::Failed(format!("others keep writing or holding the file. What it held before is in {}", aside.display()))
 }
 
 // ---------- the project's tree
@@ -207,42 +218,44 @@ fn stamp(p: &str) -> Option<(std::time::SystemTime, u64)> { let m = std::fs::met
 
 fn run(rx: Receiver<Ask>, got: Arc<Mutex<Vec<Got>>>, wake: Wake) {
     let put = |g: Got| { got.lock().unwrap().push(g); wake(); };
-    let mut seen: HashMap<String, Option<(std::time::SystemTime, u64)>> = HashMap::new();
-    let mut until = Instant::now();
+    // What each file was when it was read; None = it couldn't be yet.
+    let mut seen: HashMap<String, Option<Option<(std::time::SystemTime, u64)>>> = HashMap::new();
+    let (mut until, mut looked) = (Instant::now(), Instant::now());
     let listing: Arc<Mutex<std::collections::HashSet<String>>> = Default::default();
     loop {
         // With nothing to watch it sleeps until asked.
-        match if seen.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(LOOK) } {
+        match if seen.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(LOOK.saturating_sub(looked.elapsed())) } {
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => if Instant::now() > until { seen.clear(); continue; },
             Ok(Ask::Watch(v)) => {
                 until = Instant::now() + LEASE;
                 seen.retain(|p, _| v.contains(p));
-                for p in v { if !seen.contains_key(&p) { let s = stamp(&p); put(Got::Read(p.clone(), read(Path::new(&p)))); seen.insert(p, s); } }
-                continue;
+                for p in v { if !seen.contains_key(&p) { let (s, r) = (stamp(&p), read(Path::new(&p))); seen.insert(p.clone(), (!matches!(r, Read::Busy(_))).then_some(s)); put(Got::Read(p, r)); } }
             }
             Ok(Ask::Save { path, base, raw, enc }) => {
                 let r = if super::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { Saved::Failed("this copy of the app only reads".into()) } else { save(Path::new(&path), base, &raw, enc) };
                 put(Got::Saved(path, r));
-                continue;
             }
             // (Git can take seconds: a save never waits for it.)
             Ok(Ask::Tree(dir)) => {
                 if !listing.lock().unwrap().insert(dir.clone()) { continue; }
                 let (l, g, w) = (listing.clone(), got.clone(), wake.clone());
                 super::named("file-tree", move || { let t = tree(&dir); l.lock().unwrap().remove(&dir); g.lock().unwrap().push(Got::Tree(dir, Arc::new(t))); w(); });
-                continue;
             }
         }
+        // By the clock, not by the quiet between two asks: a UI that asks all the time would hold it off for good.
+        if looked.elapsed() < LOOK { continue; }
+        looked = Instant::now();
         for (p, was) in &mut seen {
             let s = stamp(p);
-            if s == *was { continue; }
+            if *was == Some(s) { continue; }
             // Somebody may be in the middle of writing it: only what holds still for a moment is read.
             std::thread::sleep(Duration::from_millis(40));
             if stamp(p) != s { continue; }
             let r = read(Path::new(p));
             if stamp(p) != s { continue; }
-            *was = s;
+            if matches!(r, Read::Busy(_)) { continue; } // (the text on screen stays, and the next look tries again)
+            *was = Some(s);
             put(Got::Read(p.clone(), r));
         }
     }
@@ -292,18 +305,36 @@ mod tests {
         assert!(matches!(save(&f, base, "mine", Enc::Utf8), Saved::Clash(Read::Text(d)) if d.raw == "claude")); has("claude");
         // Written between the look and the swap.
         let base = Some(open(&f).hash);
-        assert!(matches!(save_with(&f, base, "mine", Enc::Utf8, || std::fs::write(&f, "later").unwrap()), Saved::Clash(Read::Text(d)) if d.raw == "later")); has("later");
+        assert!(matches!(save_with(&f, base, "mine", Enc::Utf8, |_| std::fs::write(&f, "later").unwrap()), Saved::Clash(Read::Text(d)) if d.raw == "later")); has("later");
         let base = Some(open(&f).hash);
         assert!(matches!(save(&f, base, "mine", Enc::Utf8), Saved::Done(h) if h == hash(b"mine"))); has("mine");
+        // And once more while that is put back: the newest stays.
+        let base = Some(open(&f).hash);
+        assert!(matches!(save_with(&f, base, "x", Enc::Utf8, |n| if n < 4 { std::fs::write(&f, format!("v{n}")).unwrap() }), Saved::Clash(Read::Text(d)) if d.raw == "v3")); has("v3");
+        // Grown past what is shown.
+        let base = Some(open(&f).hash);
+        std::fs::File::create(&f).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        assert!(matches!(save(&f, base, "x", Enc::Utf8), Saved::Clash(Read::No(_)))); assert_eq!(std::fs::metadata(&f).unwrap().len(), MAX_BYTES + 1);
+        std::fs::write(&f, "v3").unwrap();
         // Deleted, before the save and in the middle of it.
         let base = Some(open(&f).hash);
-        assert_eq!(save_with(&f, base, "x", Enc::Utf8, || std::fs::remove_file(&f).unwrap()), Saved::Clash(Read::Gone));
+        assert_eq!(save_with(&f, base, "x", Enc::Utf8, |_| std::fs::remove_file(&f).unwrap()), Saved::Clash(Read::Gone));
         assert_eq!(save(&f, base, "x", Enc::Utf8), Saved::Clash(Read::Gone)); assert!(!f.exists());
         // A new file, and one somebody made meanwhile.
-        assert!(matches!(save_with(&f, None, "x", Enc::Utf8, || std::fs::write(&f, "theirs").unwrap()), Saved::Clash(Read::Text(_)))); has("theirs");
+        assert!(matches!(save_with(&f, None, "x", Enc::Utf8, |_| std::fs::write(&f, "theirs").unwrap()), Saved::Clash(Read::Text(_)))); has("theirs");
         std::fs::remove_file(&f).unwrap();
         assert!(matches!(save(&f, None, "new", Enc::Utf8), Saved::Done(_))); has("new");
         assert_eq!(names(&t.0), ["a.rs"], "no temp file stays");
+    }
+
+    #[test]
+    fn a_new_file_with_a_long_path_is_saved() {
+        let t = Tmp::new("long");
+        let d = std::fs::canonicalize(&t.0).unwrap().join("d".repeat(120)).join("e".repeat(120));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = PathBuf::from(d.join("a.rs").to_string_lossy().trim_start_matches(r"\\?\"));
+        assert!(matches!(save(&f, None, "new", Enc::Utf8), Saved::Done(_)));
+        assert_eq!(names(&d), ["a.rs"]);
     }
 
     #[test]
@@ -312,10 +343,18 @@ mod tests {
         let f = t.0.join("a.rs").to_string_lossy().into_owned();
         std::fs::write(&f, "one").unwrap();
         let files = Files::start(Arc::new(|| {}));
-        let next = || { let from = Instant::now(); loop { files.ask(Ask::Watch(vec![f.clone()])); if let Some(Got::Read(_, r)) = files.take().pop() { return r; } assert!(from.elapsed() < Duration::from_secs(60)); std::thread::sleep(Duration::from_millis(500)); } };
+        let next = || { let from = Instant::now(); loop { files.ask(Ask::Watch(vec![f.clone()])); if let Some(Got::Read(_, r)) = files.take().pop() { return r; } assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(500)); } };
         assert!(matches!(next(), Read::Text(d) if d.raw == "one"));
         std::fs::write(&f, "two!").unwrap();
         assert!(matches!(next(), Read::Text(d) if d.raw == "two!"));
+        // Held by somebody at the first look: read as soon as it is let go.
+        std::fs::write(&f, "three").unwrap();
+        let (held, other) = (crate::util::hold_locked(Path::new(&f)), Files::start(Arc::new(|| {})));
+        let got = || { let from = Instant::now(); loop { other.ask(Ask::Watch(vec![f.clone()])); if let Some(Got::Read(_, r)) = other.take().pop() { return r; } assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(100)); } };
+        assert!(matches!(got(), Read::Busy(_)));
+        drop(held);
+        assert!(matches!(got(), Read::Text(d) if d.raw == "three"));
+        assert!(matches!(next(), Read::Text(d) if d.raw == "three"));
         std::fs::remove_file(&f).unwrap();
         assert_eq!(next(), Read::Gone);
     }
@@ -333,5 +372,13 @@ mod tests {
         let got = tree(&dir);
         assert_eq!(rows(&got), ["src/", " ui/", "  b.rs", " a.rs", ".gitignore", "Zed.md"]);
         assert_eq!((got.nodes[0].end, got.nodes[1].end, got.nodes[2].path.as_str(), got.note), (4, 3, "src/ui/b.rs", None));
+        // A submodule is a folder, and what a sparse checkout left out isn't there.
+        let id = "1".repeat(40);
+        std::fs::create_dir_all(t.0.join("lib")).unwrap();
+        crate::git::by_hand(&t.0, &["update-index", "--add", "--cacheinfo", &format!("160000,{id},lib")]);
+        crate::git::by_hand(&t.0, &["add", "src"]);
+        crate::git::by_hand(&t.0, &["update-index", "--skip-worktree", "src/a.rs", "src/ui/b.rs"]);
+        std::fs::remove_file(t.0.join("src/a.rs")).unwrap();
+        assert_eq!(rows(&tree(&dir)), ["lib/", "src/", " ui/", "  b.rs", ".gitignore", "Zed.md"]);
     }
 }

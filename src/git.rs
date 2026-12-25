@@ -571,7 +571,9 @@ fn untracked_files(dir: &str) -> Result<Vec<String>, String> {
 pub(crate) fn listing(dir: &str) -> Result<Vec<String>, String> {
     let ask = |args: &[&str]| -> Result<Vec<String>, String> { let mut l = git(dir, true); l.args(["--no-optional-locks", "ls-files", "-z"]).args(args); Ok(run(l, 60)?.split('\0').filter(|f| !f.is_empty()).map(String::from).collect()) };
     let gone: std::collections::HashSet<String> = ask(&["--deleted"])?.into_iter().collect();
-    Ok(ask(&["--cached", "--others", "--exclude-standard"])?.into_iter().filter(|f| !gone.contains(f)).collect())
+    // `H 100644 <id> 0<tab><path>`: a link to a repo has the mode 160000, and what a sparse checkout left out the tag `S` (`--deleted` passes over it).
+    let known = ask(&["--cached", "--stage", "-t"])?.into_iter().filter_map(|r| { let (head, f) = r.split_once('\t')?; (!gone.contains(f) && (!head.starts_with(['S', 's']) || Path::new(dir).join(f).exists())).then(|| if head[1..].starts_with(" 160000 ") { format!("{f}/") } else { f.to_string() }) });
+    Ok(known.chain(ask(&["--others", "--exclude-standard"])?).collect())
 }
 
 /// An untracked folder is one entry in `Status.files`: give the files in it that chats wrote (`touched`: project-relative) entries of their own,
