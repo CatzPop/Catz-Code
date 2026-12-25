@@ -256,11 +256,14 @@ fn tree(dir: &str) -> Tree {
 pub enum Ask {
     /// The files on screen: read now, and again whenever they change on disk. Sent again every second or so while they show; after `LEASE` the watch ends.
     Watch(Vec<String>),
+    /// Read this file once more, also if it didn't change, as soon as nobody holds it or writes it. `Got::Anew` comes back first, with the same words:
+    /// what is read of the file after that is newer than this ask.
+    Anew(String, Vec<String>),
     Save { path: String, base: Option<u64>, raw: String, enc: Enc },
     Tree(String),
 }
 #[derive(Debug)]
-pub enum Got { Read(String, Read), Saved(String, Saved), Tree(String, Arc<Tree>) }
+pub enum Got { Read(String, Read), Anew(String, Vec<String>), Saved(String, Saved), Tree(String, Arc<Tree>) }
 
 const LEASE: Duration = Duration::from_secs(4);
 const LOOK: Duration = Duration::from_millis(400);
@@ -300,6 +303,7 @@ fn run(rx: Receiver<Ask>, got: Arc<Mutex<Vec<Got>>>, wake: Wake) {
                 seen.retain(|p, _| v.contains(p));
                 for p in v { if !seen.contains_key(&p) { let (s, r) = (stamp(&p), read(Path::new(&p))); seen.insert(p.clone(), (!matches!(r, Read::Busy(_))).then_some(s)); put(Got::Read(p, r)); } }
             }
+            Ok(Ask::Anew(p, of)) => { until = Instant::now() + LEASE; seen.insert(p.clone(), None); put(Got::Anew(p, of)); }
             Ok(Ask::Save { path, base, raw, enc }) => {
                 let r = if super::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { Saved::Failed("this copy of the app only reads".into()) } else { save(Path::new(&path), base, &raw, enc) };
                 put(Got::Saved(path, r));
@@ -460,6 +464,13 @@ mod tests {
         drop(held);
         assert!(matches!(got(), Read::Text(d) if d.raw == "three"));
         assert!(matches!(next(), Read::Text(d) if d.raw == "three"));
+        // Asked for once more: said first, and then the text, also if it is the same. While somebody holds it there is only the first.
+        let all = |n: usize| { let (from, mut v) = (Instant::now(), vec![]); while v.len() < n { assert!(from.elapsed() < Duration::from_secs(20), "{v:?}"); files.ask(Ask::Watch(vec![f.clone()])); v.extend(files.take()); std::thread::sleep(Duration::from_millis(100)); } v };
+        let anew = || { files.take(); files.ask(Ask::Anew(f.clone(), vec!["x".into()])); };
+        anew(); let v = all(2); assert!(matches!(&v[..], [Got::Anew(p, of), Got::Read(_, Read::Text(d))] if *p == f && of == &["x"] && d.raw == "three"), "{v:?}");
+        let held = crate::util::hold_locked(Path::new(&f));
+        anew(); let v = all(1); assert!(matches!(&v[..], [Got::Anew(..)]), "{v:?}"); std::thread::sleep(Duration::from_millis(900)); assert!(files.take().is_empty());
+        drop(held); let v = all(1); assert!(matches!(&v[..], [Got::Read(_, Read::Text(d))] if d.raw == "three"), "{v:?}");
         std::fs::remove_file(&f).unwrap();
         assert_eq!(next(), Read::Gone);
     }
