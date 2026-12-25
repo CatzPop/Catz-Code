@@ -1010,6 +1010,7 @@ impl Backend {
         let (sid, text, cwd) = (session_id.map(String::from), text.to_string(), cwd.map(String::from));
         let work = move |b: &Backend| {
             if b.quitting.load(Ordering::Relaxed) { return Err("Catz Code is quitting, so this was not sent".to_string()); } // the answer may not get out any more
+            if sid.is_some() { b.wait_my_edits(); }
             // Typed by you, like the composer: mid-turn it goes in at once with a quick side reply (`chat_send_now_x`).
             let r = b.chat_send_now_x(sid.as_deref(), &text, &images, cwd.as_deref(), mode, model, vec![], None, None, false, false, true);
             if let Ok(id) = &r { b.user_spoke(id); }

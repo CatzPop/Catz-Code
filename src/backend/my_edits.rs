@@ -2,8 +2,8 @@
 //! block of its own that starts with `<system-reminder>`, so no feed shows it as the user's words. A message that never goes out gives it back (`given_back`).
 //! Which chats edited a file: first by what the app has at hand (`user_saved_now`), then by the whole logs of the same chats and of their subagents
 //! (`late_look`, a moment later). Left as it is: a chat that isn't live and was quiet for a day isn't told (two weeks of logs are gigabytes), nor one whose
-//! subagent changed the file by a shell command, nor is one
-//! told of a save whose answer comes while the app quits; a message that may not have reached Claude gives its note back, so Claude can hear it twice.
+//! subagent changed the file by a shell command. A save is lost for the note when its answer comes while the app quits, or the app quits within the moment
+//! `late_look` takes. A message that may not have reached Claude gives its note back, so Claude can hear it twice.
 use super::*;
 use crate::ui::editor::line_hunks;
 use files::Disk;
@@ -34,13 +34,14 @@ pub(super) struct Mine { path: String, text: String, at: f64, was: Option<(Arc<D
 pub(super) struct MyEdits(HashMap<String, Vec<Mine>>);
 
 impl MyEdits {
-    pub fn saved(&mut self, chat: &str, path: &str, old: &Arc<Disk>, new: &Arc<Disk>, now: f64) {
+    /// `at` = when it was saved: one found late goes in front of the newer ones.
+    pub fn saved(&mut self, chat: &str, path: &str, old: &Arc<Disk>, new: &Arc<Disk>, at: f64) {
         let v = self.0.entry(chat.into()).or_default();
         // Saved again and nobody else wrote it in between: one change, from before the first save.
         let before = v.iter().rposition(|m| norm_path(&m.path) == norm_path(path)).filter(|&i| v[i].was.as_ref().is_some_and(|w| w.1 == old.hash)).and_then(|i| v.remove(i).was).map_or_else(|| old.clone(), |w| w.0);
-        if let Some(text) = say(path, &before.raw, &new.raw) { v.push(Mine { path: path.into(), text, at: now, was: Some((before, new.hash)) }); }
+        if let Some(text) = say(path, &before.raw, &new.raw) { let i = v.iter().rposition(|m| m.at <= at).map_or(0, |i| i + 1); v.insert(i, Mine { path: path.into(), text, at, was: Some((before, new.hash)) }); }
         if v.len() > KEPT { v.remove(0); }
-        self.0.retain(|_, v| { v.retain(|m| m.at > now - DAYS * 86400e3); !v.is_empty() });
+        self.0.retain(|_, v| { v.retain(|m| m.at > at - DAYS * 86400e3); !v.is_empty() });
     }
     /// Everything for the chat that has or had these ids.
     pub fn take(&mut self, ids: &[&str]) -> Vec<Mine> { ids.iter().filter_map(|i| self.0.remove(*i)).flatten().collect() }
@@ -108,12 +109,12 @@ pub(super) fn given_back<'a>(msgs: impl IntoIterator<Item = &'a Value>) -> Vec<M
 
 /// Is this message a command, which has to stand alone? Not when it starts with a path (`/c/work/a.rs is wrong`); `/apps/web:deploy` is a skill.
 pub(super) fn is_command(text: &str) -> bool {
-    text.strip_prefix('/').is_some_and(|t| { let w = t.split_whitespace().next().unwrap_or(""); !w.contains('/') || w.contains(':') })
+    text.strip_prefix('/').is_some_and(|t| { let w = t.split_whitespace().next().unwrap_or(""); !w.contains('/') || w.split_once(':').is_some_and(|(_, n)| n.starts_with(char::is_alphabetic) && !n.contains(['.', '/', '\\'])) })
 }
 
-/// The files the edit tools wrote, by one log (`norm_path`), and the calls without a result yet, by id.
+/// The files the edit tools wrote, by one log (`norm_path`), each with when it was first (0 = not said), and the calls without a result yet, by id.
 #[derive(Default)]
-struct Log { wrote: HashSet<String>, open: HashMap<String, String> }
+struct Log { wrote: HashMap<String, f64>, open: HashMap<String, String> }
 impl Log {
     fn feed(&mut self, text: &str) {
         for l in text.lines() {
@@ -125,7 +126,7 @@ impl Log {
                     Some("tool_use") if vstr(c, "name").is_some_and(crate::code::is_edit_tool) => if let (Some(id), Some(p)) = (vstr(c, "id"), vstr(&c["input"], "file_path").or(vstr(&c["input"], "notebook_path"))) {
                         self.open.insert(id.into(), norm_path(&std::path::Path::new(vstr(&e, "cwd").unwrap_or("")).join(p).to_string_lossy()));
                     },
-                    Some("tool_result") => if let Some(p) = vstr(c, "tool_use_id").and_then(|id| self.open.remove(id)) { if c["is_error"].as_bool() != Some(true) { self.wrote.insert(p); } },
+                    Some("tool_result") => if let Some(p) = vstr(c, "tool_use_id").and_then(|id| self.open.remove(id)) { if c["is_error"].as_bool() != Some(true) { self.wrote.entry(p).or_insert_with(|| vstr(&e, "timestamp").and_then(parse_iso).unwrap_or(0.0)); } },
                     _ => {}
                 }
             }
@@ -146,8 +147,8 @@ fn logs_of(main: PathBuf) -> Vec<PathBuf> {
     out
 }
 
-/// A save for `late_look`; `told` = the chats that have it already.
-struct Save { path: String, old: Arc<Disk>, new: Arc<Disk>, told: HashSet<String> }
+/// A save for `late_look`, made `at`; `told` = the chats that have it already.
+struct Save { path: String, old: Arc<Disk>, new: Arc<Disk>, told: HashSet<String>, at: f64 }
 /// The saves that wait for it, whether its thread runs, and what it has read so far.
 #[derive(Default)]
 pub(super) struct Late { saves: VecDeque<Save>, busy: bool, logs: Logs }
@@ -170,7 +171,7 @@ impl Backend {
     /// Ctrl+S wrote `path`: `old` is what the file held right before, `new` what it holds now.
     pub fn user_saved(&self, path: String, old: Arc<Disk>, new: Arc<Disk>) { self.job(move |b| b.user_saved_now(&path, &old, &new)); }
     pub(super) fn user_saved_now(&self, path: &str, old: &Arc<Disk>, new: &Arc<Disk>) {
-        let (key, snap) = (norm_path(path), self.snapshot.read().unwrap().clone());
+        let (key, at, snap) = (norm_path(path), now_ms(), self.snapshot.read().unwrap().clone());
         let is = |p: &str, cwd: &str| norm_path(&std::path::Path::new(cwd).join(p).to_string_lossy()) == key;
         let code = self.code_out.lock().unwrap().1.clone();
         let cwd = |id: &str| snap.sessions.iter().find(|s| s.session_id == id).map_or("", |s| s.cwd.as_str());
@@ -181,9 +182,9 @@ impl Backend {
             let g = c.lock().unwrap();
             if g.file_calls.iter().any(|f| f.state != crate::chat::CallState::Failed && f.view.as_ref().and_then(|v| v.path.as_deref()).is_some_and(|p| is(p, &g.cwd))) { chats.insert(g.session_id.clone()); }
         }
-        if !chats.is_empty() { self.with_my_edits(|m| for id in chats.iter().map(|c| self.id_now(c)).collect::<HashSet<_>>() { m.saved(&id, path, old, new, now_ms()); }); }
+        if !chats.is_empty() { self.with_my_edits(|m| for id in chats.iter().map(|c| self.id_now(c)).collect::<HashSet<_>>() { m.saved(&id, path, old, new, at); }); }
         // (A thread of its own: messages go out by the queue this runs in.)
-        { let mut l = self.my_late.lock().unwrap(); l.saves.push_back(Save { path: path.into(), old: old.clone(), new: new.clone(), told: chats }); if std::mem::replace(&mut l.busy, true) { return; } }
+        { let mut l = self.my_late.lock().unwrap(); l.saves.push_back(Save { path: path.into(), old: old.clone(), new: new.clone(), told: chats, at }); if std::mem::replace(&mut l.busy, true) { return; } }
         let me = self.me.clone();
         named("my-edits", move || {
             let mut logs = me.upgrade().map(|b| std::mem::take(&mut b.my_late.lock().unwrap().logs)).unwrap_or_default();
@@ -208,12 +209,18 @@ impl Backend {
                 if self.quitting.load(Ordering::Relaxed) { return; }
                 let st = logs.entry(f.clone()).or_default();
                 st.update(&f, "", u64::MAX, |l: &mut Log, text| l.feed(text));
-                hit |= st.p.wrote.contains(&key);
+                hit |= st.p.wrote.get(&key).is_some_and(|t| *t <= s.at); // (who wrote it only since knows the user's version)
                 seen.insert(f);
             }
-            if hit { self.with_my_edits(|m| { let id = self.id_now(id); if !s.told.iter().any(|t| self.id_now(t) == id) { m.saved(&id, &s.path, &s.old, &s.new, now_ms()); } }); }
+            if hit { self.with_my_edits(|m| { let id = self.id_now(id); if !s.told.iter().any(|t| self.id_now(t) == id) { m.saved(&id, &s.path, &s.old, &s.new, s.at); } }); }
         }
         logs.retain(|f, _| seen.contains(f));
+    }
+
+    /// Before a message the user typed goes out: a save of just now may still be looked up (`late_look`; the first one takes about a second). No lock held here.
+    pub(super) fn wait_my_edits(&self) {
+        let t = Instant::now();
+        while self.my_late.lock().unwrap().busy && t.elapsed() < Duration::from_secs(2) && !self.quitting.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(15)); }
     }
 
     /// Stop the turn. The messages that waited behind it are dropped with it; what they told of the user's changes waits for the next one.
@@ -306,7 +313,11 @@ mod tests {
         });
         assert!(by_logs("C:\\p\\sub.rs", 1) && by_logs("C:\\p\\old.rs", 2));
         save("C:\\p\\none.rs", "1\n", "2\n"); while b.my_late.lock().unwrap().busy { std::thread::sleep(Duration::from_millis(10)); }
-        assert!(told(2), "a file nobody wrote");
+        // Written only after the user's save.
+        use std::io::Write;
+        fs::OpenOptions::new().append(true).open(dir.join("two.jsonl")).unwrap().write_all((call("t9", "Write", "C:\\p\\later.rs") + &result("t9", false).replace("\"type\":\"user\"", "\"type\":\"user\",\"timestamp\":\"2999-01-01T00:00:00.000Z\"")).as_bytes()).unwrap();
+        save("C:\\p\\later.rs", "1\n", "2\n"); b.wait_my_edits();
+        assert!(!b.my_late.lock().unwrap().busy && told(2), "a file nobody wrote, or not yet");
         send("two", "/c/p/sub.rs is wrong").unwrap();
         assert!(note(&last(&b.chats.get("two").unwrap())).unwrap().starts_with("C:\\p\\sub.rs\nline 1:"));
 
@@ -346,6 +357,9 @@ mod tests {
         assert_eq!(texts(&m.0["c"])[1], "C:\\p\\a.rs\nline 2:\n- claude\n+ mine");
         m.saved("c", "C:\\p\\a.rs", &d[4], &d[3], 1.0); assert_eq!(m.0["c"].len(), 1);
         m.saved("d", "b", &d[0], &d[1], 1.0); m.saved("d", "b", &d[1], &d[0], 1.0); assert!(!m.0.contains_key("d"));
+        // Found late: in front of the newer one, which the next save still goes on from.
+        m.saved("l", "b", &d[2], &d[3], 9.0); m.saved("l", "b", &d[0], &d[1], 5.0); m.saved("l", "b", &d[3], &d[4], 10.0);
+        assert_eq!(texts(&m.0["l"]), ["b\nline 1:\n- one\n+ two", "b\nline 2:\n+ mine"]); m.take(&["l"]);
         // Nobody writes to that chat any more.
         m.saved("e", "b", &d[0], &d[1], 30.0 * 86400e3); assert_eq!(m.0.keys().collect::<Vec<_>>(), ["e"]);
     }
@@ -375,8 +389,8 @@ mod tests {
 
     #[test]
     fn a_path_is_no_command() {
-        for c in ["/compact", "/model opus", "/catz:push a/b.rs", "/apps/web:deploy"] { assert!(is_command(c), "{c}"); }
-        for t in ["/c/work/a.rs is wrong", "/src/a.rs", "go on", "a /compact"] { assert!(!is_command(t), "{t}"); }
+        for c in ["/compact", "/model opus", "/catz:push a/b.rs", "/apps/web:deploy", "/apps/web:deploy now"] { assert!(is_command(c), "{c}"); }
+        for t in ["/c/work/a.rs is wrong", "/c/work/a.rs:12 is wrong", "/src/a.rs: fix this", "/src/a.rs", "go on", "a /compact"] { assert!(!is_command(t), "{t}"); }
     }
 
     fn call(id: &str, tool: &str, path: &str) -> String { json!({ "type": "assistant", "cwd": "C:\\p", "message": { "content": [{ "type": "tool_use", "id": id, "name": tool, "input": { "file_path": path } }] } }).to_string() + "\n" }
@@ -386,8 +400,8 @@ mod tests {
     fn a_log_says_what_was_written() {
         let mut l = Log::default();
         l.feed(&(call("t1", "Edit", "C:/p/A.rs") + &call("t2", "Write", "b.rs") + &call("t3", "Edit", "C:\\p\\no.rs") + &call("t4", "Read", "C:\\p\\read.rs") + &result("t1", false) + &result("t3", true) + &result("t4", false)));
-        assert_eq!(l.wrote, HashSet::from(["c:\\p\\a.rs".to_string()]));
+        assert_eq!(l.wrote, HashMap::from([("c:\\p\\a.rs".to_string(), 0.0)]));
         l.feed(&result("t2", false)); // (it comes with a later read)
-        assert!(l.wrote.contains("c:\\p\\b.rs") && l.wrote.len() == 2 && l.open.is_empty());
+        assert!(l.wrote.contains_key("c:\\p\\b.rs") && l.wrote.len() == 2 && l.open.is_empty());
     }
 }
