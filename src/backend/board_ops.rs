@@ -415,7 +415,8 @@ pub(super) fn studio_fact(own: &[String], dir: &std::path::Path) -> Option<Strin
 /// Did a chat change a file in `dir`, or commit there, after `since` (ms)? By the calls in its transcript (`log`) that ended after that, also a
 /// background command from before it: what its file tools wrote, what its shell commands name (`rm`, `sed -i`), and what the log, the disk and git show
 /// of them (`code::Parser::look`: a commit of older edits too; here: new files git doesn't have yet). Reading and answering is nothing; what
-/// subagents and MCP tools change isn't seen, nor what a background command did that was stopped. May run git.
+/// subagents and MCP tools change isn't seen, nor what a background command did that was stopped
+/// or still runs (a server would have the check run again for ever). May run git.
 pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut crate::changes::Repos) -> bool {
     use crate::changes::is_shell;
     let (mut lines, mut calls): (Vec<Value>, HashMap<String, usize>) = (vec![], HashMap::new());
@@ -452,7 +453,7 @@ pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut
             let cmd = shell(call, id, since, at.unwrap_or(since));
             // A command that failed can have changed files before that (`rm a.rs && cargo test`); one that was refused never ran.
             // (Whether it did can't always be told, a new file it deleted for one: then once more it is.)
-            if c["is_error"] == true && !(cmd.is_some() && was_run(&c)) { continue; }
+            if c["is_error"] == true && (cmd.is_none() || never_ran(&c)) { continue; }
             crate::changes::add_touched(&mut named, call, dir);
             p.feed(call);
             ran.extend(cmd.map(|x| { let from = call["timestamp"].as_str().and_then(crate::util::parse_iso).unwrap_or(since).max(since); (x.0, x.1, x.2, from, x.4) }));
@@ -490,11 +491,15 @@ pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut
     unanswered && ran.iter().any(|(cmd, cwd, ps, ..)| crate::changes::may_write(cmd, cwd, *ps))
 }
 
-/// Was the shell command with this failed result run at all? Claude Code gives its exit code then; a refusal (by the user, a rule or a hook) has none.
-fn was_run(result: &Value) -> bool {
+/// Did the shell command with this failed result never run? By the words Claude Code has for it (a user's no, a rule, a hook, no shell to be had; as seen in
+/// real logs, 2026-12). What isn't known counts as run, also one that was cut off: a check too many costs less than work nobody checked.
+fn never_ran(result: &Value) -> bool {
     let t = match &result["content"] { Value::String(t) => t.clone(), Value::Array(a) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"), _ => String::new() };
     let t = t.trim_start().trim_start_matches("<tool_use_error>").trim_start();
-    t.starts_with("Exit code") || t.starts_with("Command timed out") || t.contains("[Request interrupted")
+    let first = t.lines().next().unwrap_or("");
+    if first.starts_with("Exit code") { return false; }
+    ["Permission for this ", "Permission to use ", "The user doesn't want to ", "The user replied instead of approving", "The server-side auto mode classifier gave no verdict", "This is not a judgement against", "Not run:", "Blocked:", "[Tool call skipped", "Error: No such tool", "EUNKNOWN: unknown error, uv_spawn", "The working directory no longer leads"].iter().any(|k| first.starts_with(k))
+        || first.contains("is blocked") || first.starts_with("Working directory ") && first.contains("no longer exists")
 }
 
 /// When a chat started (ms): `started_at` is set anew each time its process starts again, so the first time in its transcript counts when that is earlier.
@@ -2245,6 +2250,13 @@ mod tests {
             if *to > 0 { out += &format!("{}\n", json!({ "type": "user", "cwd": cwd, "timestamp": at(*to), "toolUseResult": { "stdout": "", "backgroundTaskId": tool.starts_with('&').then_some("b1") }, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": match tool.as_bytes()[0] { b'!' => "Exit code 1", b'?' => "Permission for this command was denied", _ => "" }, "is_error": tool.starts_with(['!', '?']) }] } })); }
         }
         out
+    }
+
+    #[test]
+    fn a_refused_command_never_ran() {
+        let r = |t: &str| never_ran(&json!({ "content": t })) && never_ran(&json!({ "content": [{ "type": "text", "text": t }] }));
+        for t in ["Permission for this command was denied by a rule", "The user doesn't want to proceed with this tool use. The tool use was rejected", "<tool_use_error>Not run: $f follows a pair of backslashes", "<tool_use_error>Blocked: sleep 60 followed by: ls", "Remove-Item on system path 'D:\\x' is blocked. This path is protected", "EUNKNOWN: unknown error, uv_spawn", "Working directory \"D:\\x\" no longer exists, so"] { assert!(r(t), "{t}"); }
+        for t in ["Exit code 1\nBlocked: is blocked", "[Tool call interrupted: the session ended before this call's result was recorded", "Command timed out after 2m", "", "something new"] { assert!(!r(t), "{t}"); }
     }
 
     #[cfg(windows)]
