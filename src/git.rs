@@ -844,8 +844,9 @@ fn as_committed(own: &Path, index: &Path, was: &str) -> Result<(), String> {
     let mut c = git_led(own); c.args(["--git-dir", ".", "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--no-commit-id", "--ignore-submodules=none"]).args(if was.is_empty() { vec!["--root", "HEAD"] } else { vec![was, "HEAD"] });
     let made = run(c, 60)?;
     let made: std::collections::HashSet<&str> = made.split('\0').filter(|f| !f.is_empty()).collect();
+    // (`ita…`: an empty file of `git add -N` would pass for the same empty file in the commit.)
     // Only what differs from it: an entry that is written loses its `--skip-worktree` (a sparse checkout), and the file would pass for deleted.
-    let mut c = git_led(own); c.env("GIT_INDEX_FILE", index).args(["--git-dir", ".", "diff-index", "--cached", "-z", "--raw", "--no-renames", "--ignore-submodules=none", "HEAD"]);
+    let mut c = git_led(own); c.env("GIT_INDEX_FILE", index).args(["--git-dir", ".", "diff-index", "--cached", "--ita-invisible-in-index", "-z", "--raw", "--no-renames", "--ignore-submodules=none", "HEAD"]);
     let out = run(c, 60)?;
     // `:<mode in HEAD> <mode here> <id in HEAD> <id here> <letter>`, then the path; not in HEAD = mode 0, which takes it out here too.
     let mut it = out.split('\0');
@@ -2357,9 +2358,10 @@ mod tests {
         // The same with a hook that changed, added and deleted files: the index made ready before it has them as they were.
         let was = head();
         put(&base, "a.txt", "fourth\n"); put(&base, "run.sh", "fourth\n"); g(&dir, &["add", "a.txt", "run.sh"]);
+        put(&base, "empty.txt", ""); g(&dir, &["add", "-N", "empty.txt"]);
         g(&dir, &["update-index", "--skip-worktree", "run.sh"]); std::fs::remove_file(base.join("run.sh")).unwrap(); // (as in a sparse checkout)
         std::fs::copy(own.join("index"), own.join(format!("catz-index-after-{pid}"))).unwrap(); std::fs::copy(own.join("index"), base.join("old-index")).unwrap();
-        put(&base, "a.txt", "tidied\n"); put(&base, "hook/new.txt", "x\n"); g(&dir, &["rm", "-q", "b.txt"]); g(&dir, &["add", "a.txt", "hook"]); g(&dir, &["commit", "-q", "--no-verify", "-m", "fourth"]);
+        put(&base, "a.txt", "tidied\n"); put(&base, "hook/new.txt", "x\n"); g(&dir, &["rm", "-q", "b.txt"]); g(&dir, &["add", "a.txt", "hook", "empty.txt"]); g(&dir, &["commit", "-q", "--no-verify", "-m", "fourth"]);
         std::fs::rename(base.join("old-index"), own.join("index")).unwrap(); put(&base, &format!(".git/catz-index-after-{pid}.lock"), "");
         assert!(!st(&dir).files.is_empty());
         put(&base, ".git/index.lock", &format!("{LOCK_MARK}{pid}@5 {was}")); free_index(&own);
