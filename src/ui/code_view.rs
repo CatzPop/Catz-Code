@@ -40,10 +40,12 @@ struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, no
 /// A call that is still being written, in the text already: `new` takes the place of `old` (a Write: of the whole file), as far as `put` bytes of it. The
 /// file changes only when the call ends. `base` = the file it was put into; `seen` = when it was last there.
 #[derive(Debug)]
-struct Live { id: String, whole: bool, old: String, new: String, put: usize, base: Arc<Disk>, seen: Instant }
+struct Live { id: String, whole: bool, /** The line end `old` closes with stays below Claude's line, or the next line would hang on it. */ end: bool, old: String, new: String, put: usize, base: Arc<Disk>, seen: Instant }
 impl Live {
     /// The file with only Claude's change in it.
-    fn alone(&self) -> String { let b = self.base.raw.replace("\r\n", "\n"); if self.whole { self.new[..self.put].into() } else { b.replacen(&self.old, &self.new[..self.put], 1) } }
+    fn alone(&self) -> String { let b = self.base.raw.replace("\r\n", "\n"); if self.whole { self.new[..self.put].into() } else { b.replacen(&self.old, &format!("{}{}", &self.new[..self.put], if self.end { "\n" } else { "" }), 1) } }
+    /// How far `new` may go in.
+    fn all(&self) -> usize { self.new.len() - usize::from(self.end && self.new.ends_with('\n')) }
 }
 /// So long after a call is over its file may still be read; then it counts as failed.
 const LAND: Duration = Duration::from_secs(3);
@@ -110,21 +112,21 @@ impl Doc {
             if base.raw.len() > BIG { return; }
             // (The whole file goes: not over unsaved text. The two meet when it lands.)
             let all = base.raw.replace("\r\n", "\n");
-            let at = if whole { if e.text.dirty() { return; } e.text.place_of(&all) } else if full.0.is_empty() || !all.contains(&full.0) { None } else { e.text.place_of(&full.0) };
+            let at = if whole { if e.text.dirty() { return; } e.text.place_of(&all) } else if full.0.is_empty() || !all.contains(&full.0) { None } else { e.text.place_of(&full.0).map(|(a, b)| (a, if full.0.ends_with('\n') { editor::Pos { line: b.line - 1, byte: e.text.line(b.line - 1).len() } } else { b })) };
             let Some((a, b)) = at else { return };
             e.foreign(a, b, ""); e.text.live = Some(a);
-            self.live = Some(Live { id: id.into(), whole, old: full.0.clone(), new: String::new(), put: 0, base, seen: Instant::now() });
+            self.live = Some(Live { id: id.into(), whole, end: !whole && full.0.ends_with('\n'), old: full.0.clone(), new: String::new(), put: 0, base, seen: Instant::now() });
         }
         let (Some(l), Some(e)) = (self.live.as_mut().filter(|l| l.id == id), &mut self.ed) else { return };
         l.new.clone_from(&full.1); l.seen = Instant::now();
-        let to = l.new.char_indices().nth(shown).map_or(l.new.len(), |c| c.0);
+        let to = l.new.char_indices().nth(shown).map_or(l.new.len(), |c| c.0).min(l.all());
         if let Some(s) = l.new.get(l.put..to).filter(|s| !s.is_empty()) { e.write_on(s); l.put = to; }
     }
     /// The call is over: `disk` = what the file holds now, None = it failed and Claude's piece goes again. What the user typed meanwhile stays. False =
     /// it can't be told apart: then their text stays whole, as unsaved text.
     fn landed(&mut self, disk: Option<Arc<Disk>>) -> bool {
         let (Some(mut l), Some(e)) = (self.live.take(), &mut self.ed) else { return true };
-        if disk.is_some() { if let Some(s) = l.new.get(l.put..) { e.write_on(s); l.put = l.new.len(); } }
+        if disk.is_some() { let to = l.all(); if let Some(s) = l.new.get(l.put..to) { e.write_on(s); l.put = to; } }
         e.text.live = None;
         self.over = l.id.clone();
         let (alone, now, typed) = (l.alone(), disk.clone().unwrap_or(l.base.clone()), e.text.dirty());
@@ -831,12 +833,12 @@ mod tests {
     fn typing_while_claude_writes() {
         for nl in ["\n", "\r\n"] {
             let f = |s: &str| s.replace('\n', nl);
-            let start = || { let mut d = open(&f("one\ntwo\nthree\nfour\n")); writes(&mut d, "1", "two\n", "2a\n2b\n2c\n", 4); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\n2a\n2three\nfour\n"), false)); d };
+            let start = || { let mut d = open(&f("one\ntwo\nthree\nfour\n")); writes(&mut d, "1", "two\n", "2a\n2b\n2c\n", 4); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\n2a\n2\nthree\nfour\n"), false)); d };
             let done = f("one\n2a\n2b\n2c\nthree\nfour\n");
             // Nobody typed: it is the file's text, and nothing to take back.
             let mut d = start(); d.read("a", disk(&done)); assert_eq!((raw(&d), d.docs["a"].unsaved()), (done.clone(), false)); assert!(!undo(&mut d)); writes(&mut d, "1", "two\n", "2a\n2b\n2c\n", 9); assert_eq!(raw(&d), done, "not put in twice");
             // Elsewhere, above and below; in the piece; on the line being written.
-            for (at, s, end) in [("one", "my ", "my one\n2a\n2b\n2c\nthree\nfour\n"), ("four", "x\n", "one\n2a\n2b\n2c\nthree\nx\nfour\n"), ("2a", "my ", "one\nmy 2a\n2b\n2c\nthree\nfour\n"), ("2three", "my ", "one\n2a\nmy 2b\n2c\nthree\nfour\n")] {
+            for (at, s, end) in [("one", "my ", "my one\n2a\n2b\n2c\nthree\nfour\n"), ("four", "x\n", "one\n2a\n2b\n2c\nthree\nx\nfour\n"), ("2a", "my ", "one\nmy 2a\n2b\n2c\nthree\nfour\n"), ("2\n", "my ", "one\n2a\nmy 2b\n2c\nthree\nfour\n")] {
                 let mut d = start(); put(&mut d, at, s); writes(&mut d, "1", "two\n", "2a\n2b\n2c\n", 7); assert!(d.save("a").is_none() && d.docs["a"].again, "Ctrl+S waits for Claude");
                 d.read("a", disk(&done)); assert_eq!((raw(&d), d.docs["a"].unsaved(), d.docs["a"].clash.is_none()), (f(end), true, true), "{at}"); assert!(d.save("a").is_some());
                 assert!(undo(&mut d)); assert_eq!((raw(&d), d.docs["a"].unsaved()), (done.clone(), false), "{at}: Ctrl+Z takes back the user's own");
@@ -844,8 +846,9 @@ mod tests {
             // It fails: Claude's piece goes, the user's text stays. Typed into the piece itself: all of it stays, unsaved.
             let mut d = start(); d.docs.get_mut("a").unwrap().landed(None); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\ntwo\nthree\nfour\n"), false));
             let mut d = start(); put(&mut d, "four", "my "); d.docs.get_mut("a").unwrap().landed(None); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\ntwo\nthree\nmy four\n"), true));
-            let mut d = start(); put(&mut d, "2a", "my "); assert!(!d.docs.get_mut("a").unwrap().landed(None)); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\nmy 2a\n2three\nfour\n"), true));
+            let mut d = start(); put(&mut d, "2a", "my "); assert!(!d.docs.get_mut("a").unwrap().landed(None)); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\nmy 2a\n2\nthree\nfour\n"), true));
         }
+        let mut d = open("twofold\ntwo\n"); writes(&mut d, "1", "two\n", "2\n", 1); assert_eq!(raw(&d), "twofold\n2\n");
         // A new file, a whole file written again, and one that fails.
         let mut d = Desk::default(); d.docs.insert("a".into(), Doc { path: "a".into(), ..Default::default() }); d.read("a", Read::Gone); writes(&mut d, "1", "", "x\ny\n", 3); assert_eq!(raw(&d), "x\ny"); d.read("a", Read::Gone); assert_eq!(raw(&d), "x\ny"); d.read("a", disk("x\ny\n")); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("x\ny\n", false));
         writes(&mut d, "2", "", "z\n", 1); assert_eq!(raw(&d), "z"); d.read("a", disk("z\n")); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("z\n", false));
@@ -1073,6 +1076,38 @@ mod tests {
         let r = desk(&st).lock().unwrap().docs[&k].clash.as_ref().unwrap().ed.text.raw(); click(&mut st, 800.0, 300.0); assert_eq!(desk(&st).lock().unwrap().docs[&k].clash.as_ref().unwrap().ed.text.raw(), r, "Claude's side is to read");
         let hit = (0..40).any(|i| { click(&mut st, 990.0 - i as f32 * 6.0, 86.0); desk(&st).lock().unwrap().docs[&k].clash.is_none() }); assert!(hit); assert_eq!(desk(&st).lock().unwrap().docs[&k].ed.as_ref().unwrap().text.raw(), r);
         click(&mut st, 100.0, 87.0); assert_eq!(st.pick["c"], "C:\\demo\\src\\ui\\sidebar.rs"); click(&mut st, 180.0, 24.0); assert!(st.project.contains("c"));
+    }
+    /// Following Claude, headless: on at the start and scrolling along; each way of leaving; only the button brings it back.
+    #[test]
+    fn follow_ends_by_itself_and_starts_by_the_button() {
+        let ctx = egui::Context::default(); let mut fonts = egui::FontDefinitions::default(); let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
+        let mut snap = Snapshot::default(); snap.code = Arc::new([("c".to_string(), demo_code("C:\\demo"))].into());
+        let k = norm_path("C:\\demo\\src\\recent.rs");
+        let call = |id: &str, n: usize, file: &str| { let new: String = (0..n).map(|i| format!("new {i}\n")).collect(); crate::chat::LiveView { id: id.into(), name: "Edit".into(), path: Some(format!("C:\\demo\\src\\{file}")), total: new.chars().count(), lines: n + 1, code: new.clone(), full: Some(Arc::new(("    out\n".into(), new))), ..Default::default() } };
+        let time = std::cell::Cell::new(0.0);
+        let frame = |st: &mut CodeUi, l: &crate::chat::LiveView, events: Vec<egui::Event>| { time.set(time.get() + if events.is_empty() { 1.0 } else { 0.05 }); let input = egui::RawInput { time: Some(time.get()), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 400.0))), events, ..Default::default() }; let mut o = ctx.clone().run_ui(input, |ui| show(ui, &snap, st, "c", "C:\\demo", Some(l))); o.textures_delta.clear(); };
+        let click = |st: &mut CodeUi, l: &crate::chat::LiveView, x: f32, y: f32| { let b = |pressed| egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }; for e in [egui::Event::PointerMoved(egui::pos2(x, y)), b(true), b(false)] { frame(st, l, vec![e]); } };
+        let see = |st: &CodeUi| { let d = st.fake.as_ref().unwrap().1.lock().unwrap(); let e = d.docs[&k].ed.as_ref().unwrap(); (e.scroll[1], e.text.live.unwrap().line, e.text.dirty()) };
+        let new = || CodeUi { fake: Some(("code".into(), Default::default())), ..Default::default() };
+        let l = call("1", 80, "recent.rs");
+        for way in ["wheel", "click", "type", "pick"] {
+            let mut st = new(); for n in [1, 40, 60] { frame(&mut st, &call("1", n, "recent.rs"), vec![]); frame(&mut st, &call("1", n, "recent.rs"), vec![]); }
+            let (y, line, dirty) = see(&st); assert!(line > 60 && line as f64 * 21.0 > y && (line as f64) * 21.0 < y + 350.0, "{way}: {y} {line}"); assert!(st.pick.is_empty() && !dirty);
+            match way {
+                "wheel" => for _ in 0..6 { frame(&mut st, &l, vec![egui::Event::PointerMoved(egui::pos2(600.0, 200.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 5.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]); },
+                "click" => click(&mut st, &l, 600.0, 200.0),
+                "type" => { click(&mut st, &l, 600.0, 200.0); st.pick.clear(); frame(&mut st, &l, vec![egui::Event::Text("q".into())]); assert!(see(&st).2); }
+                _ => { click(&mut st, &l, 100.0, 87.0); assert!(!st.pick["c"].ends_with("recent.rs")); }
+            }
+            assert!(st.pick.contains_key("c"), "{way} ends it");
+            for _ in 0..12 { frame(&mut st, &l, vec![]); } // (the wheel rolls on for some frames)
+            let y = see(&st).0; for _ in 0..3 { frame(&mut st, &call("1", 120, "recent.rs"), vec![]); } assert!(st.pick.contains_key("c")); if way != "pick" { assert_eq!(see(&st).0, y, "{way}: the text stays put"); assert!(see(&st).1 > 100, "Claude goes on"); }
+            // Claude's next file doesn't bring it back either; the button does.
+            frame(&mut st, &call("2", 1, "theme.rs"), vec![]); assert!(st.pick.contains_key("c"));
+            click(&mut st, &l, 940.0, 24.0); assert!(st.pick.is_empty(), "{way}: the button"); for _ in 0..3 { frame(&mut st, &call("1", 121, "recent.rs"), vec![]); }
+            let (y, line, _) = see(&st); assert!(line as f64 * 21.0 > y && (line as f64) * 21.0 < y + 350.0, "{way}: back at Claude's line");
+        }
     }
     /// A clash in a pane 400 px wide and 300 high: both texts, both buttons, and a way back to the lists. With nothing to pick the lists stay.
     #[test]
