@@ -695,16 +695,23 @@ const TAIL_BYTES: u64 = 256 * 1024;
 
 /// Messages still waiting when a turn ended, which Claude Code (2.1.354) logs as one line: their blocks in a row, the last one's id as `uuid`
 /// and the others' in `mergedSendUuids`, in order. Each message is its pictures, then its words: (ids, pictures, words) per message, or all of
-/// them as one when the blocks don't say whose they are (a picture without words, then a message without a picture). None = not such a line.
+/// them as one when the blocks don't say whose they are (a picture without words, then a message without a picture).
+/// Text Claude Code put in is left out. None = not such a line, or one with a tool's result or nothing of yours in it.
 fn merged_sends(e: &Value) -> Option<Vec<(String, usize, String)>> {
     let mut ids: Vec<&str> = e["mergedSendUuids"].as_array().filter(|a| !a.is_empty())?.iter().filter_map(|v| v.as_str()).collect();
     ids.push(vstr(e, "uuid")?);
     let mut rows: Vec<(usize, &str)> = vec![];
     let mut imgs = 0;
     for b in e["message"]["content"].as_array()? {
-        match vstr(b, "type") { Some("image") => imgs += 1, Some("text") => rows.push((std::mem::take(&mut imgs), vstr(b, "text").unwrap_or(""))), _ => {} }
+        match vstr(b, "type") {
+            Some("image") => imgs += 1,
+            Some("text") => { let t = vstr(b, "text").unwrap_or(""); if !is_noise(t) { rows.push((std::mem::take(&mut imgs), t)); } }
+            Some("tool_result") => return None,
+            _ => {}
+        }
     }
     if imgs > 0 { rows.push((imgs, "")); }
+    if rows.is_empty() { return None; }
     if rows.len() == ids.len() { return Some(ids.iter().zip(rows).map(|(id, (n, t))| (id.to_string(), n, t.trim().to_string())).collect()); }
     let words = rows.iter().map(|r| r.1.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
     Some(vec![(ids.join(" "), rows.iter().map(|r| r.0).sum(), words)])
@@ -1112,6 +1119,11 @@ mod tests {
         assert_eq!(merged_sends(&line(&["a", "b"], vec![pic(), say("look at this"), pic(), pic(), say("and these"), pic()])), Some(vec![row("a", 1, "look at this"), row("b", 2, "and these"), row("z", 1, "")]));
         // A picture without words, then words without a picture: one row for all.
         assert_eq!(merged_sends(&line(&["a", "b"], vec![pic(), say("look at this"), pic(), say("words only")])), Some(vec![row("a b z", 2, "look at this\n\nwords only")]));
+        // What Claude Code put in is nobody's message; a tool's result is left to the usual way.
+        let note = "<system-reminder>\nx\n</system-reminder>";
+        assert_eq!(merged_sends(&line(&["a"], vec![say(note), pic(), say("one"), say("two")])), Some(vec![row("a", 1, "one"), row("z", 0, "two")]));
+        assert_eq!(merged_sends(&line(&["a"], vec![say(note)])), None);
+        assert_eq!(merged_sends(&line(&["a"], vec![serde_json::json!({ "type": "tool_result", "tool_use_id": "t" }), say("one"), say("two")])), None);
         assert_eq!(merged_sends(&line(&[], vec![say("hi")])), None);
         assert_eq!(merged_sends(&serde_json::json!({ "uuid": "z", "message": { "content": [say("hi")] } })), None);
     }

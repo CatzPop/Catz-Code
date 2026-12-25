@@ -529,7 +529,7 @@ impl Chat {
     /// no turn is running, a credit chat is past the cap, or Claude for this chat has stopped.
     pub fn nudge(&mut self, text: &str) -> bool {
         if !self.busy || !self.turn_tokens.open || (self.credit && self.cap_hit) { return false; }
-        self.write(&json!({ "type": "user", "message": { "role": "user", "content": text } }))
+        self.write(&json!({ "type": "user", "uuid": new_uuid(), "message": { "role": "user", "content": text } }))
     }
 
     /// The next side call to start, if any: none while one runs or once the turn is over; else every waiting aside in one call.

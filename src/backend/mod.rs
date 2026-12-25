@@ -1238,12 +1238,12 @@ mod tests {
         assert_eq!(got, [("fix the bug", 1000.0), ("Bash", 2000.0), ("how's it going?", 3000.0), ("Going well, running the tests.", 4000.0), ("Edit", 9000.0), ("also add a test", 10_000.0)]);
         assert_eq!(feed[3].kind, FeedKind::Claude);
         assert_eq!(feed.iter().map(|f| f.done).collect::<Vec<_>>(), [false, false, true, true, false, true], "aside lines are marked");
-        // the transcript shows the message itself (with the link note in front): not added again, but marked
+        // the transcript shows the message itself (with the link note in front): not added again, and it starts a turn
         let mut feed = vec![FeedItem { tool_id: Some("u1".into()), ..it(FeedKind::User, "note\n\nhow's it going?", 3100.0) }];
         super::Backend::with_asides(&mut feed, &asides[..1]);
         assert_eq!(feed.iter().filter(|f| f.kind == FeedKind::User).count(), 1);
         assert_eq!(feed.len(), 2);
-        assert!(feed[0].done && feed[1].done);
+        assert!(!feed[0].done && feed[1].done);
         // a tool ran between the message and its reply: the reply still sits right under the message
         let mut feed = vec![it(FeedKind::User, "fix the bug", 1000.0), it(FeedKind::Tool, "Bash", 3500.0)];
         super::Backend::with_asides(&mut feed, &asides[..1]);

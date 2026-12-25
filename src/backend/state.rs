@@ -1393,12 +1393,13 @@ impl Backend {
 
     /// Put a chat's mid-turn messages and their quick side replies into its feed, by time: the message as your line (Claude Code logs it
     /// as a queued command, not a user message; the transcript's own line if it shows it anyway), the reply as Claude's line right
-    /// under it (tools that ran meanwhile come after it). Both lines get `done: true` (the transcript's User and Claude lines never
-    /// have it): that marks them as asides, so the working line still counts the turn from its first message.
+    /// under it (tools that ran meanwhile come after it). The lines put in get `done: true` (the transcript's User and Claude lines never
+    /// have it): that marks them as asides, so the working line still counts the turn from its first message. The transcript's own line of
+    /// such a message doesn't: it is there because the turn ended first, and the message started the next one.
     pub(crate) fn with_asides(feed: &mut Vec<FeedItem>, asides: &[crate::chat::Aside]) {
         for a in asides {
             let at = match line_of(feed, &a.uuid) {
-                Some(i) => { feed[i].done = true; i }
+                Some(i) => i,
                 None => {
                     let mut i = feed.iter().rposition(|f| f.ts <= a.ts).map_or(0, |i| i + 1);
                     while feed.get(i).is_some_and(|f| f.kind == FeedKind::Claude && f.done) { i += 1; } // keep an earlier aside's reply under its message
