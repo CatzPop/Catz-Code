@@ -157,6 +157,9 @@ impl Backend {
         std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { git::look_again(); FAR.lock().unwrap().1.retain(|d, _| !std::path::Path::new(d).starts_with(&p)); me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
     }
 
+    /// Is `st`, from the snapshot a pane draws, the last status read? The snapshot is made a moment after it.
+    pub fn git_drawn(&self, project: &str, st: &git::Status) -> bool { self.git_out.lock().unwrap().1.get(project) == Some(st) }
+
     /// What is running on this project's repo right now ("Pushing…"), for the Git pane; see `busy_say`.
     pub fn git_busy(&self, project: &str) -> Option<&'static str> { self.git_busy.lock().unwrap().get(project).map(|(label, since)| busy_say(label, since.elapsed())) }
 
@@ -199,9 +202,9 @@ impl Backend {
             (slot.value.as_ref().and_then(|d| d.text.clone()), start)
         };
         if start {
-            let me = self.arc();
+            let (me, files) = (self.arc(), st.files.clone());
             std::thread::spawn(move || {
-                let text = git::file_diff(&key.0, &key.1);
+                let text = git::diff_in_list(&key.0, &key.1, &files);
                 DIFFS.lock().unwrap().insert(key, Slot::done(GitDiff { sig, at: Instant::now(), text: Some(Arc::new(text)) }));
                 me.wake();
             });
@@ -311,16 +314,16 @@ impl Backend {
         None
     }
 
-    /// "Draft": write a commit subject for `paths` (as in `Status.files`) from their diff, on a thread, with one Haiku call on the API key.
+    /// "Draft": write a commit subject for `paths` (some of `files`, the pane's whole list) from their diff, on a thread, with one Haiku call on the API key.
     /// The pane picks it up with `git_draft_take`. Nothing is committed here.
-    pub fn git_draft(&self, project: &str, paths: Vec<String>) {
+    pub fn git_draft(&self, project: &str, paths: Vec<String>, files: Vec<String>) {
         if PASSIVE.load(Ordering::Relaxed) || paths.is_empty() { return; }
         { let mut m = DRAFTS.lock().unwrap(); let s = m.entry(project.to_string()).or_insert(Slot::new(false)); if s.busy { return; } s.busy = true; s.value = None; }
         self.wake();
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || {
             let res = if !extras_on() { Err("Drafts need a saved API key with background jobs set to \"API key\" (and room under the monthly cap)".to_string()) } else {
-                let (diff, subjects) = git::draft_material(&p, &paths, DRAFT_MAX_CHARS);
+                let (diff, subjects) = git::draft_material(&p, &paths, &files, DRAFT_MAX_CHARS);
                 ask_commit(&commit_question(&diff, &subjects))
             };
             let mut m = DRAFTS.lock().unwrap();
@@ -345,7 +348,7 @@ impl Backend {
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || {
             let r = git_exec(&me, &p, &op);
-            me.git_refresh(&p); // (first: when the pane sees it done, it has the new list)
+            me.git_refresh(&p); // (first: the pane waits until it draws this list, `git_drawn`)
             me.git_busy.lock().unwrap().remove(&p);
             me.wake();
             match r { Ok(t) => me.toast(clip(&t, 120), false), Err(e) => me.toast(clip(&format!("git: {e}"), 300), true) }

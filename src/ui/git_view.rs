@@ -60,6 +60,17 @@ const AWAIT: Duration = Duration::from_secs(30);
 const LOOKED: Duration = Duration::from_secs(10);
 fn tkey(project: &str, path: &str) -> String { format!("{project}\0{path}") }
 impl GitUi {
+    /// Follow the commit that was asked for: `busy` = git is at work, `drawn` = `files` is the list read after it (`Backend::git_drawn`). The boxes are
+    /// cleared when it changed the list. True = git is done, but the list isn't here yet: the pane still counts as busy.
+    fn commit_step(&mut self, busy: bool, drawn: bool, files: &[String]) -> bool {
+        let Some((before, seen)) = &mut self.committing else { return false };
+        if busy { *seen = true; return false; }
+        if !*seen { return false; }
+        if !drawn { return true; }
+        if before != files { self.msg.clear(); self.desc.clear(); self.auto = None; }
+        self.committing = None;
+        false
+    }
     /// Is `st.files[i]` ticked?
     fn on(&self, project: &str, st: &Status, i: usize) -> bool { self.ticks.get(&tkey(project, &st.files[i])).copied().unwrap_or(!st.is_new(i)) }
     fn tick(&mut self, project: &str, path: &str, on: bool) { let k = tkey(project, path); self.spent.remove(&k); self.ticks.insert(k, on); }
@@ -446,11 +457,9 @@ impl Ui {
         if st.ask { self.pane_head(ui, "Git", |_, _| {}); return self.git_trust(ui, &project, &st); }
         let now = now_ms();
         let busy = if demo { (self.demo.as_deref() == Some("git-busy")).then(|| crate::backend::busy_say("Committing…", Duration::from_secs(60))) } else { self.b.git_busy(&project) };
+        let drawn = self.git.committing.is_none() || busy.is_some() || self.b.git_drawn(&project, &st);
+        let busy = if self.git.commit_step(busy.is_some(), drawn, &st.files) { Some("Committing…") } else { busy };
         let idle = busy.is_none();
-        if let Some((before, seen)) = &mut self.git.committing {
-            if busy.is_some() { *seen = true; }
-            else if *seen { if *before != st.files { self.git.msg.clear(); self.git.desc.clear(); self.git.auto = None; } self.git.committing = None; }
-        }
         let name = snap.projects.iter().find(|p| p.path == project).map(|p| p.name.clone()).unwrap_or_default();
 
         // What git says about each file (marks, line counts), and the branch's last commits: the last reads, refreshed on threads.
@@ -706,7 +715,7 @@ impl Ui {
                             if drafting { ui.ctx().request_repaint_after(Duration::from_millis(300)); }
                             if ui.add_enabled_ui(idle && n > 0 && !drafting, |ui| button(ui, if drafting { "Drafting…" } else { "Draft" }, Btn::Ghost, true).on_hover_text("Write the summary from the ticked files' changes (one small call on your API key). You can edit it before committing").on_disabled_hover_text(if n == 0 { "Tick at least one file" } else { "One moment" })).inner.clicked() {
                                 me.git.draft_from = Some(me.git.msg.clone());
-                                me.b.git_draft(&project, ticked.iter().map(|&i| st.files[i].clone()).collect());
+                                me.b.git_draft(&project, ticked.iter().map(|&i| st.files[i].clone()).collect(), st.files.clone());
                             }
                         }
                         // A fixed id: Draft coming or going must not take the focus out of the box.
@@ -1157,6 +1166,21 @@ mod tests {
         assert_eq!(new_left_out(&st, &[2, 3]), None);
         let only_new = Status { files: v(&["x", "y"]), untracked: 2, ..Default::default() };
         assert_eq!(commit_op("m", &only_new, &[0]), GitOp::Commit { msg: "m".into(), new: v(&["x"]), out: v(&["y"]) });
+    }
+
+    /// The list of before the commit is still drawn for a moment after it: the summary goes only once the new one is there.
+    #[test]
+    fn a_commit_is_over_when_its_list_is_drawn() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let asked = || GitUi { msg: "fix: a".into(), committing: Some((v(&["a", "b"]), false)), ..Default::default() };
+        let mut g = asked();
+        assert!(!g.commit_step(false, true, &v(&["a", "b"])) && g.committing.is_some(), "not started yet");
+        assert!(!g.commit_step(true, true, &v(&["a", "b"])));
+        assert!(g.commit_step(false, false, &v(&["a", "b"])) && g.msg == "fix: a", "done, the old list");
+        assert!(!g.commit_step(false, true, &v(&["b"])) && g.msg.is_empty() && g.committing.is_none());
+        let mut g = asked();
+        g.commit_step(true, true, &v(&["a", "b"]));
+        assert!(!g.commit_step(false, true, &v(&["a", "b"])) && g.msg == "fix: a" && g.committing.is_none(), "refused: the summary stays");
     }
 
     #[test]
