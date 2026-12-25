@@ -3,7 +3,8 @@
 //! Which chats edited a file: first by what the app has at hand (`user_saved_now`), then by the whole logs of the same chats and of their subagents
 //! (`late_look`, a moment later). Left as it is: a chat that isn't live and was quiet for a day isn't told (two weeks of logs are gigabytes), nor one whose
 //! subagent changed the file by a shell command. A save is lost for the note when its answer comes while the app quits, or the app quits within the moment
-//! `late_look` takes. A message that may not have reached Claude gives its note back, so Claude can hear it twice.
+//! `late_look` takes: the file itself is safe, and quitting shouldn't wait for logs. A message that may not have reached Claude gives its note back, so Claude
+//! can hear it twice: better than never.
 use super::*;
 use crate::ui::editor::line_hunks;
 use files::Disk;
