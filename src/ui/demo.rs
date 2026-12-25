@@ -282,8 +282,11 @@ pub(super) fn demo_code(cwd: &str) -> Arc<Vec<crate::code::Edit>> {
 
 /// `--demo code`: the tool call being typed right now, in the Code tab.
 pub(super) fn demo_live(cwd: &str) -> crate::chat::LiveView {
-    let mut l = crate::chat::LiveView { id: "c5".into(), name: "Write".into(), path: Some(format!("{}\\src\\recent.rs", cwd.trim_end_matches('\\'))), first: 1, lines: 20, total: 0, old: None, started: now_ms() - 6e3, written: None,
+    let mut l = crate::chat::LiveView { id: "c5".into(), name: "Edit".into(), path: Some(format!("{}\\src\\recent.rs", cwd.trim_end_matches('\\'))), first: 1, lines: 20, total: 0, old: None, full: None, started: now_ms() - 6e3, written: None,
         code: format!("//! Recently used items, newest first.\nuse std::collections::HashSet;\n\npub const LIMIT: usize = 12;\n\npub struct Row {{ pub id: u64, pub label: String, pub when: f64 }}\n\npub fn recent(items: Vec<Item>) -> Vec<Row> {{\n    let mut seen = HashSet::new();\n{}", DEMO_LIVE.trim_end_matches('\n').trim_end_matches('}').trim_end()) };
+    // The Code tab puts it into its made-up file: half of a loop, written over a line of it.
+    let new = "    for it in items {\n        // hidden ones don't count\n        if it.hidden || it.name.is_emp";
+    l.full = Some(Arc::new(("    for it in items {\n        if it.hidden { continue; }\n".into(), new.into())));
     l.total = l.code.chars().count();
     l
 }

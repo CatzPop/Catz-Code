@@ -251,6 +251,8 @@ pub struct Text {
     lexed: usize,
     /// Lines from..=to have states from before an edit above them: right again as soon as one of them comes out the same.
     hold: Option<(usize, usize)>,
+    /// Where Claude is writing: it stays at its place while the user types.
+    pub live: Option<Pos>,
 }
 
 fn word_class(c: char) -> u8 { if c.is_whitespace() { 0 } else if c.is_alphanumeric() || c == '_' || joins(c) { 1 } else { 2 } }
@@ -262,7 +264,7 @@ impl Text {
         t.habits(path);
         t
     }
-    fn of(path: &str, lines: Vec<Line>, disk: Arc<Disk>) -> Text { Text { lines, usual: Eol::Lf, unit: String::new(), sel: Sel::default(), goal: None, len: disk.raw.len(), base: disk, same: None, dirty: false, undo: VecDeque::new(), redo: vec![], heavy: 0, sealed: false, version: 0, lang: lang_of(path), lexed: 0, hold: None } }
+    fn of(path: &str, lines: Vec<Line>, disk: Arc<Disk>) -> Text { Text { lines, usual: Eol::Lf, unit: String::new(), sel: Sel::default(), goal: None, len: disk.raw.len(), base: disk, same: None, dirty: false, undo: VecDeque::new(), redo: vec![], heavy: 0, sealed: false, version: 0, lang: lang_of(path), lexed: 0, hold: None, live: None } }
     /// The file's usual line end and indent.
     fn habits(&mut self, path: &str) {
         let n = |e| self.lines.iter().filter(|l| l.eol == e).count();
@@ -353,6 +355,7 @@ impl Text {
         self.len = self.len - self.size(a, b) + bytes(new);
         self.version += 1;
         self.same = None;
+        self.live = self.live.map(|p| moved(p, a, b, end_of(a, new)));
         // The lexer: what follows keeps the states it had, until they prove wrong or right.
         let shift = |i: usize| i - b.line + a.line + new.len() - 1;
         self.hold = match self.hold { Some((f, t)) if t > b.line => Some((shift(f.max(b.line + 1)), shift(t))), _ if self.lexed > b.line => Some((a.line + new.len(), shift(self.lexed))), _ => None };
@@ -558,6 +561,62 @@ impl Text {
         self.sealed = true;
         if news.changes.is_empty() { self.settle(); } else { self.book(Kind::Other, before, news.changes); self.sealed = true; }
         news.shifts
+    }
+    /// `a..b` becomes `new` by somebody else (Claude, as it writes): no undo step, and `dirty` stays as it was. The user's steps move with it; one it
+    /// reaches into can't be taken back any more, nor those before it.
+    pub fn foreign(&mut self, a: Pos, b: Pos, new: &str) {
+        let new = pieces(new);
+        let (mut from, mut to, mut i) = (a, b, self.undo.len());
+        // Back through the steps: where the stretch was before each of them.
+        'all: while i > 0 {
+            i -= 1;
+            let g = &mut self.undo[i];
+            g.after = g.after.moved((from, to, end_of(from, &new)));
+            for c in g.changes.iter_mut().rev() {
+                let (now, was) = (end_of(c.at, &c.new), end_of(c.at, &c.old));
+                if now <= from { (from, to) = (moved(from, c.at, now, was), moved(to, c.at, now, was)); }
+                else if to <= c.at { c.at = moved(c.at, from, to, end_of(from, &new)); }
+                else { self.undo.drain(..=i); self.heavy = self.undo.iter().map(Group::weight).sum(); break 'all; }
+            }
+            let g = &mut self.undo[i];
+            g.before = g.before.moved((from, to, end_of(from, &new)));
+        }
+        self.redo.clear();
+        // (A cursor right where Claude writes stays: it isn't pushed along.)
+        let stay = |p: Pos| if p == a && a == b { p } else { moved(p, a, b, end_of(a, &new)) };
+        let sel = Sel { anchor: stay(self.sel.anchor), head: stay(self.sel.head) };
+        self.put(a, b, &new);
+        self.sel = Sel { anchor: self.clamp(sel.anchor), head: self.clamp(sel.head) };
+        self.goal = None; self.sealed = true;
+    }
+    /// Where `s` (its lines ended by `\n`) first is in the text.
+    pub fn place_of(&self, s: &str) -> Option<(Pos, Pos)> {
+        let t = self.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let i = t.find(s)?;
+        let pos = |i: usize| Pos { line: t[..i].matches('\n').count(), byte: i - t[..i].rfind('\n').map_or(0, |n| n + 1) };
+        Some((pos(i), pos(i + s.len())))
+    }
+    /// What `base` became elsewhere (`theirs`) goes into this text, which the user made from `base`, too. False = both changed the same lines: nothing is done.
+    pub fn merge(&mut self, base: &str, theirs: &str) -> bool {
+        let (b, t) = (pieces(base), pieces(theirs));
+        let (news, mine) = {
+            let (mut ids, mut n) = (HashMap::new(), [vec![], vec![], vec![]]);
+            let all: [Vec<&str>; 3] = [b.iter().map(|l| l.0.as_str()).collect(), t.iter().map(|l| l.0.as_str()).collect(), self.lines.iter().map(|l| l.text.as_str()).collect()];
+            for (n, lines) in n.iter_mut().zip(all) { for l in lines { let next = ids.len() as u32; n.push(*ids.entry(l).or_insert(next)); } }
+            (hunks(&n[0], &n[1]), hunks(&n[0], &n[2]))
+        };
+        let same = |x: &(Range<usize>, Range<usize>), y: &(Range<usize>, Range<usize>)| x.0 == y.0 && t[x.1.clone()].iter().map(|l| &l.0).eq(self.lines[y.1.clone()].iter().map(|l| &l.text));
+        let meet = |x: &Range<usize>, y: &Range<usize>| if x.is_empty() || y.is_empty() { x.start <= y.end && y.start <= x.end } else { x.start < y.end && y.start < x.end };
+        let news: Vec<_> = news.into_iter().filter(|x| !mine.iter().any(|y| same(x, y))).collect();
+        // (Lines put behind the last one, or its end gone: which line end goes with them isn't said, so it counts as the same lines.)
+        if news.iter().any(|x| (x.0.end == b.len() && (x.0.is_empty() || x.1.is_empty())) || mine.iter().any(|y| meet(&x.0, &y.0))) { return false; }
+        for (o, n) in news.into_iter().rev() {
+            let above = |f: &dyn Fn(&(Range<usize>, Range<usize>)) -> usize| mine.iter().filter(|m| m.0.end <= o.start).map(f).sum::<usize>();
+            let at = o.start + above(&|m| m.1.len()) - above(&|m| m.0.len());
+            let (from, to) = (self.start(at), self.start(at + o.len()));
+            self.foreign(from, to, &t[n].iter().map(|l| format!("{}{}", l.0, l.1.s())).collect::<String>());
+        }
+        true
     }
     /// Make the lines the disk's.
     fn renew(&mut self, disk: &Disk) -> News {
@@ -1077,6 +1136,8 @@ pub struct Editor {
     taps: (u8, f64, Pos2), took: (Pos, Pos), drag: Option<Pos2>,
     /// Bring the cursor on screen (true: to the middle if it isn't there).
     reveal: Option<bool>,
+    /// Bring this place on screen: where Claude writes, while the editor follows it.
+    pub chase: Option<Pos>,
     /// When the cursor last moved: it doesn't blink then.
     moved: f64,
     widest: Option<(u64, u32)>,
@@ -1096,7 +1157,7 @@ pub fn focused(ctx: &egui::Context) -> bool { let f = ctx.memory(|m| m.focused()
 impl Editor {
     pub fn new(path: &str, disk: Arc<Disk>) -> Editor { Editor::of(Text::new(path, disk)) }
     pub fn of(text: Text) -> Editor {
-        Editor { text, scroll: [0.0; 2], find: Find::default(), preedit: String::new(), taps: (0, -9.0, Pos2::ZERO), took: Default::default(), drag: None, reveal: None, moved: -9.0, widest: None, toks: (0, HashMap::new()), pane: None, others: HashMap::new(), drawn: (0, 0, 0.0) }
+        Editor { text, scroll: [0.0; 2], find: Find::default(), preedit: String::new(), taps: (0, -9.0, Pos2::ZERO), took: Default::default(), drag: None, reveal: None, chase: None, moved: -9.0, widest: None, toks: (0, HashMap::new()), pane: None, others: HashMap::new(), drawn: (0, 0, 0.0) }
     }
     /// The pane `id` is drawn now. One seen for the first time begins where the last one is.
     fn turn_to(&mut self, id: Id) {
@@ -1111,6 +1172,14 @@ impl Editor {
     pub fn reload(&mut self, path: &str, disk: Arc<Disk>) { let s = self.text.reload(path, disk); self.follow(&s); }
     /// `reload`, worked out on a thread (`Text::adopt`).
     pub fn adopt(&mut self, f: Fresh, disk: Arc<Disk>) { let s = self.text.adopt(f, disk); self.follow(&s); }
+    /// `Text::foreign`; what is on screen stays where it is.
+    pub fn foreign(&mut self, a: Pos, b: Pos, new: &str) {
+        self.text.foreign(a, b, new);
+        let old = b.line - a.line + 1;
+        self.follow(&[Shift { at: a.line, old, new: 1 + new.matches('\n').count() }]);
+    }
+    /// Where Claude writes: `s` goes in there, with the file's usual line ends.
+    pub fn write_on(&mut self, s: &str) { if let Some(p) = self.text.live { let s = self.text.ours(s); self.foreign(p, p, &s); } }
     fn follow(&mut self, shifts: &[Shift]) {
         for y in std::iter::once(&mut self.scroll[1]).chain(self.others.values_mut().map(|v| &mut v.scroll[1])) {
         let top = (*y / ROW as f64) as usize;
@@ -1323,6 +1392,11 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
         let room = (4.0 * cw as f64).min(page[0] / 4.0);
         if x < e.scroll[0] { e.scroll[0] = x - room; } else if x + room > e.scroll[0] + page[0] { e.scroll[0] = x + room - page[0]; }
     }
+    // (Only up and down, with some lines below; not against what the user does in this very frame.)
+    if let Some(p) = e.chase.take().filter(|_| !out.touched) {
+        let (y, row) = (p.line as f64 * ROW as f64, ROW as f64);
+        if y < e.scroll[1] || y + 3.0 * row > e.scroll[1] + page[1] { e.scroll[1] = if y < e.scroll[1] || y > e.scroll[1] + 2.0 * page[1] { y - page[1] / 2.0 } else { y + 3.0 * row - page[1] }; }
+    }
     for a in 0..2 { e.scroll[a] = e.scroll[a].clamp(0.0, max[a]); }
     if e.text.sel != was || e.text.version != version { e.moved = now; }
     out.edited = e.text.version != version;
@@ -1364,6 +1438,8 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
         line(ui, &text, l, &known.1, (from, col, to), &font, cw, &|c| pos2(x_of(c), mid), &mut e.drawn);
     }
 
+    // Where Claude writes.
+    if let Some(c) = e.text.live.filter(|c| (first..=last).contains(&c.line)) { let c = pos2(x_of(e.text.lines[c.line].col(c.byte)), y_of(c.line)); if view.expand(2.0).contains(c) { text.rect_filled(Rect::from_min_size(pos2(c.x - 1.0, c.y + 1.5), vec2(2.0, ROW - 3.0)), 0.0, *crate::ui::ACCENT); } }
     // The cursor, and what an IME writes there.
     let at = pos2(x_of(col), y_of(head.line));
     let caret = |x: f32| Rect::from_min_size(pos2(x - 1.0, at.y + 1.5), vec2(2.0, ROW - 3.0));

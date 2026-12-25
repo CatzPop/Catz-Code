@@ -43,6 +43,8 @@ pub struct LiveView {
     pub total: usize,
     /// Edit: the text being replaced (its first lines).
     pub old: Option<String>,
+    /// The whole text being replaced (Edit; empty for a Write) and all of the new one so far, once that has begun: the Code tab puts it into the file.
+    pub full: Option<Arc<(String, String)>>,
     pub started: f64, pub written: Option<f64>,
 }
 
@@ -107,8 +109,9 @@ impl LiveTool {
         let lines = all.len();
         let first = lines.saturating_sub(LIVE_LINES);
         let old = if edit { partial_str(&self.json, "old_string").map(|o| o.split('\n').take(6).collect::<Vec<_>>().join("\n")) } else { None };
+        let full = match self.name.as_str() { "Write" => Some((String::new(), code.clone())), "Edit" => partial_str(&self.json, "new_string").map(|n| (partial_str(&self.json, "old_string").unwrap_or_default(), n)), _ => None }.map(Arc::new);
         let path = partial_str(&self.json, "file_path").or_else(|| partial_str(&self.json, "notebook_path")).filter(|p| !p.is_empty());
-        Some(LiveView { id: self.id.clone(), name: self.name.clone(), path, code: all[first..].join("\n"), first: first + 1, lines, total: code.chars().count(), old, started: self.started, written: self.written })
+        Some(LiveView { id: self.id.clone(), name: self.name.clone(), path, code: all[first..].join("\n"), first: first + 1, lines, total: code.chars().count(), old, full, started: self.started, written: self.written })
     }
 }
 
