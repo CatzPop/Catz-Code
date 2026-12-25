@@ -57,6 +57,10 @@ fn git_cache_trim() {
     WATCHED.lock().unwrap().retain(|_, t| t.elapsed() < CACHE_IDLE);
 }
 const LOG_LEN: usize = 60;
+
+/// A project's `git_busy` entry, held by a board's merge: no action of the Git pane begins until it is dropped.
+pub(super) struct GitHold<'a> { b: &'a Backend, project: String }
+impl Drop for GitHold<'_> { fn drop(&mut self) { self.b.git_busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.project); self.b.wake(); } }
 /// How long what the pane shows may be before it is read again (a file edited again changes no status, only its diff).
 const DETAIL_MAX_AGE: Duration = Duration::from_secs(4);
 
@@ -356,12 +360,21 @@ impl Backend {
     /// The files that were new in the commit undone just now (as in `git::Status.files`), handed over once.
     pub fn git_undone_take(&self, project: &str) -> Option<Vec<String>> { UNDONE.lock().unwrap().remove(project) }
 
-    /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
+    /// Take the project's `git_busy` entry. `Err` = what has it now.
+    fn git_take(&self, project: &str, label: &'static str) -> Result<(), &'static str> {
+        { let mut b = self.git_busy.lock().unwrap(); if let Some(has) = b.get(project) { return Err(has.0); } b.insert(project.to_string(), (label, Instant::now())); }
+        self.wake();
+        Ok(())
+    }
+    /// The same for a board's merge, until the hold is dropped.
+    pub(super) fn git_hold(&self, project: &str) -> Result<GitHold<'_>, &'static str> { self.git_take(project, "Merging…").map(|_| GitHold { b: self, project: project.to_string() }) }
+
+    /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project, a board's merge counted
+    /// (`git_hold`): one that is refused says so ("Push" on Home doesn't show that git is at work).
     pub fn git_run(&self, project: &str, op: GitOp) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit { .. } | GitOp::CommitPaths { .. } | GitOp::CommitPush(_) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
-        { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), (label, Instant::now())); }
-        self.wake();
+        if let Err(has) = self.git_take(project, label) { return self.toast(format!("Git is still at work in this project ({has}). Try again when it is done"), false); }
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || me.git_work(&p, &op));
     }
