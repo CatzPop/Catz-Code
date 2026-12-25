@@ -1059,7 +1059,7 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
     let tracks = [Rect::from_min_max(pos2(view.left(), area.bottom() - BAR), pos2(area.right() - BAR, area.bottom())), Rect::from_min_max(pos2(area.right() - BAR, area.top()), area.max)];
     let (mut bars, mut on_bar) = ([None; 2], false);
     for a in 0..2 { bars[a] = bar(ui, id.with(("bar", a)), tracks[a], a, &mut e.scroll[a], max[a], page[a], &mut out.touched, &mut on_bar); }
-    // A click on a bar leaves the keyboard where it was: here in the text, in `find_bar` in its box. (It ends what an IME was writing.)
+    // A click on a bar leaves the keyboard where it was: here in the text, in `find_bar` in its box. (It ends what an IME was writing. A field outside the editor loses it, as by any click beside it.)
     if on_bar && had == Some(id) { resp.request_focus(); e.preedit.clear(); }
     let find_id = id.with("find-text");
     let find_rect = { let w = (area.width() - 2.0 * BAR).min(400.0); Rect::from_min_size(pos2(area.right() - BAR - 6.0 - w, area.top() + 6.0), vec2(w, 42.0)) };
