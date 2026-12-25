@@ -100,7 +100,8 @@ fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 
 /// `Command running in background with ID: X. Output is being written to: PATH. You will ...` -> (id, path)
 fn bg_start(text: &str) -> Option<(String, Option<String>)> {
-    let rest = text.strip_prefix("Command running in background with ID:")?.trim_start();
+    // (the second: one that ran past its time limit)
+    let rest = text.strip_prefix("Command running in background with ID:").or_else(|| text.strip_prefix("Command did not complete within")?.split_once("moved to the background (ID:").map(|x| x.1))?.trim_start();
     let id: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect();
     if id.is_empty() { return None; }
     let path = rest.split("written to:").nth(1).and_then(|p| p.split(".output").next()).map(|p| format!("{}.output", p.trim()));
@@ -313,7 +314,8 @@ impl Parser {
     }
 
     /// Find the output file of the foreground command that runs (see the module doc; IO: backend threads only). Only when no other command of the
-    /// chat could own it: one runs, and one file that no background task has was made since it was asked for. (A subagent's command can still be taken
+    /// chat could own it: one runs, and one file with text in it that no background task has was made since it was asked for, or a little before (Claude Code
+    /// starts a command while the rest of its message is still being written, and logs it after that). (A subagent's command can still be taken
     /// for it while its own waits for permission; its file goes when it ends, and then the next pass looks again.)
     pub fn find_live(&mut self, root: &Path, session: &str) {
         let mut open = self.entries.iter().enumerate().filter(|(_, e)| e.is_running() && e.shell != Shell::Terminal && (!e.background || e.output_file.is_none()));
@@ -324,8 +326,9 @@ impl Parser {
         for f in std::fs::read_dir(root).into_iter().flatten().flatten().filter_map(|d| std::fs::read_dir(d.path().join(session).join("tasks")).ok()).flatten().flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
             let Some(task) = name.strip_suffix(".output").filter(|t| t.starts_with('b') && !self.by_task.contains_key(*t)) else { continue };
-            let made = f.metadata().ok().and_then(|m| m.created().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-            if made >= since && !task.is_empty() { found.push(f.path()); }
+            let Some(md) = f.metadata().ok().filter(|m| m.len() > 0) else { continue };
+            let made = md.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+            if made >= since - 30_000.0 && !task.is_empty() { found.push(f.path()); }
         }
         if let [p] = found.as_slice() { let p = p.to_string_lossy().into_owned(); self.out()[i].output_file = Some(p); }
     }
@@ -338,7 +341,7 @@ impl Parser {
             let en = &self.entries[i];
             let Some(p) = en.output_file.as_ref().filter(|_| en.background || en.is_running()) else { continue };
             let Ok(md) = std::fs::metadata(p) else {
-                if !en.background { let id = en.tool_id.clone(); self.out()[i].output_file = None; self.live_seen.remove(&id); } // it ended (its result comes), or the file was another's
+                if !en.background { let id = en.tool_id.clone(); let en = &mut self.out()[i]; en.output_file = None; en.live = false; en.output_tail.clear(); self.live_seen.remove(&id); changed = true; } // it ended (its result comes), or the file was another's
                 continue
             };
             let sig = (md.len(), crate::util::mtime_ms(&md) as u64);
@@ -346,7 +349,8 @@ impl Parser {
             let (id, p) = (en.tool_id.clone(), p.clone());
             if let Some(t) = read_file_tail(Path::new(&p), 64 * 1024) {
                 let tail = tail_text(&t, tail_lines, KEEP_CHARS);
-                if en.output_tail != tail || !en.live { let en = &mut self.out()[i]; en.output_tail = tail; en.live = true; changed = true; }
+                let live = en.background || !tail.is_empty(); // (`... | tail` writes nothing until it ends)
+                if en.output_tail != tail || en.live != live { let en = &mut self.out()[i]; en.output_tail = tail; en.live = live; changed = true; }
             }
             self.live_seen.insert(id, sig);
         }
@@ -425,6 +429,28 @@ mod tests {
         assert!(e[2].is_running() && !e[2].background);
     }
 
+    /// `find_live` + `refresh_live` for a command logged at `ms`.
+    fn look_after(p: &mut Parser, root: &Path, ms: i64) -> bool {
+        let (d, t) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+        let (z, era) = (d + 719_468, (d + 719_468).div_euclid(146_097)); // days -> date
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let (doy, y) = (doe - (365 * yoe + yoe / 4 - yoe / 100), yoe + era * 400);
+        let mp = (5 * doy + 2) / 153;
+        let (day, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+        let iso = format!("{:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z", if m <= 2 { y + 1 } else { y }, t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000);
+        assert_eq!(crate::util::parse_iso(&iso), Some(ms as f64));
+        p.out()[0].ts_start = Some(iso);
+        p.find_live(root, "sess");
+        p.refresh_live(5)
+    }
+
+    #[test]
+    fn a_command_past_its_time_limit_goes_on_in_the_background() {
+        let e = parse_entries(&[tu("a", "Bash", json!({"command":"make"})), tr("a", "Command did not complete within its 590s timeout and was moved to the background (ID: b7). Output is being written to: C:\\t\\b7.output. You will be notified when it completes.", false, json!({"stdout":"","stderr":"","backgroundTaskId":"b7"}))], 5);
+        assert_eq!((e[0].background, e[0].is_running(), e[0].task_id.as_deref(), e[0].output_file.as_deref()), (true, true, Some("b7"), Some("C:\\t\\b7.output")));
+    }
+
     #[test]
     fn a_foreground_command_shows_its_output_live() {
         let root = std::env::temp_dir().join(format!("catz-console-live-{}", std::process::id()));
@@ -439,6 +465,8 @@ mod tests {
         let mut p = run(OLD);
         file("a1.output", "an agent's");
         assert!(!look(&mut p) && !p.entries[0].live, "no file of its own yet");
+        file("b1.output", "");
+        assert!(!look(&mut p) && !p.entries[0].live, "nothing written yet");
         file("b1.output", "Compiling x\n");
         assert!(look(&mut p));
         assert_eq!((p.entries[0].live, p.entries[0].is_running(), p.entries[0].output_tail.as_str()), (true, true, "Compiling x"));
@@ -446,9 +474,17 @@ mod tests {
         assert!(look(&mut p) && p.entries[0].output_tail.ends_with("y"));
         // it ends: the file goes, then its result comes
         std::fs::remove_file(tasks.join("b1.output")).unwrap();
-        assert!(!look(&mut p) && p.entries[0].output_tail.ends_with("y"), "the text stays until the result is there");
+        assert!(look(&mut p) && !p.entries[0].live && p.entries[0].output_tail.is_empty(), "it could have been a subagent's");
         p.feed(&tr("a", "done", false, json!({"stdout":"done","stderr":""})), 5);
         assert_eq!((p.entries[0].live, p.entries[0].output_file.is_none(), p.entries[0].output_tail.as_str()), (false, true, "done"));
+        // logged some seconds after it started, with another's empty file beside it
+        file("b1.output", "early"); file("b9.output", "");
+        let mut p = run(OLD);
+        let made = std::fs::metadata(tasks.join("b1.output")).unwrap().created().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        assert!(look_after(&mut p, &root, made + 5000) && p.entries[0].output_tail == "early");
+        let mut p = run(OLD);
+        assert!(!look_after(&mut p, &root, made + 60_000), "too old to be its own");
+        for n in ["b1.output", "b9.output"] { std::fs::remove_file(tasks.join(n)).unwrap(); }
         // a doubt: none is taken
         file("b2.output", "x");
         let mut p = run("2999-01-01T00:00:00.000Z");

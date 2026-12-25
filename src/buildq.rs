@@ -105,12 +105,17 @@ pub fn act_word(line: &str, ran: &[crate::console::Entry]) -> &'static str {
 
 /// A script without the text it feeds to a command (`<<EOF` up to its `EOF`), its lines that go on after a `\` made one.
 fn no_heredocs(cmd: &str) -> String {
-    let (mut out, mut end) = (String::new(), None::<String>);
-    for l in cmd.replace("\r\n", "\n").replace("\\\n", " ").lines() {
-        if let Some(e) = &end { if l.trim() == e { end = None; } continue; }
+    let cmd = cmd.replace("\r\n", "\n").replace("\\\n", " ");
+    let lines: Vec<&str> = cmd.lines().collect();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < lines.len() {
+        let l = lines[i];
+        i += 1;
         if let Some((_, r)) = l.split_once("<<").filter(|(_, r)| !r.starts_with('<')) {
             let r = r.trim_start_matches('-').trim_start().trim_start_matches(['"', '\'']);
-            end = Some(r.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect()).filter(|e: &String| e.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+            let end: String = r.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            // (no such line: it was a `<<` in quotes, a comment or a sum)
+            if let Some(n) = lines[i..].iter().position(|x| !end.is_empty() && x.trim() == end) { i += n + 1; }
         }
         out.push_str(l); out.push('\n');
     }
@@ -289,6 +294,7 @@ mod tests {
         for (cmd, w) in [
             ("cd /d/app\nnpm test", "testing"), ("# don't skip any\npytest -q", "testing"), ("cd /d/app\r\ncargo build", "building"), ("cargo \\\n  test", "testing"),
             ("cat <<'EOF'\nnpm test\nEOF\nls", "reading"), ("cat <<EOF\nit's\nEOF\ncargo check", "building"), ("echo \"a # b\"; cargo test", "testing"), ("grep x <<< \"$a\"\ncargo test", "testing"),
+            ("rg \"<<EOF\" src\ncargo test", "testing"), ("echo $((1<<N))\ncargo build", "building"),
         ] { assert_eq!(word(cmd), w, "{cmd}"); }
         assert_eq!(word(&format!("cd {}\ncargo test", "x/".repeat(100))), "testing", "past where the line is cut");
         assert_eq!(act_word("Running Bash: ls", &crate::console::parse_entries(&[serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"cargo test"}}]}})], 5)), "reading", "another command's text doesn't count");

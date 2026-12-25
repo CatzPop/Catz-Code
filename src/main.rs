@@ -239,8 +239,8 @@ struct App {
     shown: bool,
     start_hidden: bool,
     just_hid: bool,
-    /// The pane slot and chat whose Console a click on a building row opened (`Ui::output_tab`).
-    output_tab: Option<(usize, String)>,
+    /// The pane slots and chats whose Console a click on a building row opened (`Ui::output_tab`).
+    output_tab: Vec<(usize, String)>,
     shot: Option<Shot>,
     popups: popup::Popups,
     /// Tray "Phone server" checkbox, kept in step when the sidebar's Phone menu flips it. None in --shot mode.
@@ -1092,7 +1092,7 @@ fn main() -> eframe::Result {
                 popups.shot = Some((path.clone(), false, Arc::new(AtomicBool::new(false))));
             }
             let shot = Shot { path, view, started: std::time::Instant::now(), opened: false, early: false, asked: false, done: Arc::new(AtomicBool::new(false)), resize, frames: None };
-            return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, output_tab: None, shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false, frame_log: None, frame_t0: std::time::Instant::now() }));
+            return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, output_tab: vec![], shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false, frame_log: None, frame_t0: std::time::Instant::now() }));
         }
         let do_quit = { let (ctx, quit, b) = (ctx.clone(), quit.clone(), b.clone());
             Arc::new(move || { if !RESTART.load(Ordering::SeqCst) { autostart::watch_quit(); } quit.store(true, Ordering::SeqCst); b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }) };
@@ -1179,7 +1179,7 @@ fn main() -> eframe::Result {
         // --open <session-id>: start with that session open.
         if let Some(i) = args.iter().position(|a| a == "--open") { if let Some(id) = args.get(i + 1) { ui_state.select(ui::Sel::Session(id.clone())); } }
         if args.iter().any(|a| a == "--update-failed") { b.toast("The new build crashed when it started, so the dashboard went back to the previous one.", true); }
-        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, output_tab: None, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), startup_check: Some(startup_check), restart_item: Some(restart_item), update_shown: false, frame_log: Some(FrameLog::new(if std::env::var_os("CATZ_PROF").is_some() { 10.0 } else { 300.0 })), frame_t0: std::time::Instant::now() }))
+        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, output_tab: vec![], shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), startup_check: Some(startup_check), restart_item: Some(restart_item), update_shown: false, frame_log: Some(FrameLog::new(if std::env::var_os("CATZ_PROF").is_some() { 10.0 } else { 300.0 })), frame_t0: std::time::Instant::now() }))
     }));
     if RESTART.load(Ordering::SeqCst) { update::relaunch_after_exit(); }
     result

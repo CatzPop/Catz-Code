@@ -375,20 +375,20 @@ impl Ui {
     }
 
     /// After each frame. `asked` = the chat whose building row was clicked: its pane (open by now) shows its Console, if a command there has live
-    /// output and no pane of its own shows it already. `own` = the slot and chat that were switched so: the next chat in that slot starts on its feed.
-    pub fn output_tab(&mut self, own: &mut Option<(usize, String)>, asked: Option<String>) {
+    /// output and no pane of its own shows it already. `own` = the slots and chats that were switched so: the next chat in such a slot starts on its feed.
+    pub fn output_tab(&mut self, own: &mut Vec<(usize, String)>, asked: Option<String>) {
         let t = crate::home_layout::Tab::Commands;
-        if let Some((i, id)) = own.as_ref() {
-            let (i, theirs) = (*i, self.chat_tab.get(i) != Some(&t)); // theirs: the user picked another tab since
-            let left = left_chat(self.panes.views.get(i), id);
-            if left && !theirs { self.chat_tab.remove(&i); }
-            if left || theirs { *own = None; }
-        }
+        own.retain(|(i, id)| {
+            if self.chat_tab.get(i) != Some(&t) { return false; } // the user picked another tab since
+            let left = left_chat(self.panes.views.get(*i), id);
+            if left { self.chat_tab.remove(i); }
+            !left
+        });
         let Some(id) = asked else { return };
         let live = id.starts_with("home-") || self.b.snapshot.read().unwrap().console.get(&id).is_some_and(|v| v.iter().any(|e| e.is_running() && e.live));
         if !live || self.panes.find(&Sel::Tab(id.clone(), t)).is_some() { return; }
         let Some(i) = self.panes.find(&Sel::Session(id.clone())) else { return };
-        if self.chat_tab.get(&i) != Some(&t) { self.chat_tab.insert(i, t); *own = Some((i, id)); }
+        if self.chat_tab.get(&i) != Some(&t) { self.chat_tab.insert(i, t); own.push((i, id)); }
     }
 
     /// Show the chat's tab `t` in the pane being drawn, in place of the feed; a copy of that tab pulled out earlier comes back with it.
