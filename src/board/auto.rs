@@ -1045,7 +1045,7 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
         match chats.get(&s.id) {
             Some(C::Busy | C::NeedsYou) => {
                 // (While the gate still has the step in hand its [x] isn't proven: a turn then is no follow-up, the reviewer has yet to read the step.)
-                if mem.worked.insert(s.id) { if s.status != Status::Done { mem.follow.remove(&s.id); } else if !mem.gates.get(&s.id).is_some_and(|g| g.phase.pending()) { mem.follow.insert(s.id); } }
+                if mem.worked.insert(s.id) { if s.status != Status::Done { mem.follow.remove(&s.id); } else if !mem.gates.get(&s.id).is_some_and(|g| g.phase.pending() || matches!(&g.phase, CheckPhase::Paused(w) if w == CHAT_ENDED)) { mem.follow.insert(s.id); } }
                 mem.fin.remove(&s.id);
                 // The user is working on a step that was paused for them: it gets its fix rounds again.
                 if let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Paused(_))) { g.phase = CheckPhase::Fixing; g.attempt.fixes = 0; g.attempt.resumes = 0; g.at = now; }
@@ -1066,7 +1066,11 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
                         else if mem.gates.get(&s.id).is_some_and(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)) { mem.gates.remove(&s.id); },
                     _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); }
                         // (Not while the gate's own next move still waits for BOARD.md.)
-                        else if !mem.undone_stands(s.id) && let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)) { g.phase = CheckPhase::Paused(CHAT_ENDED.into()); g.at = now; },
+                        else if !mem.undone_stands(s.id) && let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)) {
+                            g.phase = CheckPhase::Paused(CHAT_ENDED.into()); g.at = now;
+                            // Ticked off by its chat before the check passed: open again (`reopen_due`), so nothing starts on it.
+                            if s.status == Status::Done && !mem.follow.contains(&s.id) { mem.reopen.insert(s.id, (now, UNDONE_MS)); }
+                        },
                 }
             }
             // A limit stop is continued later (`auto_step`), the chat is still the step's.
@@ -1753,6 +1757,14 @@ mod shared_tests {
             gate_look(&mut m, b, &one(C::Busy), auto, 100e3);
             for t in [110e3, 110e3 + GATE_SETTLE_MS] { assert_eq!(gate_look(&mut m, b, &one(C::Finished), auto, t), if t > 110e3 { run() } else { vec![] }); }
         }
+        // Its chat had ticked it off at the fix: it is opened again, and what the chat does next is no follow-up, so the reviewer reads it.
+        let mut m = checking(&b);
+        m.gate_decide(1, End::Finished, Some(bad()), &ctx("cargo test"), 25e3);
+        gate_look(&mut m, &done, &one(C::Busy), true, 30e3);
+        for t in [70e3, 70e3 + GATE_SETTLE_MS] { assert!(gate_look(&mut m, &done, &one(C::Failed), true, t).is_empty()); }
+        assert_eq!(m.reopen_due(&done, 90e3), [1]);
+        gate_look(&mut m, &done, &one(C::Busy), true, 100e3);
+        assert!(phase(&m, 1) == CheckPhase::Fixing && !m.follow_up(1));
         // The same at any fix; with auto-advance on an open step goes on by itself.
         for auto in [false, true] {
             let mut m = checking(&b);

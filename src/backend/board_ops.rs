@@ -451,6 +451,7 @@ pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut
             if !after { continue; }
             let cmd = shell(call, id, since, at.unwrap_or(since));
             // A command that failed can have changed files before that (`rm a.rs && cargo test`); one that was refused never ran.
+            // (Whether it did can't always be told, a new file it deleted for one: then once more it is.)
             if c["is_error"] == true && !(cmd.is_some() && was_run(&c)) { continue; }
             crate::changes::add_touched(&mut named, call, dir);
             p.feed(call);
@@ -2309,7 +2310,8 @@ mod tests {
         fs::remove_file(d.join("out.txt")).unwrap();
         assert!(!new(&[("Bash", sh("python make.py"), 29, 31)]), "it wrote nothing");
         crate::trust::tests::only(&[]);
-        assert!(new(&[("!Bash", sh("python make.py"), 29, 31)]) && !new(&[("Bash", sh("cargo test"), 29, 31)]), "no git: a script counts");
+        assert!(new(&[("!Bash", sh("python make.py"), 29, 31)]) && new(&[("Bash", sh("sort list > o.txt"), 29, 31)]), "no git: what may write counts");
+        for c in ["cargo test", "cargo test 2>&1 | tail -20", "cargo test > /dev/null 2>&1", "cargo test > nul"] { assert!(!new(&[("Bash", sh(c), 29, 31)]), "{c}"); }
         assert!(new(&[("Bash", sh("git add -A && git commit -q -m 'feat: b.rs'"), 34, 36)]), "git is off here, so nothing says what the commit holds");
         assert!(!new(&[("Bash", sh("git log -1 --format=%s"), 34, 36)]));
         assert!(git_off_fact(&dir).is_some());

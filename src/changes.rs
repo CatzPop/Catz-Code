@@ -321,7 +321,9 @@ pub fn may_have_written(cmd: &str, cwd: &str, ps: bool, path: &str) -> bool { le
 /// Can this command have changed files at all, or committed? By the obvious forms: a script, a `>`, `rm` and its like, the git commands that do.
 pub fn may_write(cmd: &str, cwd: &str, ps: bool) -> bool {
     let w = command_walk(cmd, cwd, ps);
-    w.script || !w.paths.is_empty() || !w.loose.is_empty() || w.into.iter().any(|p| !p.starts_with("/dev/"))
+    // (`2>&1` reads as a file `1`.)
+    let nowhere = |p: &str| p.starts_with("/dev/") || p.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("nul") || n.chars().all(|c| c.is_ascii_digit()));
+    w.script || !w.paths.is_empty() || !w.loose.is_empty() || w.into.iter().any(|p| !nowhere(p))
         || w.git.iter().any(|g| matches!(g.as_str(), "commit" | "revert" | "cherry-pick" | "am" | "apply" | "merge" | "pull" | "rebase" | "checkout" | "switch" | "restore" | "reset" | "stash" | "clean"))
 }
 
