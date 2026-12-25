@@ -592,6 +592,10 @@ pub enum HomeAction {
     SelectTerm(String),
     /// Open (or close, when it is open) the Git pane of a project. The app does it (`home::Exit::OpenGit`).
     OpenGit(String),
+    /// Open (or close, when it is open) the Builds view. The app does it (`home::Exit::OpenBuilds`).
+    OpenBuilds,
+    /// Switch the PC's build queue to this mode (`buildq::MODES`). Backend.
+    BuildMode(&'static str),
 }
 
 impl HomeState {

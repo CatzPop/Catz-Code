@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 /// What the home view wants the app to do (it has no new-chat form or panes of its own).
 #[derive(Debug, PartialEq)]
-pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String), /** the project's MCP servers window */ ProjectMcp(String), /** open (or close) the Git pane of this project */ OpenGit(String),
+pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String), /** the project's MCP servers window */ ProjectMcp(String), /** open (or close) the Git pane of this project */ OpenGit(String), /** open (or close) the Builds view */ OpenBuilds,
     /// "Catz Code" in the bar: the Home page; the open panes stay as they are, hidden until one is asked for (or Esc).
     Home,
     /// A chat's ✕ or "Stop chat": close it (the app asks first when it is working).
@@ -57,11 +57,14 @@ impl DockCx<'_> {
                     let mut drag = dock && drag_grip(ui);
                     drag |= ui.add(egui::Label::new(RichText::new("Projects").font(look::semibold(12.0)).color(crate::ui::DIM)).selectable(false).sense(if dock { egui::Sense::drag() } else { egui::Sense::hover() })).is_pointer_button_down_on() && dock;
                     let (l, acts) = (self.l, &mut *self.acts);
+                    let clear = if l.done.is_empty() { "Clear done".into() } else { format!("Clear done · {}", l.done.len()) };
+                    let room = ui.available_width() - look::button_width(ui, &clear, true) - 68.0; // (its ‹ › and the gaps)
+                    acts.extend(crate::ui::builds_view::head_button(ui, self.snap, room));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ctl = pane_ctl(ui, moves, false, None);
                         // Clear done: delete every finished chat the filters show (folded ones too); greyed when there is none
                         let n = l.done.len();
-                        let r = ui.add_enabled_ui(n > 0, |ui| look::button(ui, &if n > 0 { format!("Clear done · {n}") } else { "Clear done".into() }, Btn::Ghost, true)).inner;
+                        let r = ui.add_enabled_ui(n > 0, |ui| look::button(ui, &clear, Btn::Ghost, true)).inner;
                         if r.on_hover_text("Delete every finished chat from the dashboard (their transcripts stay on disk). Chats that need you, are working or failed stay").clicked() && n > 0 { acts.push(HomeAction::DeleteChats(l.done.clone())); }
                     });
                     ctl.grab = drag;
@@ -225,7 +228,8 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         PlanNextPart { project, area } => b.plan_next_part(&project, &area),
         ShowDiff { chat, out_of_scope } => b.request_diff(&chat, out_of_scope),
         // state-only ones were applied by the caller; NewChat is handled as an `Exit`
-        SelectChat(_) | OpenChat(_) | OpenBeside(_) | CloseChat(_) | TearTab { .. } | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleProject(_) | FoldArea { .. } | ToggleFold(_) | ToggleQuiet | EditArea { .. } | NewChat { .. } | RenameProject { .. } | ProjectMcp(_) | SelectTerm(_) | OpenGit(_) => {}
+        SelectChat(_) | OpenChat(_) | OpenBeside(_) | CloseChat(_) | TearTab { .. } | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleProject(_) | FoldArea { .. } | ToggleFold(_) | ToggleQuiet | EditArea { .. } | NewChat { .. } | RenameProject { .. } | ProjectMcp(_) | SelectTerm(_) | OpenGit(_) | OpenBuilds => {}
+        BuildMode(m) => b.set_build_mode(m),
         NewTerm { project } => b.term_open(&project),
         CloseTerm(id) => b.term_close(&id),
     }
@@ -400,6 +404,7 @@ fn finish(v: &mut HomeView, b: &Backend, snap: &Snapshot, acts: Vec<HomeAction>,
         if let HomeAction::CloseChat(id) = &a { if live { exit = Some(Exit::CloseChat(id.clone())); } continue; } // before a click that also picked the row
         if let HomeAction::TearTab { chat, tab } = &a { exit = exit.or(Some(Exit::TearTab(chat.clone(), *tab))); continue; }
         if let HomeAction::OpenGit(p) = &a { exit = exit.or(Some(Exit::OpenGit(p.clone()))); continue; }
+        if a == HomeAction::OpenBuilds { exit = exit.or(Some(Exit::OpenBuilds)); continue; }
         if let HomeAction::RenameProject { path, name } = &a { exit = exit.or(Some(Exit::RenameProject(path.clone(), name.clone()))); continue; }
         if let HomeAction::ProjectMcp(p) = &a { exit = exit.or(Some(Exit::ProjectMcp(p.clone()))); continue; }
         if let HomeAction::OpenChat(id) = &a { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }

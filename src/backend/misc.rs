@@ -14,6 +14,14 @@ impl Backend {
         });
     }
 
+    // ---------- build queue ----------
+    /// The sidebar's Builds list: switch the PC's build queue to another mode.
+    pub fn set_build_mode(&self, mode: &'static str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let me = self.me.clone();
+        std::thread::spawn(move || if let Err(e) = crate::buildq::set_mode(mode) { if let Some(b) = me.upgrade() { b.toast(format!("The build queue's mode couldn't be changed: {e}"), true); } });
+    }
+
     // ---------- Fable weekly limit ----------
     pub(super) fn maybe_check_fable(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }

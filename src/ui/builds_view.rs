@@ -1,0 +1,239 @@
+//! The PC's build queue (`buildq::queue`): the button in the sidebar's header that switches its mode, and the Builds view (what builds, the
+//! threads, who waits, what ended today). Spec: `design/buildq-switch/builds.html`.
+use super::*;
+use crate::buildq::{Job, Queue, MODES as Q_MODES};
+use crate::home_layout::HomeAction;
+
+/// The colour of each running build, on its card and its threads. (Amber is "your turn" only.)
+const COLS: [Color32; 4] = [BUSY, MAYBE, OK, PEACH];
+
+fn demo(snap: &Snapshot) -> bool { snap.sessions.first().is_some_and(|s| s.session_id.starts_with("home-")) }
+
+/// A mode's name in the list, on the button, and what it does.
+fn mode_text(q: &Queue, m: &str) -> (&'static str, &'static str, String) {
+    match m {
+        "here" => ("One at a time", "one at a time", "The same, also while you are away".into()),
+        "away" => ("Full speed", "full speed", format!("Up to {} at once on the whole processor, also while you work", q.away_builds)),
+        "paused" => ("Pause", "paused", "New builds wait, also yours and the board checks. Running ones finish".into()),
+        _ => ("Automatic", "automatic", format!("One at a time while you use the PC, up to {} when you are away {} minutes. After some minutes of one build a second may join", q.away_builds, q.away_min)),
+    }
+}
+/// The button's words that fit in `room`: with the mode, else only "Builds" (or "Paused"), else none.
+fn button_words(q: &Queue, room: f32, width: impl Fn(&str) -> f32) -> Option<String> {
+    let mode = if q.off { "off" } else { mode_text(q, &q.mode).1 };
+    let short = if q.off || q.mode != "paused" { "Builds" } else { "Paused" };
+    [format!("Builds: {mode} ▾"), format!("{short} ▾")].into_iter().find(|t| width(t) <= room)
+}
+
+/// "Builds: automatic" in the sidebar's header, `room` wide at most, with the list of modes. Nothing on a PC without the queue.
+pub fn head_button(ui: &mut egui::Ui, snap: &Snapshot, room: f32) -> Option<HomeAction> {
+    let q = crate::buildq::queue(ui.ctx(), false, demo(snap));
+    if !q.there { return None; }
+    let text = button_words(&q, room, |t| button_width(ui, t, true))?;
+    let r = button(ui, &text, Btn::Normal, true);
+    let mut act = None;
+    egui::Popup::menu(&r).id(egui::Id::new("builds_menu")).align(egui::RectAlign::BOTTOM_START).gap(6.0).show(|ui| {
+        ui.set_width(320.0);
+        menu_caption(ui, "RUST BUILDS ON THIS PC");
+        if q.off { ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new("The queue is switched off: builds don't wait").size(12.0).color(DIM)); }); }
+        for m in Q_MODES {
+            let (name, _, what) = mode_text(&q, m);
+            if mode_row(ui, name, &what, q.mode == m).clicked() { act = Some(HomeAction::BuildMode(m)); ui.close(); }
+        }
+        ui.separator();
+        if menu_row(ui, MenuIcon::Rows, "Show queue and threads", MenuEnd::None).clicked() { act = Some(HomeAction::OpenBuilds); ui.close(); }
+    });
+    if !egui::Popup::is_id_open(ui.ctx(), egui::Id::new("builds_menu")) { r.on_hover_text("How many Rust builds run at once on this PC, and the queue"); }
+    act
+}
+
+/// One mode in the list: a tick when it is on, its name, and what it does under it.
+fn mode_row(ui: &mut egui::Ui, name: &str, what: &str, on: bool) -> egui::Response {
+    let w = ui.available_width();
+    let g = ui.painter().layout(what.to_string(), egui::FontId::proportional(11.5), *DIM, w - 42.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, g.size().y + 31.0), Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let p = ui.painter();
+    if on || hot { p.rect_filled(rect, 7.0, white(if on { 0.1 } else { 0.06 })); }
+    let c = rect.left_top() + Vec2::new(17.0, 15.0);
+    if on { p.add(egui::Shape::line(vec![c + Vec2::new(-5.0, 0.0), c + Vec2::new(-1.5, 3.5), c + Vec2::new(5.0, -4.0)], Stroke::new(1.8, *TEXT))); }
+    p.text(rect.left_top() + Vec2::new(32.0, 6.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(13.0), *TEXT);
+    p.galley(rect.left_top() + Vec2::new(32.0, 24.0), g, *DIM);
+    resp
+}
+
+/// The project a build's folder belongs to: the deepest one around it, else the folder's own name.
+fn project_of(snap: &Snapshot, root: &str) -> String {
+    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let r = norm(root);
+    snap.projects.iter().filter(|p| { let q = norm(&p.path); !q.is_empty() && (r == q || r.strip_prefix(&q).is_some_and(|x| x.starts_with('\\'))) }).max_by_key(|p| p.path.len()).map_or_else(|| basename(root), |p| p.name.clone())
+}
+/// Who asked for a build, and the chat a click on it opens (one the app still knows).
+fn who(snap: &Snapshot, from: &str, chat: &str) -> (String, Option<String>) {
+    match from {
+        "check" => ("Board check".into(), None),
+        "you" => ("Your terminal".into(), None),
+        _ => match snap.sessions.iter().find(|s| s.session_id == chat) { Some(s) => (if s.name.is_empty() { "(untitled chat)".into() } else { s.name.clone() }, Some(chat.into())), None => ("A chat".into(), None) },
+    }
+}
+
+/// What each thread's box says: (build's number, the part), None = open, for the threads the builds may use. A build that is busy on more
+/// threads than it has parts (one part on many threads, tests) has boxes without a new name.
+fn boxes(run: &[Job], may: usize) -> Vec<Option<(usize, String)>> {
+    let mut v: Vec<_> = run.iter().enumerate().flat_map(|(k, j)| (0..j.used).map(move |i| Some((k, j.now.get(i).or(j.now.first().filter(|_| j.now.len() == 1)).cloned().unwrap_or_default())))).collect();
+    v.resize(may.max(v.len()), None);
+    v
+}
+
+fn dur(ms: f64) -> String { fmt_dur((ms / 1000.0).max(0.0)) }
+fn text_in(ui: &mut egui::Ui, rect: egui::Rect, text: RichText, right: bool) {
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(if right { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) }));
+    c.add(egui::Label::new(text).truncate().selectable(false));
+}
+fn caption(ui: &mut egui::Ui, text: &str) { ui.add_space(12.0); ui.label(RichText::new(text).font(semibold(12.0)).color(DIM)); ui.add_space(4.0); }
+
+impl Ui {
+    pub(super) fn builds_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let q = crate::buildq::queue(ui.ctx(), true, demo(snap));
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        let now = now_ms();
+        self.pane_head(ui, "Builds", |_, ui| {
+            if !q.full || !q.there { return; }
+            ui.label(RichText::new(format!("{} running, {} waiting{}", q.run.len(), q.wait.len(), if q.off { " · queue off" } else if q.mode == "paused" { " · paused" } else { "" })).size(12.5).color(DIM));
+            let w = ui.available_size_before_wrap().x;
+            if w >= 230.0 { ui.allocate_ui_with_layout(Vec2::new(w, 30.0), Layout::right_to_left(Align::Center), |ui| { ui.add_space(6.0); ui.label(RichText::new(format!("Processor {}%   {} GB memory free", q.cpu, q.mem)).size(12.5).color(DIM)); }); }
+        });
+        let mut open = None;
+        egui::Frame::new().inner_margin(Margin::symmetric(14, 4)).show(ui, |ui| egui::ScrollArea::vertical().id_salt("builds").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+            let note = |ui: &mut egui::Ui, t: &str| { ui.label(RichText::new(t).size(13.0).color(DIM2)); };
+            if !q.full { return note(ui, "Reading the queue…"); }
+            if !q.there { return note(ui, "This PC has no build queue."); }
+            let w = ui.available_width() - 10.0; // the scroll bar's strip
+            caption(ui, "Building now");
+            if q.run.is_empty() { note(ui, "Nothing is building."); }
+            let per = if w >= 640.0 { 2 } else { 1 };
+            let cw = (w - 10.0 * (per - 1) as f32) / per as f32;
+            for (n, pair) in q.run.chunks(per).enumerate() {
+                let (all, _) = ui.allocate_exact_size(Vec2::new(w, 84.0), Sense::hover());
+                for (i, j) in pair.iter().enumerate() {
+                    let r = egui::Rect::from_min_size(all.min + Vec2::new(i as f32 * (cw + 10.0), 0.0), Vec2::new(cw, 78.0));
+                    let (name, chat) = who(snap, &j.from, &j.chat);
+                    let resp = chat.as_ref().map(|_| ui.interact(r, ui.id().with(("build", j.pid)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open this chat"));
+                    ui.painter().rect(r, 8.0, white(if resp.as_ref().is_some_and(|x| x.hovered()) { 0.08 } else { 0.05 }), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);
+                    if resp.is_some_and(|x| x.clicked()) { open = chat; }
+                    let col = COLS[(n * per + i) % COLS.len()];
+                    let ran = now - j.run;
+                    let part = if j.last > 0.0 && ran < j.last { Some((ran.max(0.0) / j.last) as f32) } else { None };
+                    let line = |y: f32| egui::Rect::from_min_size(r.min + Vec2::new(14.0, y), Vec2::new(cw - 28.0, 22.0));
+                    ui.painter().rect_filled(egui::Rect::from_center_size(r.min + Vec2::new(19.0, 20.0), Vec2::splat(9.0)), 2.5, col);
+                    let l = line(9.0);
+                    text_in(ui, l.with_min_x(l.min.x + 17.0).with_max_x(l.max.x - 48.0), RichText::new(&name).font(semibold(13.5)).color(TEXT), false);
+                    if let Some(p) = part { text_in(ui, l, RichText::new(format!("{}%", (p * 100.0) as u32)).size(13.5).color(TEXT), true); }
+                    let bar = egui::Rect::from_min_size(r.min + Vec2::new(14.0, 37.0), Vec2::new(cw - 28.0, 5.0));
+                    ui.painter().rect_filled(bar, 2.5, white(0.1));
+                    if let Some(p) = part { ui.painter().rect_filled(bar.with_max_x(bar.min.x + bar.width() * p), 2.5, col); }
+                    let l = line(48.0);
+                    let time = match part { Some(_) => format!("{} so far, about {} left", dur(ran), dur(j.last - ran)), None if j.last > 0.0 => format!("{} so far, longer than last time", dur(ran)), None => format!("{} so far", dur(ran)) };
+                    let tw = (ui.painter().layout_no_wrap(time.clone(), egui::FontId::proportional(12.5), *DIM).size().x + 4.0).min(l.width());
+                    text_in(ui, l, RichText::new(time).size(12.5).color(DIM), true);
+                    text_in(ui, l.with_max_x((l.max.x - tw - 10.0).max(l.min.x)), RichText::new(format!("{}  ·  cargo {}", project_of(snap, &j.root), j.args)).size(12.5).color(DIM), false);
+                }
+            }
+
+            let used: usize = q.run.iter().map(|j| j.used).sum();
+            let may = q.threads - q.kept;
+            caption(ui, &format!("Threads: {used} in use, {} open{}", may.saturating_sub(used), if q.kept > 0 { format!(", {} kept free for you", q.kept) } else { String::new() }));
+            let all = boxes(&q.run, may);
+            let cols = if w >= 720.0 { 8 } else if w >= 380.0 { 4 } else { 2 };
+            let bw = (w - 7.0 * (cols - 1) as f32) / cols as f32;
+            let rows = q.threads.div_ceil(cols);
+            let (area, resp) = ui.allocate_exact_size(Vec2::new(w, rows as f32 * 55.0), Sense::hover());
+            resp.on_hover_text("Threads that builds keep busy, and the parts they compile. Windows moves the work between threads: how many are taken counts, not which box");
+            for i in 0..q.threads {
+                let r = egui::Rect::from_min_size(area.min + Vec2::new((i % cols) as f32 * (bw + 7.0), (i / cols) as f32 * 55.0), Vec2::new(bw, 48.0));
+                let (a, b) = match all.get(i) {
+                    Some(Some((k, part))) => {
+                        ui.painter().rect_filled(r, 7.0, COLS[k % COLS.len()]);
+                        ui.painter().rect_filled(r.with_min_x(r.min.x + 4.0), CornerRadius { nw: 3, sw: 3, ne: 7, se: 7 }, Color32::from_gray(26));
+                        (RichText::new(who(snap, &q.run[*k].from, &q.run[*k].chat).0).size(11.5).color(DIM), RichText::new(part).size(12.0).monospace().color(TEXT))
+                    }
+                    Some(None) => { ui.painter().rect(r, 7.0, white(0.03), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside); (RichText::new("Open").size(11.5).color(DIM2), RichText::new("")) }
+                    None => { ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside); (RichText::new("Kept free").size(11.5).color(DIM2), RichText::new("for you").size(12.0).color(DIM)) }
+                };
+                let l = egui::Rect::from_min_size(r.min + Vec2::new(11.0, 5.0), Vec2::new(bw - 16.0, 18.0));
+                text_in(ui, l, a, false);
+                text_in(ui, l.translate(Vec2::new(0.0, 19.0)), b, false);
+            }
+
+            // One line per build: number or tick, who, project, command, time.
+            let mut line = |ui: &mut egui::Ui, id: (&str, u64), first: (String, Color32), from: &str, chat: &str, root: &str, args: &str, end: String, tip: &str| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 31.0), Sense::hover());
+                let (name, chat) = who(snap, from, chat);
+                let tip = if tip.is_empty() { format!("cargo {args}") } else { format!("cargo {args}\n{tip}") };
+                let resp = if chat.is_some() { ui.interact(r, ui.id().with(id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+                if chat.is_some() && resp.hovered() { ui.painter().rect_filled(r, 5.0, white(0.05)); }
+                ui.painter().hline(r.x_range(), r.max.y, Stroke::new(1.0, LINE));
+                if resp.on_hover_text(tip).clicked() { open = chat; }
+                let wide = w >= 560.0;
+                let (nw, pw, ew) = if wide { (w * 0.27, 110.0, 110.0) } else { (w - 28.0 - 90.0 - 104.0, 82.0, 100.0) };
+                let at = |x: f32, w: f32| egui::Rect::from_min_size(r.min + Vec2::new(x, 0.0), Vec2::new(w.max(0.0), 30.0));
+                text_in(ui, at(4.0, 22.0), RichText::new(first.0).size(12.5).color(first.1), false);
+                text_in(ui, at(28.0, nw), RichText::new(name).size(13.0).color(TEXT), false);
+                text_in(ui, at(28.0 + nw + 8.0, pw), RichText::new(project_of(snap, root)).size(12.5).color(DIM), false);
+                let x = 28.0 + nw + pw + 16.0;
+                if wide { text_in(ui, at(x, w - x - ew - 8.0), RichText::new(format!("cargo {args}")).size(12.0).monospace().color(DIM), false); }
+                text_in(ui, at(w - ew - 2.0, ew), RichText::new(end).size(12.5).color(DIM), true);
+            };
+            caption(ui, "Waiting, next one first");
+            if q.wait.is_empty() { note(ui, "Nobody is waiting."); }
+            for (i, j) in q.wait.iter().enumerate() { line(ui, ("wait", j.pid as u64), ((i + 1).to_string(), *DIM), &j.from, &j.chat, &j.root, &j.args, dur(now - j.at), &j.why); }
+            caption(ui, "Finished today");
+            if q.past.is_empty() { note(ui, "No builds yet today."); }
+            for (i, p) in q.past.iter().enumerate() {
+                let (mark, end) = match p.code { 0 => (("✓".to_string(), *DIM), format!("took {}", dur(p.ran))), -1 => (("–".to_string(), *DIM), if p.ran > 0.0 { "stopped".into() } else { "gave up waiting".into() }), _ => (("✕".to_string(), BAD), format!("failed, {}", dur(p.ran))) };
+                line(ui, ("past", (p.end as u64) << 6 | i as u64), mark, &p.from, &p.chat, &p.root, &p.args, end, "");
+            }
+            ui.add_space(12.0);
+        }));
+        if let Some(id) = open { self.pane_open = Some(Sel::Session(id)); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_boxes_name_what_each_thread_does() {
+        let j = |used, now: &[&str]| Job { used, now: now.iter().map(|x| x.to_string()).collect(), ..Default::default() };
+        let part = |k: usize, s: &str| Some((k, s.to_string()));
+        assert_eq!(boxes(&[j(2, &["naga", "wgpu"]), j(1, &["sim"])], 5), [part(0, "naga"), part(0, "wgpu"), part(1, "sim"), None, None]);
+        assert_eq!(boxes(&[j(3, &["app"])], 3), [part(0, "app"), part(0, "app"), part(0, "app")], "one part on several threads");
+        assert_eq!(boxes(&[j(3, &["a", "b"])], 3), [part(0, "a"), part(0, "b"), part(0, "")]);
+        assert_eq!(boxes(&[j(2, &[])], 2), [part(0, ""), part(0, "")], "tests have no parts");
+    }
+
+    #[test]
+    fn the_button_shortens_in_a_narrow_sidebar() {
+        let q = |mode: &str, off| Queue { mode: mode.into(), off, ..Default::default() };
+        let w = |t: &str| t.chars().count() as f32;
+        assert_eq!(button_words(&q("auto", false), 50.0, w).as_deref(), Some("Builds: automatic ▾"));
+        assert_eq!(button_words(&q("auto", false), 10.0, w).as_deref(), Some("Builds ▾"));
+        assert_eq!(button_words(&q("paused", false), 10.0, w).as_deref(), Some("Paused ▾"));
+        assert_eq!(button_words(&q("paused", true), 50.0, w).as_deref(), Some("Builds: off ▾"));
+        assert_eq!(button_words(&q("auto", false), 3.0, w), None);
+    }
+
+    #[test]
+    fn a_build_belongs_to_the_deepest_project_around_it() {
+        let mut s = crate::home_demo::demo_snapshot();
+        let mut p = s.projects[0].clone();
+        (p.path, p.name) = (r"C:\demo\beyond\tools".into(), "Tools".into());
+        s.projects.push(p);
+        assert_eq!(project_of(&s, "c:/demo/beyond/tools/x"), "Tools");
+        assert_eq!(project_of(&s, r"C:\demo\beyond2"), "beyond2");
+        assert_eq!(project_of(&s, r"C:\demo\beyond"), "Beyond");
+    }
+}

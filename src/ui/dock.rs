@@ -45,6 +45,7 @@ impl Ui {
             Sel::New(_) => "New chat".into(),
             Sel::Board(_) => "Dev board".into(),
             Sel::Usage => "Usage".into(),
+            Sel::Builds => "Builds".into(),
             Sel::Term(_) => "Terminal".into(),
             Sel::Git(_) => "Git".into(),
             Sel::None => String::new(),

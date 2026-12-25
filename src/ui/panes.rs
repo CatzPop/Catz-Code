@@ -202,7 +202,7 @@ pub fn tab_parse(c: &str) -> Option<Tab> { Tab::ALL.into_iter().find(|t| tab_cod
 
 /// ui-prefs form of a view ("" = none; the new-chat screen isn't kept).
 pub fn code(s: &Sel) -> String {
-    match s { Sel::Session(id) => format!("s:{id}"), Sel::Tab(id, t) => format!("i:{}:{id}", tab_code(*t)), Sel::Board(p) => format!("b:{p}"), Sel::Usage => "usage".into(), Sel::Term(p) => format!("t:{p}"), Sel::Git(p) => format!("g:{p}"), Sel::None | Sel::New(_) => String::new() }
+    match s { Sel::Session(id) => format!("s:{id}"), Sel::Tab(id, t) => format!("i:{}:{id}", tab_code(*t)), Sel::Board(p) => format!("b:{p}"), Sel::Usage => "usage".into(), Sel::Builds => "builds".into(), Sel::Term(p) => format!("t:{p}"), Sel::Git(p) => format!("g:{p}"), Sel::None | Sel::New(_) => String::new() }
 }
 pub fn parse(c: &str) -> Sel {
     if let Some(id) = c.strip_prefix("s:") { return Sel::Session(id.into()); }
@@ -210,7 +210,7 @@ pub fn parse(c: &str) -> Sel {
     if let Some(p) = c.strip_prefix("b:") { return Sel::Board(p.into()); }
     if let Some(p) = c.strip_prefix("t:") { return Sel::Term(p.into()); }
     if let Some(p) = c.strip_prefix("g:") { return Sel::Git(p.into()); }
-    if c == "usage" { Sel::Usage } else { Sel::None }
+    match c { "usage" => Sel::Usage, "builds" => Sel::Builds, _ => Sel::None }
 }
 
 impl Panes {

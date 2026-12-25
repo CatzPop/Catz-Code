@@ -4,6 +4,7 @@
 mod board_kanban;
 mod board_nav;
 mod board_view;
+pub(crate) mod builds_view;
 pub(crate) mod chat_view;
 pub mod code_view;
 mod composer;
@@ -86,7 +87,7 @@ pub fn bar_color(p: f64) -> Color32 { if p >= 90.0 { BAD } else if p >= 70.0 { Y
 
 /// What a pane shows (`panes.rs`: where each opens, which slot has it).
 #[derive(Clone, PartialEq, Debug)]
-pub enum Sel { None, New(String), Session(String), /** One inspector tab (Activity, Commands, Console, Plan) of a chat, as a pane of its own. */ Tab(String, crate::home_layout::Tab), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage, /** Terminals of a project (its path). */ Term(String), /** Git pane: a project's path, or "" = the first repo that needs something. */ Git(String) }
+pub enum Sel { None, New(String), Session(String), /** One inspector tab (Activity, Commands, Console, Plan) of a chat, as a pane of its own. */ Tab(String, crate::home_layout::Tab), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage, /** The PC's build queue and its threads. */ Builds, /** Terminals of a project (its path). */ Term(String), /** Git pane: a project's path, or "" = the first repo that needs something. */ Git(String) }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter { All, You, Busy }
@@ -883,6 +884,7 @@ impl Ui {
             Some(crate::home::Exit::OpenBeside(id)) => self.open_beside(&id),
             Some(crate::home::Exit::RenameProject(p, n)) => self.rename_project = Some((p, n)),
             Some(crate::home::Exit::ProjectMcp(p)) => self.project_mcp = Some((p, None)),
+            Some(crate::home::Exit::OpenBuilds) => self.toggle_builds(),
             Some(crate::home::Exit::OpenGit(p)) => { match self.panes.open().into_iter().find(|&i| matches!(&self.panes.views[i], Sel::Git(cur) if self.git_project(snap, cur) == p)) { Some(i) => self.close_or_show(i), None => self.select(Sel::Git(p)) } }
             None => {}
         }
@@ -903,6 +905,7 @@ impl Ui {
             Sel::New(p) => self.new_chat(ui, snap, &p),
             Sel::Board(p) => self.board_view(ui, snap, &p),
             Sel::Usage => self.usage_view(ui, snap),
+            Sel::Builds => self.builds_view(ui, cx.snap),
             Sel::Term(p) => {
                 let name = snap.projects.iter().find(|x| x.path == p).map_or_else(|| basename(&p), |x| x.name.clone());
                 self.pane_head(ui, "Terminal", |_, ui| { ui.label(RichText::new(&name).size(12.0).color(DIM)); });
@@ -959,6 +962,7 @@ impl Ui {
     }
 
     fn toggle_usage(&mut self) { match self.panes.find(&Sel::Usage) { Some(i) => self.close_or_show(i), None => self.select(Sel::Usage) } }
+    fn toggle_builds(&mut self) { match self.panes.find(&Sel::Builds) { Some(i) => self.close_or_show(i), None => self.select(Sel::Builds) } }
     fn toggle_board(&mut self) { match self.panes.find(&Sel::Board(String::new())) { Some(i) => self.close_or_show(i), None => { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); } } }
 
     /// The home bar's left part: search box, All / Needs me / Working, and the project filter while one is set.

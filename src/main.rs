@@ -498,6 +498,7 @@ impl Shot {
                     "new" => ui::Sel::New(project.clone()),
                     "board" => ui::Sel::Board(String::new()), // the dev board: the first board with work left
                     "usage" => ui::Sel::Usage,
+                    "builds" => ui::Sel::Builds,
                     "git" => ui::Sel::Git(String::new()), // the Git pane: the first repo that needs something
                     "term" => ui::Sel::Term(project.clone()), // the first project's terminals
                     "first" => match &first { Some(id) => ui::Sel::Session(id.clone()), None => continue },

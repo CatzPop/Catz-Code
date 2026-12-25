@@ -3,6 +3,7 @@
 //! other): one ticket per build, `jobs/<pid>.txt`, lines `key=value`, `chat` = the session id. A ticket counts only with its last line `end=1`
 //! and its process alive. No queue on this PC = no tickets, and the words come from the chat's running command alone.
 //! IO only in `tick` (the console thread); the state thread hands in the rest (`set_acts`), the sidebar reads both with `now`.
+//! The Builds button and view (`ui/builds_view.rs`) read the whole queue through `queue` (a thread of its own); `set_mode` writes its one setting.
 use crate::home_layout::Status;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -56,23 +57,31 @@ fn ticket(text: &str) -> Option<HashMap<&str, &str>> {
     (m.get("end") == Some(&"1")).then_some(m)
 }
 
+/// The tickets in the queue's folder `dir` that are whole and whose process lives. A missing or unreadable folder: none.
+fn tickets(dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> Vec<HashMap<String, String>> {
+    std::fs::read_dir(dir.join("jobs")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "txt")).filter_map(|f| {
+        // the queue swaps a ticket for a newer one twice a second: one that can't be read just then is there again at once
+        let text = (0..3).find_map(|i| { if i > 0 { std::thread::sleep(std::time::Duration::from_millis(5)); } std::fs::read_to_string(&f).ok() })?;
+        let t = ticket(&text)?;
+        let n = |k: &str| t.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        alive(n("pid") as u32, n("start")).then(|| t.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+    }).collect()
+}
+/// The queue's own order: a chat (2) that waited ten minutes counts like a check (1).
+fn rank(prio: u32, at: f64, now: f64) -> u32 { if prio == 2 && now - at > 600_000.0 { 1 } else { prio } }
+
 /// The builds in the queue's folder `dir`, by the chat that started them. `alive(pid, its start time)`. A missing or unreadable folder: none.
 fn read(dir: &Path, now: f64, alive: &dyn Fn(u32, u64) -> bool) -> HashMap<String, Build> {
     let mut run = HashMap::new();
     let mut wait: Vec<(u32, f64, u32, String, Build)> = vec![];
-    for f in std::fs::read_dir(dir.join("jobs")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "txt")) {
-        // the queue swaps a ticket for a newer one twice a second: one that can't be read just then is there again at once
-        let Some(text) = (0..3).find_map(|i| { if i > 0 { std::thread::sleep(std::time::Duration::from_millis(5)); } std::fs::read_to_string(&f).ok() }) else { continue };
-        let Some(t) = ticket(&text) else { continue };
-        let s = |k: &str| t.get(k).copied().unwrap_or("");
+    for t in tickets(dir, alive) {
+        let s = |k: &str| t.get(k).map_or("", String::as_str);
         let n = |k: &str| s(k).parse::<f64>().unwrap_or(0.0);
         let pid = s("pid").parse().unwrap_or(0);
-        if !alive(pid, s("start").parse().unwrap_or(0)) { continue; }
         let waits = s("state") == "wait";
         let b = Build { place: 0, testing: matches!(s("cmd"), "test" | "t" | "bench" | "nextest") && s("phase") == "running", app: s("state") == "app", at: n("at"), run: n("run"), last: n("last"), args: s("args").into(), why: s("why").into() };
         let chat = s("chat").to_string();
-        // the queue's own order: a chat that waited ten minutes counts like a check
-        if waits { let p = s("prio").parse().unwrap_or(2); wait.push((if p == 2 && now - b.at > 600_000.0 { 1 } else { p }, b.at, pid, chat, b)); }
+        if waits { wait.push((rank(s("prio").parse().unwrap_or(2), b.at, now), b.at, pid, chat, b)); }
         // two at once: the one that started last, a build before a program that only runs
         else if !chat.is_empty() { let old = run.get(&chat); if old.is_none_or(|o: &Build| (!b.app, b.run) > (!o.app, o.run)) { run.insert(chat, b); } }
     }
@@ -86,6 +95,198 @@ fn read(dir: &Path, now: f64, alive: &dyn Fn(u32, u64) -> bool) -> HashMap<Strin
 
 /// Is the process of a ticket still there (and not another one that got its number)?
 fn alive(pid: u32, start: u64) -> bool { crate::util::pid_alive(pid) && (start == 0 || crate::chathost::process_started(pid).is_none_or(|s| s == start)) }
+
+/// A build as the Builds view shows it (`Queue`). Times in ms.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Job {
+    pub pid: u32, pub chat: String, /** who asked: "chat", "check" (a board check) or "you" (a terminal) */ pub from: String, pub root: String, pub args: String, pub why: String,
+    pub at: f64, pub run: f64, pub last: f64,
+    /// The parts it compiles right now (the queue names 12 at most), how many threads it may use, and how many it uses.
+    pub now: Vec<String>, pub limit: usize, pub used: usize,
+    /// Processor time so far.
+    pub cpu: f64,
+}
+/// A finished build. `code` -1 = stopped, or its caller gave up waiting.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Past { pub end: f64, pub root: String, pub from: String, pub chat: String, pub ran: f64, pub code: i64, pub args: String }
+/// The whole queue: for the sidebar's Builds button (`there`, `off`, `mode`) and the Builds view (the rest, read only while the view is on screen).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Queue {
+    /// This PC has a build queue; its `off` file switches it off.
+    pub there: bool, pub off: bool,
+    /// auto, here, away or paused; `away_builds` and `away_min`: what its settings say about "away".
+    pub mode: String, pub away_builds: usize, pub away_min: usize,
+    pub run: Vec<Job>, pub wait: Vec<Job>, /** newest first, since midnight */ pub past: Vec<Past>,
+    pub threads: usize, /** threads the builds leave to the user */ pub kept: usize, /** processor load in percent */ pub cpu: u32, /** free memory in GB */ pub mem: u32,
+    /// The view's part has been read.
+    pub full: bool,
+}
+pub const MODES: [&str; 4] = ["auto", "here", "away", "paused"];
+
+/// The queue's settings text with another mode: its other lines stay as they are.
+fn with_mode(text: &str, mode: &str) -> String {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut v: Vec<String> = text.lines().filter(|l| !l.starts_with("mode=")).map(String::from).collect();
+    v.insert(text.lines().position(|l| l.starts_with("mode=")).unwrap_or(0), format!("mode={mode}"));
+    v.join(nl) + nl
+}
+/// Switch the queue to `mode`. IO: a worker thread only (`Backend::set_build_mode`).
+pub fn set_mode(mode: &str) -> std::io::Result<()> { set_mode_in(&dir(), mode)?; wake(); Ok(()) }
+fn set_mode_in(dir: &Path, mode: &str) -> std::io::Result<()> {
+    if !MODES.contains(&mode) { return Err(std::io::Error::other("no such mode")); }
+    let f = dir.join("settings.txt");
+    // a waiting build may have the file open just then
+    let mut tries = 0;
+    loop {
+        let done = match std::fs::read_to_string(&f) { Ok(t) => Ok(t), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()), Err(e) => Err(e) }
+            .and_then(|t| crate::util::write_atomic(&f, with_mode(&t, mode).as_bytes()));
+        tries += 1;
+        if done.is_ok() || tries > 40 { return done; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// What a thread that reads the queue keeps between two looks.
+#[derive(Default)]
+struct Look { settings: String, /** each build's processor time over the last seconds */ cpu: HashMap<u32, Vec<(f64, f64)>>, past: Vec<Past>, past_at: Option<(u64, std::time::SystemTime)>, idle: Option<(u64, u64)> }
+impl Look {
+    fn head(&mut self, dir: &Path) -> Queue {
+        if !dir.join("jobs").is_dir() { return Queue::default(); }
+        // can't be read just now (it is being replaced): what it said last, so a pause never seems gone
+        match std::fs::read_to_string(dir.join("settings.txt")) { Ok(t) => self.settings = t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.settings.clear(), Err(_) => {} }
+        let mode = self.set("mode").filter(|m| MODES.contains(m)).unwrap_or("auto").to_string();
+        Queue { there: true, off: dir.join("off").exists(), mode, away_builds: self.num("away_builds", 3), away_min: self.num("away_after_min", 10), ..Default::default() }
+    }
+    fn set(&self, k: &str) -> Option<&str> { self.settings.lines().find_map(|l| l.split_once('=').filter(|x| x.0 == k).map(|x| x.1.trim())) }
+    fn num(&self, k: &str, or: usize) -> usize { self.set(k).and_then(|v| v.parse().ok()).unwrap_or(or) }
+
+    fn all(&mut self, dir: &Path, now: f64, alive: &dyn Fn(u32, u64) -> bool) -> Queue {
+        let mut q = self.head(dir);
+        q.full = true;
+        if !q.there { return q; }
+        q.threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mut wait: Vec<(u32, Job)> = vec![];
+        for t in tickets(dir, alive) {
+            let s = |k: &str| t.get(k).cloned().unwrap_or_default();
+            let n = |k: &str| t.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let mut j = Job { pid: n("pid") as u32, chat: s("chat"), from: s("from"), root: s("root"), args: s("args"), why: s("why"), at: n("at"), run: n("run"), last: n("last"), now: s("now").split(',').filter(|x| !x.is_empty()).map(String::from).collect(), limit: n("threads") as usize, used: 0, cpu: n("cpu") };
+            match s("state").as_str() {
+                "wait" => wait.push((rank(n("prio") as u32, j.at, now), j)),
+                "run" => {
+                    if j.limit == 0 { j.limit = q.threads; }
+                    j.used = self.used(&j, s("phase") == "compile", now);
+                    q.run.push(j);
+                }
+                _ => {} // a program that `cargo run` started: it gave its place back
+            }
+        }
+        self.cpu.retain(|p, _| q.run.iter().any(|j| j.pid == *p));
+        q.run.sort_by(|a, b| a.run.total_cmp(&b.run));
+        wait.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.at.total_cmp(&b.1.at)).then(a.1.pid.cmp(&b.1.pid)));
+        q.wait = wait.into_iter().map(|x| x.1).collect();
+        let free = if q.mode == "away" { self.num("away_free_threads", 0) } else { self.num("here_free_threads", 4) };
+        let may = q.run.iter().map(|j| j.limit).max().unwrap_or(q.threads.saturating_sub(free)).clamp(1, q.threads);
+        q.kept = q.threads - may;
+        // together they never have more than that
+        let mut left = may;
+        for j in &mut q.run { j.used = j.used.min(left); left -= j.used; }
+        self.read_past(dir);
+        let off = crate::history::local_offset_ms();
+        let midnight = ((now + off) / 864e5).floor() * 864e5 - off;
+        q.past = self.past.iter().rev().filter(|p| p.end >= midnight).take(40).cloned().collect();
+        (q.cpu, q.mem) = (self.load(), free_gb());
+        q
+    }
+    /// How many threads a build uses: its processor time over the last seconds, but at least one for each part it compiles.
+    fn used(&mut self, j: &Job, compiles: bool, now: f64) -> usize {
+        let v = self.cpu.entry(j.pid).or_default();
+        if v.last().is_some_and(|l| j.cpu < l.1) { v.clear(); } // another build with its number
+        v.push((now, j.cpu));
+        v.retain(|x| now - x.0 <= 4_000.0);
+        let (a, b) = (v[0], v[v.len() - 1]);
+        let busy = if b.0 - a.0 >= 900.0 { ((b.1 - a.1) / (b.0 - a.0)).round() as usize } else { 0 };
+        busy.max(if compiles { j.now.len() } else { 0 }).clamp(1, j.limit.max(1))
+    }
+    /// The last builds, read again only when the file grew. Its last 300 KB are some thousand builds.
+    fn read_past(&mut self, dir: &Path) {
+        use std::io::{Read, Seek, SeekFrom};
+        let f = dir.join("history.tsv");
+        let Ok(m) = std::fs::metadata(&f) else { self.past.clear(); self.past_at = None; return };
+        let at = m.modified().ok().map(|t| (m.len(), t));
+        if at.is_some() && at == self.past_at { return; }
+        let mut b = vec![];
+        let ok = std::fs::File::open(&f).and_then(|mut h| { h.seek(SeekFrom::Start(m.len().saturating_sub(300_000)))?; h.read_to_end(&mut b) });
+        if ok.is_ok() { (self.past, self.past_at) = (String::from_utf8_lossy(&b).lines().filter_map(past_line).collect(), at); }
+    }
+    /// The processor's load since the last look, in percent.
+    fn load(&mut self) -> u32 {
+        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetSystemTimes};
+        let (mut i, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        if unsafe { GetSystemTimes(&mut i, &mut k, &mut u) } == 0 { return 0; }
+        let n = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+        let (idle, all) = (n(i), n(k) + n(u)); // (kernel time has the idle time in it)
+        let was = self.idle.replace((idle, all)).unwrap_or((0, 0));
+        let d = all.saturating_sub(was.1);
+        if d == 0 { 0 } else { (100 - (100 * idle.saturating_sub(was.0) / d).min(100)) as u32 }
+    }
+}
+fn past_line(l: &str) -> Option<Past> {
+    let c: Vec<&str> = l.split('\t').collect();
+    if c.len() < 10 { return None; }
+    Some(Past { end: c[0].parse().ok()?, root: c[1].into(), from: c[3].into(), chat: c[4].into(), ran: c[6].parse().ok()?, code: c[7].parse().ok()?, args: c[9].trim_end().into() })
+}
+fn free_gb() -> u32 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { (m.ullAvailPhys >> 30) as u32 }
+}
+
+static QUEUE: LazyLock<Mutex<Arc<Queue>>> = LazyLock::new(Default::default);
+/// When the Builds view was last on screen (ms).
+static VIEWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+fn wake() { if let Some(t) = READER.get() { t.unpark(); } }
+
+/// The queue as last read; the first call starts the thread that reads it: every second while the view is on screen (`view`), else only its
+/// mode, every 3 s. UI thread, no IO. `demo` = the made-up one.
+pub fn queue(ctx: &eframe::egui::Context, view: bool, demo: bool) -> Arc<Queue> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if demo { return Arc::new(demo_queue()); }
+    let now = crate::util::now_ms() as u64;
+    if view && now.saturating_sub(VIEWED.swap(now, Relaxed)) > VIEW_MS { wake(); }
+    READER.get_or_init(|| {
+        let ctx = ctx.clone();
+        std::thread::Builder::new().name("buildq".into()).spawn(move || {
+            let mut look = Look::default();
+            loop {
+                let now = crate::util::now_ms();
+                let view = (now as u64).saturating_sub(VIEWED.load(Relaxed)) <= VIEW_MS;
+                let q = if view { look.all(&dir(), now, &alive) } else { look.head(&dir()) };
+                let old = std::mem::replace(&mut *QUEUE.lock().unwrap(), Arc::new(q.clone()));
+                // (the view's times go on by themselves)
+                if view || *old != q { ctx.request_repaint(); }
+                std::thread::park_timeout(std::time::Duration::from_millis(if view { 1000 } else { 3000 }));
+            }
+        }).expect("a thread for the build queue").thread().clone()
+    });
+    QUEUE.lock().unwrap().clone()
+}
+/// The view counts as on screen this long after it was drawn (it draws itself again each second).
+const VIEW_MS: u64 = 2_500;
+
+/// The home demo's queue: the builds its rows speak of (`DEMO`), and some that ended.
+fn demo_queue() -> Queue {
+    let (s, t) = (crate::home_demo::demo_snapshot(), crate::util::now_ms());
+    let id = |name: &str| s.sessions.iter().find(|x| x.name == name).map(|x| x.session_id.clone()).unwrap_or_default();
+    let (beyond, clipper) = (r"C:\demo\beyond".to_string(), r"C:\demo\clipper".to_string());
+    let j = |pid, name: &str, root: &String, args: &str, at: f64, run: f64, last: f64, now: &[&str]| Job { pid, chat: id(name), from: if name.is_empty() { "check" } else { "chat" }.into(), root: root.clone(), args: args.into(), at: t - at, run: if run > 0.0 { t - run } else { 0.0 }, last, now: now.iter().map(|x| x.to_string()).collect(), limit: 12, used: now.len(), ..Default::default() };
+    let p = |ago: f64, from: &str, name: &str, root: &String, args: &str, ran: f64, code| Past { end: t - ago, root: root.clone(), from: from.into(), chat: id(name), ran, code, args: args.into() };
+    Queue { there: true, mode: "auto".into(), away_builds: 3, away_min: 10, threads: 16, kept: 4, cpu: 71, mem: 13, full: true,
+        run: vec![j(1, "Erosion pass", &beyond, "build --release", 560_000.0, 541_500.0, 1_320_000.0, &["world_gen", "noise_fields", "wgpu_core", "naga", "heightmap", "render_graph", "mesh_tools"]), j(2, "Wall jump", &beyond, "test movement", 50_000.0, 40_000.0, 66_000.0, &["movement", "physics"])],
+        wait: vec![j(3, "", &clipper, "test --locked", 120_000.0, 0.0, 60_000.0, &[]), j(4, "Patrol + chase", &beyond, "test ai::", 90_000.0, 0.0, 60_000.0, &[])],
+        past: vec![p(60e3, "chat", "Biome map", &beyond, "test biomes", 48e3, 0), p(200e3, "check", "", &clipper, "check", 35e3, 0), p(420e3, "chat", "Patrol + chase", &beyond, "test ai::", 60e3, 101), p(600e3, "chat", "Pause menu", &beyond, "build", 180e3, 0), p(900e3, "you", "", &clipper, "run", 22e3, 0)],
+        ..Default::default() }
+}
 
 /// The word for what a chat does, from its last activity line (`Summary::last_activity`): the tool call that runs ("Running Bash: cargo test"),
 /// the one before ("Last: Read: x.rs"), or its own words. Between two calls it keeps "reading" and "writing", or the word would jump all the time.
@@ -324,5 +525,47 @@ mod tests {
         assert!(b.tip(NOW + 300_000.0).ends_with("longer than last time"));
         (b.place, b.why) = (2, "1 ahead".into());
         assert!(b.tip(NOW).ends_with("(1 ahead)"));
+    }
+
+    #[test]
+    fn the_view_reads_the_whole_queue() {
+        let d = queue("view", &[
+            ("1.txt", t(1, "a", "run", NOW - 90_000.0, &format!("run={}\nlast=180000\nfrom=chat\nnow=naga,wgpu\nphase=compile\nthreads=3\ncpu=5000\nend=1", NOW - 60_000.0))),
+            ("2.txt", t(2, "b", "wait", NOW - 5_000.0, "from=chat\nend=1")),
+            ("3.txt", t(3, "", "wait", NOW - 1_000.0, "from=check\nprio=1\nend=1")),
+            ("4.txt", t(4, "c", "run", NOW, "from=chat")), // half written
+            ("5.txt", t(5, "c", "run", NOW, "end=1")), // its process is gone
+            ("6.txt", t(6, "c", "app", NOW, "end=1")),
+        ]);
+        std::fs::write(d.join("settings.txt"), "mode=here\naway_builds=2\n").unwrap();
+        std::fs::write(d.join("history.tsv"), format!("cut\tshort\n{}\tD:\\x\tcheck\tchat\ta\t5\t700\t0\t3\tcheck\n{}\tD:\\x\ttest\tcheck\t\t5\t900\t101\t3\ttest\n{}\tD:\\x\tbuild\tyou\t\t0\t1\t0\t3\tbuild\n", NOW - 3.0 * 864e5, NOW - 2.0, NOW - 1.0)).unwrap();
+        let (mut look, live) = (Look::default(), |p: u32, _: u64| p != 5);
+        let q = look.all(&d, NOW, &live);
+        assert_eq!((q.there, q.off, q.mode.as_str(), q.away_builds, q.away_min), (true, false, "here", 2, 10));
+        assert_eq!(q.run.iter().map(|j| (j.pid, j.used)).collect::<Vec<_>>(), [(1, 2)]);
+        assert_eq!(q.wait.iter().map(|j| j.pid).collect::<Vec<_>>(), [3, 2], "a check goes before a chat");
+        assert_eq!(q.past.first().map(|p| (p.from.as_str(), p.code)), Some(("you", 0)));
+        assert!(q.past.len() <= 2, "an older day's build stays out");
+        // two seconds later it used six seconds of processor time: three threads, its limit
+        let run = std::fs::read_to_string(d.join("jobs/1.txt")).unwrap();
+        std::fs::write(d.join("jobs/1.txt"), run.replace("cpu=5000", "cpu=17000")).unwrap();
+        assert_eq!(look.all(&d, NOW + 2_000.0, &live).run[0].used, 3);
+        std::fs::write(d.join("off"), "").unwrap();
+        assert!(look.head(&d).off);
+        assert_eq!(look.all(&d.join("none"), NOW, &live), Queue { full: true, ..Default::default() }, "no queue on this PC");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_mode_is_switched_and_the_other_settings_stay() {
+        let d = queue("mode", &[]);
+        set_mode_in(&d, "paused").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("settings.txt")).unwrap(), "mode=paused\n", "no settings yet");
+        std::fs::write(d.join("settings.txt"), "here_builds=1\r\nmode=auto\r\nkeep_free_gb=5\r\n").unwrap();
+        set_mode_in(&d, "away").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("settings.txt")).unwrap(), "here_builds=1\r\nmode=away\r\nkeep_free_gb=5\r\n");
+        assert!(set_mode_in(&d, "fast").is_err());
+        assert_eq!(Look::default().head(&d).mode, "away");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
