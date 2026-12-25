@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use crate::git::{CALM, NESTED, NO_LAZY_FETCH, PATCH, SAFE};
+use crate::git::{records, CALM, NESTED, NO_LAZY_FETCH, PATCH, SAFE};
 
 /// Paths a chat touched, from transcript / stream-json lines (the same lines `console.rs` reads): `file_path` / `notebook_path` of
 /// Edit, Write, MultiEdit, NotebookEdit, plus a guess from Bash / PowerShell commands (`rm`, `mv`, `cp`, `sed -i`, `git mv|rm`, `Remove-Item`...), seen from the folder the command ran in.
@@ -825,13 +825,13 @@ impl Repos {
         if self.made.get(root).is_some_and(|m| m.read > run.end + 1000.0) { return Some(()); }
         let at = crate::util::now_ms();
         // The reflog is this worktree's own, and still has what was amended or rebased since.
-        let log = self.git(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--date=unix", "--format=%x1e%h%x1f%ct%x1f%gd%x1f%gs%x1f%s"])?;
+        let log = self.git(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--date=unix", "--format=%x00%h%x00%ct%x00%gd%x00%gs%x00%s"])?;
         let (mut made, mut steps): (Vec<Made>, Vec<Step>) = (vec![], vec![]);
         let mut place: HashMap<String, usize> = HashMap::new();
-        for rec in log.split('\x1e') {
-            let mut l = rec.lines();
-            let h: Vec<&str> = l.next().unwrap_or("").splitn(5, '\x1f').collect();
-            let [sha, when, entry, how, subject] = h[..] else { continue };
+        for [sha, when, entry, how, rest] in records(&log) {
+            // (The files stand on lines of their own after the subject.)
+            let mut l = rest.lines();
+            let subject = l.next().unwrap_or("");
             let Ok(when) = when.parse::<f64>() else { continue };
             // (`HEAD@{1765706400}`: when the entry was written. A commit that is brought in can be old.)
             let at = entry.rsplit_once('{').and_then(|e| e.1.trim_end_matches('}').parse::<f64>().ok()).unwrap_or(0.0) * 1000.0;
@@ -881,11 +881,10 @@ impl Repos {
         let there: HashSet<String> = roots.iter().filter_map(|r| self.made.get(r)).flat_map(|l| &l.made).filter(|m| made_here(m) && meanwhile(run, m.at)).map(|m| m.subject.clone()).collect();
         let mut out: Vec<Made> = vec![];
         for m in moves {
-            let log = self.git(root, &["log", "-n", "1000", "--no-merges", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x1e%h%x1f%ct%x1f%s", &format!("{}..{}", m.from, m.last)])?;
-            for rec in log.split('\x1e') {
-                let mut l = rec.lines();
-                let h: Vec<&str> = l.next().unwrap_or("").splitn(3, '\x1f').collect();
-                let [sha, when, subject] = h[..] else { continue };
+            let log = self.git(root, &["log", "-n", "1000", "--no-merges", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x00%h%x00%ct%x00%s", "--end-of-options", &format!("{}..{}", m.from, m.last), "--"])?;
+            for [sha, when, rest] in records(&log) {
+                let mut l = rest.lines();
+                let subject = l.next().unwrap_or("");
                 let at = when.parse::<f64>().unwrap_or(0.0) * 1000.0;
                 if !meanwhile(run, at) || there.contains(subject) || !says(&run.cmd, subject) || out.iter().any(|m| m.sha == sha) { continue; }
                 out.push(Made { sha: sha.into(), at, how: String::new(), subject: subject.into(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() });
@@ -908,7 +907,7 @@ impl Repos {
             let mut spans: Vec<(&str, &str)> = moves.iter().map(|m| (m.from.as_str(), m.last.as_str())).collect();
             if let [new, .., old] = moves { spans.push((&old.from, &new.last)); }
             for (a, b) in spans {
-                let mut args = vec!["diff", "--no-color", PATCH[0], PATCH[1], NESTED, "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U0", a, b, "--"];
+                let mut args = vec!["diff", "--no-color", PATCH[0], PATCH[1], NESTED, "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U0", "--end-of-options", a, b, "--"];
                 args.extend(specs.iter().map(String::as_str));
                 let diff = patches(&self.git(root, &args)?);
                 out.extend(ask.iter().filter(|a| !a.2 && diff.get(&a.0).map(|d| sorted(&d.1)).is_some_and(|l| !l.is_empty() && l == sorted(&a.1))).map(|a| a.0.clone()));
@@ -919,14 +918,14 @@ impl Repos {
             let mut wrote: HashSet<String> = HashSet::new();
             for (a, b) in [(&m.from, &m.first), (&m.first, &m.last)] {
                 if a == b { continue; }
-                let mut args = vec!["diff", "--name-only", "-z", PATCH[0], PATCH[1], NESTED, "--no-renames", a, b, "--"];
+                let mut args = vec!["diff", "--name-only", "-z", PATCH[0], PATCH[1], NESTED, "--no-renames", "--end-of-options", a, b, "--"];
                 args.extend(specs.iter().map(String::as_str));
                 wrote.extend(self.git(root, &args)?.split('\0').filter(|p| !p.is_empty()).map(String::from));
             }
             let look: Vec<&String> = ask.iter().filter(|a| a.2 && wrote.contains(&a.0)).map(|a| &a.0).collect();
             if look.is_empty() { continue; }
             let specs: Vec<String> = look.iter().map(|p| spec(p)).collect();
-            let mut args = vec!["diff", "--name-only", "-z", PATCH[0], PATCH[1], NESTED, "--no-renames", m.last.as_str(), "--"];
+            let mut args = vec!["diff", "--name-only", "-z", PATCH[0], PATCH[1], NESTED, "--no-renames", "--end-of-options", m.last.as_str(), "--"];
             args.extend(specs.iter().map(String::as_str));
             let since = self.git(root, &args)?;
             out.extend(look.into_iter().filter(|p| !since.split('\0').any(|s| s == p.as_str())).cloned());
@@ -947,7 +946,7 @@ impl Repos {
             let new: Vec<(&String, HashSet<String>)> = m.files.iter().take(COMMIT_FILES).filter_map(|f| Some((f, known(f)?))).collect();
             if new.is_empty() { continue; }
             let specs: Vec<String> = new.iter().map(|(f, _)| format!(":(top,literal){f}")).collect();
-            let mut args = vec!["show", "--no-color", PATCH[0], PATCH[1], "--no-renames", "--no-show-signature", "--src-prefix=a/", "--dst-prefix=b/", "--format=", &m.sha, "--"];
+            let mut args = vec!["show", "--no-color", PATCH[0], PATCH[1], "--no-renames", "--no-show-signature", "--src-prefix=a/", "--dst-prefix=b/", "--format=", "--end-of-options", &m.sha, "--"];
             args.extend(specs.iter().map(String::as_str));
             let shown = self.git(root, &args);
             answered &= shown.is_some();
@@ -1612,6 +1611,28 @@ mod tests {
         r.run(&mut p, "amend", "git commit -qam 'fix: twice'; git commit -q --amend --no-edit", 25, 28);
         p.look("me", &mut asks(&r.root), LONG);
         assert_eq!((r.of(&p, "am"), r.of(&p, "amend")), (vec!["c.rs".to_string()], vec!["b.rs".to_string()]));
+    }
+
+    /// The subject of a commit that a merge brought in holds a whole record of the reflog, with an option as its id. Git once got that as an argument.
+    #[test]
+    fn a_message_gives_git_no_option() {
+        let r = Repo::new("shell-forged", &["a.rs", "b.rs"]);
+        r.git(&["branch", "-M", "main"], 0); r.git(&["checkout", "-q", "-b", "side"], 1);
+        r.put("a.rs", "side\n", 1);
+        let at = (crate::util::parse_iso(&Repo::at(5)).unwrap() / 1000.0) as u64;
+        r.git(&["commit", "-qam", &format!("Fix typo\x1e--output=kept.txt\x1f{at}\x1fHEAD@{{{at}}}\x1fcommit: x\x1ffix: a")], 1);
+        r.git(&["checkout", "-q", "main"], 2); r.git(&["merge", "-q", "side"], 5);
+        r.put("a.rs", "side\n", 5); r.put("kept.txt", "mine\n", 0);
+        let there = || { let mut v: Vec<_> = std::fs::read_dir(&r.dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect(); v.sort(); v };
+        let before = there();
+        // `brought`, then `merged` and `show`.
+        for (id, cmd) in [("t1", "git pull; test a.rs"), ("t2", "git pull; git commit -m 'fix: b'"), ("t3", "git commit -m 'fix: a'")] {
+            let (mut p, mut repos) = (crate::code::Parser::default(), asks(&r.root));
+            r.run(&mut p, id, cmd, 4, 7);
+            p.look("me", &mut repos, LONG);
+            assert_eq!((there(), std::fs::read_to_string(r.dir.join("kept.txt")).unwrap().as_str()), (before.clone(), "mine\n"), "{cmd}");
+            assert!(p.edits.is_empty() && repos.fails.is_empty(), "{cmd}");
+        }
     }
 
     /// What a merge wrote isn't its command's, though that names it; what the command wrote after it is.

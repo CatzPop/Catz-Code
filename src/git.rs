@@ -1278,14 +1278,17 @@ pub fn merge_branch(dir: &str, from: &str, into: &str, current: &str, push_after
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Commit { pub sha: String, pub short: String, pub subject: String, pub body: String, pub author: String, pub at: u64, pub parents: usize, pub pushed: bool }
 
-const LOG_FORMAT: &str = "%H%x1f%h%x1f%P%x1f%an%x1f%ct%x1f%s%x1f%b%x1e";
-/// Parse `git log --format=LOG_FORMAT` (records end in 0x1e, fields split by 0x1f). `pushed` is left false.
+/// The records of a `git log` whose format has a `%x00` before each of its `N` fields, the commit's id first. A message, a name or a reflog text can hold
+/// every other separator, and with it a made-up record; none can hold a NUL. The ids go back to git as arguments, so a record counts only when its id is hex
+/// (and `--end-of-options` stands before one in a command).
+pub(crate) fn records<const N: usize>(out: &str) -> Vec<[&str; N]> {
+    let f: Vec<&str> = out.split('\0').skip(1).collect();
+    f.chunks_exact(N).filter_map(|r| r.try_into().ok()).filter(|r: &[&str; N]| !r[0].is_empty() && r[0].bytes().all(|b| b.is_ascii_hexdigit())).collect()
+}
+const LOG_FORMAT: &str = "%x00%H%x00%h%x00%P%x00%ct%x00%an%x00%s%x00%b";
+/// Parse `git log --format=LOG_FORMAT` (see `records`). `pushed` is left false.
 pub fn parse_log(out: &str) -> Vec<Commit> {
-    out.split('\x1e').filter_map(|rec| {
-        let f: Vec<&str> = rec.trim_start_matches(['\n', '\r']).splitn(7, '\x1f').collect();
-        if f.len() < 6 || f[0].is_empty() { return None; }
-        Some(Commit { sha: f[0].into(), short: f[1].into(), parents: f[2].split_whitespace().count(), author: f[3].into(), at: f[4].trim().parse::<u64>().unwrap_or(0) * 1000, subject: f[5].into(), body: f.get(6).map_or(String::new(), |b| b.trim().to_string()), pushed: false })
-    }).collect()
+    records(out).into_iter().map(|[sha, short, parents, at, author, subject, body]| Commit { sha: sha.into(), short: short.into(), parents: parents.split_whitespace().count(), author: author.into(), at: at.parse::<u64>().unwrap_or(0) * 1000, subject: subject.into(), body: body.trim().into(), pushed: false }).collect()
 }
 
 /// The commits the branch's remote doesn't have yet (full shas). None = git couldn't tell (no remote branch, or it is gone).
@@ -1306,7 +1309,7 @@ pub fn log(dir: &str, n: usize, upstream: bool) -> Vec<Commit> {
 /// What one commit changed (the patch, no header), cut at `COMMIT_LINES` lines. Reads only.
 pub fn show(dir: &str, sha: &str) -> String {
     let mut c = git(dir, true);
-    c.args(["--no-optional-locks", "show", "--no-color", "--format=", "--first-parent"]).args(PATCH).arg(sha);
+    c.args(["--no-optional-locks", "show", "--no-color", "--format=", "--first-parent"]).args(PATCH).args(["--end-of-options", sha, "--"]);
     match run(c, 30) { Ok(t) if t.trim().is_empty() => "No file changes in this commit.".into(), Ok(t) => capped_at(&t, COMMIT_LINES), Err(e) => format!("git: {e}") }
 }
 const COMMIT_LINES: usize = 2000;
@@ -2158,11 +2161,26 @@ pub(crate) mod tests {
 
     #[test]
     fn parses_log_records() {
-        let out = "aaa\x1fa1\x1fp1\x1fAnn\x1f1700000000\x1ffix: one\x1fbody line\n\n\x1e\nbbb\x1fb2\x1fp1 p2\x1fBob\x1f1700000100\x1fMerge x\x1f\x1e\n";
+        let out = "\0aaa\0a1\0p1\x001700000000\0Ann\0fix: one\0body line\n\n\n\0--output=x\0c3\0p1\x001700000000\0Ann\0no id\0\n\0bbb\0b2\0p1 p2\x001700000100\0Bob\0Merge x\0\n";
         let v = parse_log(out);
         assert_eq!(v.len(), 2);
         assert_eq!((v[0].sha.as_str(), v[0].short.as_str(), v[0].parents, v[0].author.as_str(), v[0].at, v[0].subject.as_str(), v[0].body.as_str()), ("aaa", "a1", 1, "Ann", 1_700_000_000_000, "fix: one", "body line"));
         assert_eq!((v[1].parents, v[1].body.as_str()), (2, ""));
+    }
+
+    /// A commit message can hold any byte but NUL. One that writes a whole record of the log, with an option as its id, once had `show` write a file.
+    #[test]
+    fn a_message_gives_git_no_option() {
+        let (base, dir) = repo_of("forged-log", &["a.txt"]);
+        put(&base, "a.txt", "2\n");
+        g(&dir, &["commit", "-qam", "Fix it\n\nwhy\x1e--output=made.bat\x1fabc1234\x1fp\x1fAnn\x1f1700000000\x1fFix typo\x1fb"]);
+        let l = log(&dir, 10, false);
+        for c in &l { show(&dir, &c.sha); }
+        assert!(!base.join("made.bat").exists(), "{l:?}");
+        assert_eq!((l.len(), l[0].subject.as_str(), l[0].author.as_str(), l[0].parents), (2, "Fix it", "T", 1));
+        assert!(l[0].body.starts_with("why") && l[0].body.ends_with("Fix typo\x1fb") && show(&dir, &l[0].sha).contains("+2"), "{l:?}");
+        // The second lock: an option isn't taken for one, wherever it came from.
+        assert!(show(&dir, "--output=made.bat").starts_with("git: ") && !base.join("made.bat").exists());
     }
 
     #[test]
