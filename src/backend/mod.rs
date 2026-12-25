@@ -1846,7 +1846,7 @@ mod tests {
     }
 
     /// Endings of real chats (2026-12-19/24), shortened, with whether the user is needed.
-    const ENDINGS: [(&str, &str, bool); 12] = [
+    const ENDINGS: [(&str, &str, bool); 14] = [
         ("Is the backend slow?", "Boot is 2 s faster now. The antivirus scan is the rest: the board has the options: exclusions, reporting it to Microsoft, or signing the builds. It's on hold until you pick one, and so are the PC-load changes in step 5.7.", true),
         ("Can hot reload work with Play?", "I could add a comment to #2346 that states the goal plainly, says hot reload is blocked too, and asks whether there's an update. That would be posted publicly under your account, so it's your call.", true),
         ("Open the game for me", "The game is open and the server is running in the background. When you close the window, tell me and I'll stop the server.", false),
@@ -1860,6 +1860,9 @@ mod tests {
         // A later step owns the choice (2026-12-24, Haiku said "decision"); the one after it asks for the choice now.
         ("Board step 2 (Lamp in style B): draw the lamp in style B too and put both on one sheet", "The lamp in style B is drawn and sits next to style A on one sheet: `art/lamps.png`. Picking a style is step 3's.\n\n**What B weighs next to A** (about 40 lamps follow, so this may matter for the pick):\n\n| | A | B |\n|---|---|---|\n| Triangles | 1,200 | 1,900 |\n| File | 2 MB | 3 MB |\n\n- **Written down:** `art/README.md` lists both styles.\n\n**Verified:** both files open and the sheet shows all six pairs. Everything is committed.\n\n**Not verified:** B hasn't been seen in the game. The pictures are renders.\n\n**Still open:** Blender is running with `lamps.blend` loaded and nothing unsaved. I didn't start it, so I left it. Close it when you want the memory back.", false),
         ("Board step 2 (Lamp in style B): draw the lamp in style B too and put both on one sheet", "Both lamps are on one sheet: `art/lamps.png`. A is lighter, B looks better close up. Step 3 draws the other 40 lamps in the style you pick, so I need to know first: A or B.", true),
+        // The words of an offer, or a later step's choice, in a reply that does need the user.
+        ("Fix the login bug", "I found two ways to fix it and changed nothing yet. The rewrite takes longer but also covers the reset page. If you'd rather have the quick patch than the rewrite, tell me which and I'll build it.", true),
+        ("Board step 2 (Lamp in style B): draw the lamp in style B too, put both on one sheet and push", "Both lamps are on one sheet: `art/lamps.png`. Picking a style is step 3's. The branch isn't pushed yet: I need your OK for that.", true),
     ];
     /// Asks `model` about every ending `times` times, four at a time (more at once and the API refuses some), and fails when an answer is wrong. `strict`: an ending that doesn't need the user must be a plain "done".
     /// `ENDINGS_ONLY=word,word` asks only the replies with one of these words, `ENDINGS_USD=0.01` starts no call once that much is spent (what is left out counts as wrong).
@@ -1887,7 +1890,7 @@ mod tests {
         println!("{model}: {wrong} of {} wrong, ${:.4}", got.len(), spent.lock().unwrap());
         assert_eq!(wrong, 0);
     }
-    /// Spends tokens (twelve small Sonnet calls on the saved key, $0.025; ask first): `cargo test second_look_live -- --ignored --nocapture`.
+    /// Spends tokens (14 small Sonnet calls on the saved key, $0.03; ask first): `cargo test second_look_live -- --ignored --nocapture`.
     /// A "waiting" for a finished one is let through: the second look drops it (`told_end`).
     #[test]
     #[ignore]
