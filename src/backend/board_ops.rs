@@ -1421,6 +1421,7 @@ impl Backend {
                         return None;
                     }
                     // It waited for that: only the commit that was checked goes in. (With its `Worktree:` line taken out meanwhile it is checked in the project folder.)
+                    let mut checked = None;
                     if waited {
                         let tip = if step.worktree { branch_tip(project, id) } else { None };
                         if !self.board_mem.lock().unwrap().get_mut(project).is_some_and(|m| m.merge_go(id, tip.as_deref())) {
@@ -1428,9 +1429,15 @@ impl Backend {
                             self.board_check_again(project, &board, step);
                             return None;
                         }
+                        checked = tip;
                     }
-                    let merge = crate::worktree::merge_finished(std::path::Path::new(project), id, &board.step_ref(id), step.status == Status::Done);
+                    let merge = crate::worktree::merge_finished(std::path::Path::new(project), id, &board.step_ref(id), step.status == Status::Done, checked.as_deref());
                     self.merging.store(false, Ordering::Relaxed);
+                    // (A commit that came on the branch in that moment isn't in: it is checked, and goes in after that.)
+                    if merge.as_ref().is_ok_and(|m| !matches!(m, crate::worktree::Merged::Conflict(_))) && checked.is_some() && branch_tip(project, id).is_some_and(|t| Some(t) != checked) {
+                        self.board_check_again(project, &board, step);
+                        return None;
+                    }
                     match merge {
                         Ok(crate::worktree::Merged::Conflict(files)) => Some(format!("merging {} into the main tree conflicts in {}; resolve it (in {} or in the main tree), then use \"Re-run check\"",
                             crate::worktree::branch_name(id), files.join(", "), crate::worktree::dir(std::path::Path::new(project), id).display())),
@@ -1518,6 +1525,11 @@ impl Backend {
         self.job(move |b| {
             let board = match b.board_of(&project, id) { Ok(Some(bd)) => bd, Ok(None) => return, Err(e) => { b.toast(e, true); return } };
             let Some(step) = board.step(id) else { return };
+            // It passed and waits for its merge: that looks by itself whether there is something new to check, and a new wait would take off a [x] the user made.
+            if step.worktree && b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.merge_stands(id)) {
+                if gitops::git_far_now(&project).is_none() { b.board_merge_due(&project, id); } else { b.toast(format!("Step {}: {}", step_name(&board, id), crate::board::MERGE_WAITS), false); }
+                return;
+            }
             // A worktree step with no check "re-runs" its merge.
             // ...and with a reviewer, a step with no check is read again.
             let Some(command) = board.check_for(id).map(String::from).or_else(|| (step.worktree || judge_on()).then(String::new)) else { b.toast(format!("Step {} has no check", step_name(&board, id)), false); return };
@@ -1622,6 +1634,11 @@ impl Backend {
         let pending = { let snap = self.snapshot.read().unwrap(); snap.board_tasks.get(project).and_then(|t| t.get(&id)).is_some_and(|t| crate::board::check_pending(t.state, snap.board_auto.checks.get(project).and_then(|c| c.get(&id))))
             .then(|| snap.boards.get(project).map_or_else(|| sref(id), |bd| step_name(bd, id))) };
         if let Some(name) = pending { self.toast(format!("Step {name}'s check or review is under way; the dashboard ticks it off when it passes"), false); return; }
+        // It passed and waits for its merge: nothing to finish, and a new chat's fresh gate would forget that wait.
+        if self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.merge_stands(id)) {
+            let name = self.snapshot.read().unwrap().boards.get(project).map_or_else(|| sref(id), |bd| step_name(bd, id));
+            self.toast(format!("Step {name}: {}", crate::board::MERGE_WAITS), false); return;
+        }
         // A second tap (PC, phone) soon after the first: one resolve chat per step (three were once started for one step within a minute).
         // Looked at and recorded on the job worker, where taps run in order: only a chat that really started counts.
         static LAST: std::sync::OnceLock<Mutex<HashMap<(String, u32), Instant>>> = std::sync::OnceLock::new();
@@ -2589,11 +2606,31 @@ mod tests {
         fs::write(trees[1].join("late.txt"), "late").unwrap();
         for a in [&["add", "late.txt"][..], &["commit", "-q", "-m", "late"]] { assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(a).current_dir(&trees[1]).output().unwrap().status.success()); }
         for n in [1, 2] { fs::remove_file(tp.join(format!(".worktrees/ran{n}.txt"))).unwrap(); }
+        // ("Re-run check" and "Resume" on it: it has passed, so nothing runs, and the [x] stays. "Resolve": no chat for finished work.)
+        b.board_check_rerun(&tree, 2);
+        b.toasts.lock().unwrap().clear(); b.board_resolve(&tree, 1, None, None);
+        assert!(b.toasts.lock().unwrap().iter().any(|t| !t.error && t.text.contains(crate::board::MERGE_WAITS)));
+        // The commit is noted for a shared run too.
+        let share = project("share", "# Board: t\nChecks: shared\nCheck: echo fine\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nFiles: a.txt\n");
+        crate::trust::grant(&share).unwrap();
+        let sp = std::path::Path::new(&share); crate::worktree::create(sp, 1).unwrap();
+        fs::create_dir(sp.join("got")).unwrap(); fs::write(sp.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap();
+        let mut all = load_projects(); all.push(Project { name: "share".into(), path: share.clone() }); save_projects(&all).unwrap();
+        b.board_check_rerun(&share, 1);
+        until("the shared one waits for its merge", &|| { b.poke(); paused(&share, 1, crate::board::MERGE_WAITS) });
+        let tip = branch_tip(&share, 1); assert!(tip.is_some() && b.board_owed(&share).gates[0].1.merge == tip);
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(tree_ran() == [false; 3] && ticked(&tree, 2) && !tp.join("late.txt").exists() && [1, 2].iter().all(|id| paused(&tree, *id, crate::board::MERGE_WAITS)));
-        for p in [&new, &far, &tree] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
+        // BOARD.md can't be read when its merge is tried: that is kept beside the wait, and the merge comes all the same.
+        { let (f, aside) = (crate::board::path_for(&tree), tp.join(".worktrees/aside.md")); fs::rename(&f, &aside).unwrap(); fs::create_dir(&f).unwrap();
+          b.board_merge_due(&tree, 1);
+          { let mem = b.board_mem.lock().unwrap(); assert!(mem[&tree].undone_stands(1) && mem[&tree].merge_stands(1)); }
+          fs::remove_dir(&f).unwrap(); fs::rename(&aside, &f).unwrap(); }
+        for p in [&new, &far, &tree, &share] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
+        until("the shared one's merge", &|| { b.poke(); ticked(&share, 1) });
         until("the project's too, and the merges", &|| { b.poke(); tree_ran()[2] && [1, 2, 3].iter().all(|id| ticked(&tree, *id) && gate(&tree, *id).is_some_and(|g| g.phase == P::Passed)) });
         until("the late commit is in, checked", &|| tp.join("late.txt").exists()); assert_eq!(tree_ran(), [false, true, true], "only what had changed was checked again");
+        until("nothing is left undone", &|| !b.board_mem.lock().unwrap()[&tree].undone_stands(1));
         until("they run when the file is gone", &|| { b.poke(); [&new, &far].iter().all(|p| ran(p)) && b.snapshot.read().unwrap().board_auto.trust_waits.is_empty() });
 
         // Another folder where a step's worktree goes: its check runs neither there nor in the project folder, and the step says why. So does one with no check, before its merge.

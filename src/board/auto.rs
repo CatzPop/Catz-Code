@@ -464,12 +464,12 @@ fn waits_on_check(b: &Board, id: u32, g: u32) -> bool {
 pub fn stage_key(b: &Board, i: usize) -> String { b.stages.get(i).map(|s| s.steps.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("-")).unwrap_or_default() }
 
 impl AutoMem {
-    /// Stages (indexes) that became finished since the last look: every step [x] and no check, review or fix still under way on any of them.
+    /// Stages (indexes) that became finished since the last look: every step [x] and no check, review, fix or merge still to come on any of them.
     /// The first look of a run only records where the board is, so a restart reports nothing for stages that were finished long ago.
     /// A stage of one step is left out: its step's own note says it all (and a board of one-step stages would get a note per step).
     pub fn newly_done(&mut self, b: &Board) -> Vec<usize> {
         if !b.errors.is_empty() { return vec![]; }
-        let settled = |i: usize| b.stages[i].steps.iter().all(|id| !self.gates.get(id).is_some_and(|g| !matches!(g.phase, CheckPhase::Passed | CheckPhase::Paused(_))));
+        let settled = |i: usize| b.stages[i].steps.iter().all(|id| !self.merge_stands(*id) && !self.gates.get(id).is_some_and(|g| !matches!(g.phase, CheckPhase::Passed | CheckPhase::Paused(_))));
         let now: Vec<(usize, String)> = (0..b.stages.len()).filter(|&i| b.stages[i].steps.len() >= 2 && b.stage_done(i) && settled(i)).map(|i| (i, stage_key(b, i))).collect();
         let out = match &self.stages_done { None => vec![], Some(prev) => now.iter().filter(|(_, k)| !prev.contains(k)).map(|(i, _)| *i).collect() };
         self.stages_done = Some(now.into_iter().map(|x| x.1).collect());
@@ -1096,11 +1096,14 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
     for s in &b.steps {
         match chats.get(&s.id) {
             Some(C::Busy | C::NeedsYou) => {
-                // (While the gate still has the step in hand its [x] isn't proven: a turn then is no follow-up, the reviewer has yet to read the step.)
-                if mem.worked.insert(s.id) { if s.status != Status::Done { mem.follow.remove(&s.id); } else if !mem.gates.get(&s.id).is_some_and(|g| g.phase.pending() || matches!(&g.phase, CheckPhase::Paused(w) if w == CHAT_ENDED)) { mem.follow.insert(s.id); } }
+                // (While the gate still has the step in hand, or its merge waits, its [x] isn't proven: a turn then is no follow-up, the reviewer has yet to read the step.)
+                let unmerged = mem.merge_stands(s.id);
+                if mem.worked.insert(s.id) { if s.status != Status::Done { mem.follow.remove(&s.id); } else if !unmerged && !mem.gates.get(&s.id).is_some_and(|g| g.phase.pending() || matches!(&g.phase, CheckPhase::Paused(w) if w == CHAT_ENDED)) { mem.follow.insert(s.id); } }
                 mem.fin.remove(&s.id);
                 // The user is working on a step that was paused for them: it gets its fix rounds again.
                 if let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Paused(_))) { g.phase = CheckPhase::Fixing; g.attempt.fixes = 0; g.attempt.resumes = 0; g.at = now; }
+                // The wait for its merge is over with that. Ticked off by hand meanwhile: open again, so nothing starts from a main tree without its work.
+                if unmerged && s.status == Status::Done && !mem.follow.contains(&s.id) { mem.reopen.insert(s.id, (now, UNDONE_MS)); }
             }
             Some(c @ (C::Finished | C::Failed)) if mem.worked.contains(&s.id) => {
                 let since = *mem.fin.entry(s.id).or_insert(now);
@@ -2282,6 +2285,57 @@ mod shared_tests {
             // Set back to "to do": nothing is left of it.
             assert!(m.merges_due(&parse(&text.replace("[~] 1.", "[ ] 1.")), &none, 1e9).is_empty() && !m.gates.contains_key(&1));
         }
+    }
+
+    /// A step that waits for its merge and that the user ticked off by hand, and the one that needs it.
+    fn ticked_while_its_merge_waits() -> (AutoMem, Board) {
+        let b = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [x] 1. one\nWorktree: yes\nFiles: a.rs\n\n## [x] 2. two\nFiles: b.rs\n\n# Stage 2: b\n## [ ] 3. three\nNeeds: 1\nFiles: c.rs\n");
+        let mut m = AutoMem { main_off: Some(true), ..Default::default() };
+        m.gate_begin(1, &ctx("cargo test"), 1.0); m.check_tip(1, "c1".into());
+        m.gate_decide(1, crate::gate::End::Finished, None, &ctx("cargo test"), 2.0);
+        assert!(m.merge_wait(1, 3.0)); m.user_done(1);
+        (m, b)
+    }
+    /// Its chat works on: the [x] was for what waited, so the step opens again and what needs it doesn't start meanwhile.
+    #[test]
+    fn a_step_ticked_while_its_merge_waits_opens_again_when_its_chat_works_on() {
+        let busy = std::collections::HashMap::from([(1, ChatState::Busy)]);
+        let starts = |m: &mut AutoMem, b: &Board| { let tasks = b.tasks(|_| None); [20.0, 21.0, 21.0 + ADVANCE_SETTLE_MS * 2.0].into_iter().any(|t| !auto_step(m, b, &tasks, true, None, false, t).is_empty()) };
+        let (mut m, b) = ticked_while_its_merge_waits();
+        assert!(!starts(&mut m, &b));
+        gate_look(&mut m, &b, &busy, true, 10.0);
+        assert!(m.merges_due(&b, &busy, 11.0).is_empty() && m.reopen_stands(1) && !starts(&mut m, &b) && m.reopen_due(&b, 1e9) == [1]);
+        // A follow-up in a step that was through stays one: its earlier work is in the main tree.
+        let (mut m, b) = ticked_while_its_merge_waits(); m.follow.insert(1);
+        gate_look(&mut m, &b, &busy, true, 10.0);
+        assert!(m.follow_up(1) && !m.reopen_stands(1));
+    }
+    #[test]
+    fn new_work_while_the_merge_waits_is_no_follow_up() {
+        let (mut m, b) = ticked_while_its_merge_waits();
+        gate_look(&mut m, &b, &std::collections::HashMap::from([(1, ChatState::Busy)]), true, 10.0);
+        assert!(!m.follow_up(1), "the reviewer has yet to read it");
+    }
+    #[test]
+    fn a_stage_is_not_finished_while_a_merge_waits() {
+        let (mut m, b) = ticked_while_its_merge_waits();
+        m.stages_done = Some(Default::default());
+        assert!(m.newly_done(&b).is_empty());
+        assert!(m.merge_go(1, Some("c1")) && m.newly_done(&b) == [0]);
+    }
+    /// BOARD.md couldn't be read when its merge was tried: `Done` is kept beside the wait. Both survive a restart, and whichever comes first ends the other.
+    #[test]
+    fn a_done_that_waits_for_the_board_stands_beside_the_merge_wait() {
+        use crate::gate::Action;
+        let (mut m, b) = ticked_while_its_merge_waits();
+        let at = m.try_begin(1).0;
+        assert!(m.try_end(1, Action::Done, at, Some(false), 4.0) && m.undone_stands(1) && m.merge_stands(1));
+        let saved = m.saved_owed();
+        assert_eq!(saved.gates, [(1, Owed { action: Some((Action::Done, false)), reopen: false, merge: Some("c1".into()) })]);
+        let mut m = AutoMem { main_off: Some(false), ..AutoMem::with_gates(m.gates.clone()) }; m.restore_owed(saved);
+        assert!(m.undone_due(&b, 5.0) == [(1, Action::Done)] && m.merges_due(&b, &Default::default(), 5.0) == [1]);
+        let at = m.try_begin(1).0;
+        assert!(m.merge_go(1, Some("c1")) && !m.try_end(1, Action::Done, at, None, 6.0) && !m.undone_stands(1) && !m.merge_stands(1));
     }
 
     #[test]

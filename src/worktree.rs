@@ -170,7 +170,10 @@ fn undo_add(project: &Path, branch: &str, wt: &Path) {
 #[cfg(test)]
 pub fn merge(project: &Path, step: u32) -> Result<Merged, String> { merge_as(project, step, &step.to_string()) }
 /// `merge` whose merge commit names the step as the board writes it (`written`: "7.2"; the branch keeps the internal id, board/7002).
-pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, String> {
+#[cfg(test)]
+pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, String> { merge_commit(project, step, written, None) }
+/// `merge_as` of just this commit of the branch, whatever came on it since (None = where the branch is).
+fn merge_commit(project: &Path, step: u32, written: &str, commit: Option<&str>) -> Result<Merged, String> {
     is_repo(project)?;
     let branch = branch_name(step);
     if !branch_exists(project, &branch)? { return Err(format!("branch {branch} doesn't exist")); }
@@ -191,16 +194,17 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
         let d = dirty(&wt)?;
         if !d.is_empty() { return Err(in_the_way(&format!("the worktree of {branch}"), &wt, &d)); }
     }
-    if is_ancestor(project, &branch, "HEAD") { return Ok(Merged::UpToDate); }
+    let from = commit.unwrap_or(&branch);
+    if is_ancestor(project, from, "HEAD") { return Ok(Merged::UpToDate); }
     crate::git::stay_out(project, "merge")?;
-    crate::git::get_files_for_merge(&project.to_string_lossy(), &branch, true).map_err(|e| format!("{e}. `git fetch --refetch --no-filter` in a terminal gets all of them"))?;
-    let ff = is_ancestor(project, "HEAD", &branch);
+    crate::git::get_files_for_merge(&project.to_string_lossy(), from, true).map_err(|e| format!("{e}. `git fetch --refetch --no-filter` in a terminal gets all of them"))?;
+    let ff = is_ancestor(project, "HEAD", from);
     let msg = format!("Merge board step {written}");
-    let args: Vec<&str> = if ff { vec!["merge", "--ff-only", &branch] } else { vec!["merge", "--no-ff", "--no-edit", "-m", &msg, &branch] };
+    let args: Vec<&str> = if ff { vec!["merge", "--ff-only", from] } else { vec!["merge", "--no-ff", "--no-edit", "-m", &msg, from] };
     // (A merge without an answer goes the way of a failed one: what it left is aborted.)
     let (ok, out, err) = git(project, &args).unwrap_or_else(|e| (false, String::new(), e));
-    // Whatever git said: with the branch in, it did merge (it was ended after that, in a post-merge hook, say, or its answer couldn't be read).
-    if ok || is_ancestor(project, &branch, "HEAD") { return Ok(if ff { Merged::FastForward } else { Merged::Merge }); }
+    // Whatever git said: with the commit in, it did merge (it was ended after that, in a post-merge hook, say, or its answer couldn't be read).
+    if ok || is_ancestor(project, from, "HEAD") { return Ok(if ff { Merged::FastForward } else { Merged::Merge }); }
     let files = git_ok(project, &["diff", "--name-only", "--diff-filter=U", NESTED]).unwrap_or_default();
     let files: Vec<String> = files.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     if files.is_empty() {
@@ -395,10 +399,10 @@ pub fn gone(project: &Path, step: u32) -> bool { !dir(project, step).exists() &&
 
 /// `merge` as the board runs it when a step's check has passed. `done` = the step is already ticked off: with its worktree and
 /// branch both gone by then (removed after an earlier merge) there is nothing left to merge.
-/// `written` = the step as the board writes it ("7.2"), for the merge commit's message.
-pub fn merge_finished(project: &Path, step: u32, written: &str, done: bool) -> Result<Merged, String> {
+/// `written` = the step as the board writes it ("7.2"), for the merge commit's message. `commit` = as in `merge_commit`.
+pub fn merge_finished(project: &Path, step: u32, written: &str, done: bool, commit: Option<&str>) -> Result<Merged, String> {
     if done && gone(project, step) { return Ok(Merged::UpToDate); }
-    merge_as(project, step, written)
+    merge_commit(project, step, written, commit)
 }
 
 #[cfg(test)]
@@ -1094,6 +1098,24 @@ mod tests {
         cleanup(&p);
     }
 
+    /// The commit that was checked goes in, not what came on the branch after it: that stays there for a check of its own.
+    #[test]
+    fn only_the_commit_that_was_checked_is_merged() {
+        for ff in [true, false] {
+            let p = repo(if ff { "only-ff" } else { "only" });
+            let wt = create(&p, 5).unwrap();
+            let add = |d: &Path, f: &str| { std::fs::write(d.join(f), "x\n").unwrap(); commit(d, f); git_ok(d, &["rev-parse", "HEAD"]).unwrap() };
+            let checked = add(&wt, "checked.txt"); add(&wt, "late.txt");
+            if !ff { add(&p, "main.txt"); }
+            assert_eq!(merge_finished(&p, 5, "5", false, Some(&checked)).unwrap(), if ff { Merged::FastForward } else { Merged::Merge });
+            assert!(p.join("checked.txt").exists() && !p.join("late.txt").exists() && !is_ancestor(&p, "board/5", "HEAD"));
+            assert_eq!(merge_finished(&p, 5, "5", false, Some(&checked)).unwrap(), Merged::UpToDate);
+            assert_eq!(remove_merged(&p, 5), Cleanup::Nothing, "the late commit keeps the branch");
+            assert!(merge_finished(&p, 5, "5", false, None).is_ok() && p.join("late.txt").exists());
+            cleanup(&p);
+        }
+    }
+
     #[test]
     fn a_cleaned_up_step_has_nothing_left_to_merge() {
         let p = repo("gone");
@@ -1101,19 +1123,19 @@ mod tests {
         assert!(!gone(&p, 5));
         std::fs::write(wt.join("b.txt"), "b\n").unwrap();
         commit(&wt, "b");
-        assert_eq!(merge_finished(&p, 5, "5", false).unwrap(), Merged::FastForward, "the usual merge");
+        assert_eq!(merge_finished(&p, 5, "5", false, None).unwrap(), Merged::FastForward, "the usual merge");
         assert_eq!(remove_merged(&p, 5), Cleanup::Removed);
         assert!(gone(&p, 5));
         assert!(merge(&p, 5).unwrap_err().contains("doesn't exist"));
-        assert_eq!(merge_finished(&p, 5, "5", true).unwrap(), Merged::UpToDate, "\"Re-run check\" on the finished step must not stop at the missing branch");
-        assert!(merge_finished(&p, 5, "5", false).unwrap_err().contains("doesn't exist"), "a step that isn't done yet and has no branch is still an error");
+        assert_eq!(merge_finished(&p, 5, "5", true, None).unwrap(), Merged::UpToDate, "\"Re-run check\" on the finished step must not stop at the missing branch");
+        assert!(merge_finished(&p, 5, "5", false, None).unwrap_err().contains("doesn't exist"), "a step that isn't done yet and has no branch is still an error");
         // Only the folder gone (removed by hand, its unmerged branch still there): that is not cleaned up.
         let wt = create(&p, 6).unwrap();
         std::fs::write(wt.join("c.txt"), "c\n").unwrap();
         commit(&wt, "c");
         git_ok(&p, &["worktree", "remove", &wt.to_string_lossy()]).unwrap();
         assert!(!wt.exists() && branch_exists(&p, "board/6").unwrap() && !gone(&p, 6));
-        assert!(merge_finished(&p, 6, "6", true).is_ok() && p.join("c.txt").exists(), "its branch is merged as usual");
+        assert!(merge_finished(&p, 6, "6", true, None).is_ok() && p.join("c.txt").exists(), "its branch is merged as usual");
         cleanup(&p);
     }
 
