@@ -414,10 +414,12 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         let what = if c.disk.is_none() { format!("{}. Your text is safe here but can't be saved over it.", c.say) } else if c.there { "Claude changed this file while you had unsaved text. Pick one; until then nothing is saved.".to_string() } else { "This file was deleted while you had unsaved text. Pick one; until then nothing is saved.".to_string() };
         let g = ui.painter().layout(what, egui::FontId::proportional(12.5), YOU, body.width() - 36.0);
         let both = egui::Rect::from_min_max(egui::pos2(body.left(), body.top() + g.size().y + 4.0), body.max);
+        let tall = body.width() < HALVES_W && both.height() >= 170.0; // (lower: neither would show two lines)
+        // Room for the buttons but not for two lines of each text: no buttons either.
+        if c.disk.is_some() && (both.height() < 82.0 || (!tall && both.width() < 240.0)) { return words(ui, body, "This file changed while you had unsaved text. Make this pane bigger to see both and pick one."); }
         ui.painter_at(body).galley(egui::pos2(body.left() + 22.0, body.top() - 2.0), g, YOU);
         // (Nothing to pick: the user's text has all the room, and the lists stay.)
         if c.disk.is_none() { mine = both; } else {
-        let tall = body.width() < HALVES_W && both.height() >= 170.0; // (lower: neither would show two lines)
         let halves = if tall { both.split_top_bottom_at_fraction(0.5) } else { both.split_left_right_at_x(both.center().x.round()) };
         for (i, h) in [halves.0, halves.1].into_iter().enumerate() {
             let r = egui::Rect::from_min_max(h.min + Vec2::new(22.0, 0.0), egui::pos2(h.right() - 14.0, h.top() + 34.0));
@@ -682,7 +684,8 @@ mod tests {
         for y in (118..300).step_by(6) { click(&mut st, 350.0, y as f32); } assert!(!settled(&st), "no buttons without the texts"); assert!((0..60).any(|i| { click(&mut st, 395.0 - i as f32 * 6.0, 135.0 - 6.0); !st.listed.contains("c") }), "and back"); st.listed.insert("c".into());
         click(&mut st, 100.0, 87.0 - 30.0); assert!(st.listed.is_empty() && st.pick.contains_key("c"), "a file is picked, and the texts have the room again next time");
         // Lower still: side by side, and both can be clicked into.
-        high.set(220.0); for x in [120.0, 330.0] { let mut st = new(); click(&mut st, 200.0, 5.0); assert!(st.pick.is_empty()); click(&mut st, x, 160.0); assert!(st.pick.contains_key("c") && !settled(&st), "{x}: a text is there"); } high.set(300.0);
+        high.set(220.0); for x in [120.0, 330.0] { let mut st = new(); click(&mut st, 200.0, 5.0); assert!(st.pick.is_empty()); click(&mut st, x, 160.0); assert!(st.pick.contains_key("c") && !settled(&st), "{x}: a text is there"); }
+        high.set(150.0); let mut st = new(); for y in (50..150).step_by(6) { for x in [150.0, 350.0] { click(&mut st, x, y as f32); } } assert!(!settled(&st), "too low for the texts: no buttons"); high.set(300.0);
         let mut st = new(); click(&mut st, 5.0, 295.0); desk(&st).lock().unwrap().read(&k, Read::No("Too big".into())); click(&mut st, 300.0, 24.0); assert!(st.project.contains("c"), "nothing to pick: the lists stay");
     }
     #[test]
