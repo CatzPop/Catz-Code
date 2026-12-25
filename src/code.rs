@@ -137,7 +137,7 @@ fn shell_edit(run: &ShellRun, f: ShellFile) -> Edit {
 /// [`parse_lines`] a piece at a time, for a transcript that grows: each pass reads only what was appended. `edits` is shared
 /// (`Arc`): a piece without edit lines leaves it alone, and a change copies it only while someone else still holds the old one.
 #[derive(Default)]
-pub struct Parser { pub edits: std::sync::Arc<Vec<Edit>>, /** every file the shell changed (full paths, first seen first), also those `trim` dropped or a big commit didn't list */ pub touched: std::sync::Arc<Vec<String>>, had: std::collections::HashSet<String>, by_id: std::collections::HashMap<String, usize>, shells: Shells, /** finished shell commands `look` hasn't seen */ runs: Vec<ShellRun> }
+pub struct Parser { pub edits: std::sync::Arc<Vec<Edit>>, /** every file the shell changed (full paths, first seen first), also those `trim` dropped or a big commit didn't list */ pub touched: std::sync::Arc<Vec<String>>, /** the paths in it ([`crate::util::norm_path`]), each with the command that brought it in */ had: std::collections::HashMap<String, String>, /** the newest finished shell commands that may have written files, for `Repos::shells` */ pub ran: Vec<std::sync::Arc<ShellRun>>, by_id: std::collections::HashMap<String, usize>, shells: Shells, /** finished shell commands `look` hasn't seen */ runs: Vec<ShellRun> }
 
 impl Parser {
     /// One transcript line, in file order. True when an edit was added or changed.
@@ -146,7 +146,7 @@ impl Parser {
         let mut changed = false;
         let ts = s(e, "timestamp").and_then(crate::util::parse_iso);
         let content = e["message"]["content"].as_array();
-        self.runs.extend(self.shells.ended(e));
+        for run in self.shells.ended(e) { self.keep(&run); self.runs.push(run); }
         match s(e, "type") {
             Some("assistant") => for c in content.into_iter().flatten() {
                 if s(c, "type") != Some("tool_use") { continue; }
@@ -164,9 +164,11 @@ impl Parser {
             Some("user") => for c in content.into_iter().flatten() {
                 if s(c, "type") != Some("tool_result") { continue; }
                 if let Some(mut run) = self.shells.result(e, c) {
-                    // (The run waits for `look`, which needs the paths, not the lines.)
-                    let files: Vec<ShellFile> = run.files.iter_mut().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: f.patch.take() }).collect();
-                    self.touch(files.iter().map(|f| f.path.as_str()));
+                    // (The run waits for `look`, which needs the paths, and the lines only to compare them with a merge's.)
+                    let lines = run.brings();
+                    let files: Vec<ShellFile> = run.files.iter_mut().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: if lines { f.patch.clone() } else { f.patch.take() } }).collect();
+                    self.touch(files.iter().map(|f| (run.id.as_str(), f.path.as_str())));
+                    self.keep(&run);
                     if !files.is_empty() { changed = true; std::sync::Arc::make_mut(&mut self.edits).extend(files.into_iter().map(|f| shell_edit(&run, f))); }
                     self.runs.push(run); // (one that runs on comes again when it is over)
                     continue;
@@ -199,9 +201,16 @@ impl Parser {
         changed
     }
 
-    /// Add to `touched`.
-    fn touch<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
-        for p in paths { if self.had.insert(crate::util::norm_path(p)) { std::sync::Arc::make_mut(&mut self.touched).push(p.to_string()); } }
+    /// Add to `touched`: (command, path).
+    fn touch<'a>(&mut self, paths: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        for (id, p) in paths { if let std::collections::hash_map::Entry::Vacant(v) = self.had.entry(crate::util::norm_path(p)) { v.insert(id.to_string()); std::sync::Arc::make_mut(&mut self.touched).push(p.to_string()); } }
+    }
+
+    /// Add to `ran`.
+    fn keep(&mut self, run: &ShellRun) {
+        self.ran.extend(run.trace());
+        let over = self.ran.len().saturating_sub(KEEP_EDITS);
+        self.ran.drain(..over);
     }
 
     /// Are there commands `look` has no answer on yet? (Not one that only waits for the user's yes to one more folder it went into.)
@@ -215,13 +224,15 @@ impl Parser {
     pub fn written(&self) -> impl Iterator<Item = (&str, f64, f64)> { self.edits.iter().filter(|e| is_edit_tool(&e.tool) && e.state == State::Done).filter_map(|e| Some((e.path.as_str(), e.ts_start?, e.ts_end?))) }
 
     /// Ask disk and git about the shell commands fed since the last call (`Repos::more`): the log often misses what they changed. Runs git and
-    /// waits: once `time` is up the rest is left for the next call, and so is a command git gave no answer on. True when an edit or a path was added.
+    /// waits: once `time` is up the rest is left for the next call, and so is a command git gave no answer on. True when an edit or a path was added, or one
+    /// taken away that a merge had written.
     /// `chat` = whose transcript this is.
     pub fn look(&mut self, chat: &str, repos: &mut crate::changes::Repos, time: std::time::Duration) -> bool {
         let from = std::time::Instant::now();
         let key = crate::util::norm_path;
         let mut new: Vec<Edit> = vec![];
         let (mut waiting, mut rest, mut lined) = (vec![], vec![], vec![]);
+        let mut brought: Vec<(String, String)> = vec![]; // command and file: from the log, but a merge wrote it
         let mut runs = std::mem::take(&mut self.runs).into_iter();
         while from.elapsed() < time {
             let Some(mut run) = runs.next() else { break };
@@ -253,13 +264,24 @@ impl Parser {
             // (The word of the rest goes to a file of the commit, not to one only named, which can still get its lines.)
             let at = (first..new.len()).rev().find(|i| !no_lines(&new[*i])).or(new.len().checked_sub(1));
             if left > 0 { if let Some(e) = at.map(|i| &mut new[i]) { e.rest = left; e.hunks.push(Hunk { lines: vec![format!(" ({left} more files of this commit aren't listed)")], ..Default::default() }); } }
-            rest.extend(more.rest);
+            rest.extend(more.rest.into_iter().map(|p| (run.id.clone(), p)));
+            brought.extend(more.brought.iter().map(|p| (run.id.clone(), key(p))));
             if run.waits() { waiting.push(run); }
         }
         self.runs = waiting.into_iter().chain(runs).collect();
+        if !brought.is_empty() {
+            std::sync::Arc::make_mut(&mut self.edits).retain(|e| !brought.contains(&(e.tool_id.clone(), key(&e.path))));
+            self.index();
+            // (A path another command changed too stays.)
+            for (id, p) in &brought {
+                if self.had.get(p) != Some(id) || self.edits.iter().any(|e| crate::changes::is_shell(&e.tool) && key(&e.path) == *p) { continue; }
+                self.had.remove(p);
+                std::sync::Arc::make_mut(&mut self.touched).retain(|t| key(t) != *p);
+            }
+        }
         let had = self.touched.len();
-        self.touch(new.iter().map(|e| e.path.as_str()).chain(rest.iter().map(String::as_str)));
-        if new.is_empty() { return self.touched.len() > had; }
+        self.touch(new.iter().map(|e| (e.tool_id.as_str(), e.path.as_str())).chain(rest.iter().map(|(id, p)| (id.as_str(), p.as_str()))));
+        if new.is_empty() { return self.touched.len() > had || !brought.is_empty(); }
         let v = std::sync::Arc::make_mut(&mut self.edits);
         v.retain(|e| !(no_lines(e) && lined.contains(&(e.tool_id.clone(), key(&e.path)))));
         v.extend(new);

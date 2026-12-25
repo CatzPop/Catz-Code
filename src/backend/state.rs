@@ -735,7 +735,10 @@ impl Backend {
         // While the project list can't be read nothing would count as a project's: the commands wait. (Not `snap`'s list: it can be from before.)
         let known = projects_known();
         if known { repos.projects(load_projects().into_iter().map(|p| p.path)); }
-        if known && parsed.values().any(|st| st.p.due(&mut repos)) { repos.edits(parsed.iter().flat_map(|(id, st)| st.p.written().map(move |(f, from, to)| (id.as_str(), f, from, to)))); }
+        if known && parsed.values().any(|st| st.p.due(&mut repos)) {
+            repos.edits(parsed.iter().flat_map(|(id, st)| st.p.written().map(move |(f, from, to)| (id.as_str(), f, from, to))));
+            repos.shells(parsed.iter().flat_map(|(id, st)| st.p.ran.iter().map(move |r| (id.as_str(), r))));
+        }
         for (id, st) in parsed.iter_mut().filter(|_| known) {
             if self.quitting.load(Ordering::Relaxed) { return; }
             if st.p.look(id, &mut repos, budget.saturating_sub(from.elapsed())) { st.p.trim(); if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); } shell.insert(id.clone(), st.p.touched.clone()); more = true; }
@@ -812,10 +815,12 @@ impl Backend {
             let st = parsed.entry(s.session_id.clone()).or_default();
             // Paths are named from the root: another root reads the transcript again.
             st.update(&path, &root, 8 * 1024 * 1024, |touched: &mut Vec<String>, text| { crate::changes::add_touched_jsonl(touched, text, &root); });
-            crate::changes::add_shell_paths(&mut st.p, &self.shell_files(&s.session_id), &root);
-            if st.p.is_empty() { continue; }
+            // (Not kept in `st`: a file the log listed for a command can turn out to be its merge's.)
+            let mut touched = st.p.clone();
+            crate::changes::add_shell_paths(&mut touched, &self.shell_files(&s.session_id), &root);
+            if touched.is_empty() { continue; }
             let files = s.board_step.filter(|_| !s.board_gone).and_then(|id| snap.boards.iter().find(|(p, _)| same_path(p, &project)).and_then(|(_, b)| b.steps.iter().find(|st| st.id == id)).and_then(|st| st.files.clone()));
-            out.insert(s.session_id.clone(), chat_changes(st.p.clone(), files.as_deref()));
+            out.insert(s.session_id.clone(), chat_changes(touched, files.as_deref()));
         }
         parsed.retain(|k, _| kept.contains(k));
         *self.changes_parsed.lock().unwrap() = parsed;
