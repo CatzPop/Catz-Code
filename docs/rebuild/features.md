@@ -1,5 +1,8 @@
 # The rebuild: what the app does now, and what the new one should do
 
+**Not a plan for this app** (user, 2026-12-24, later the same day): Catz Code stays Claude only and is improved, not rebuilt.
+Codex and other agents go in a separate app; this list is kept as a starting point for that one.
+
 Draft of 2026-12-24, for the user to correct. Made from the systems guide (`docs/systems`), the README, the UI
 rules and the text on the app's buttons and settings. Not a line-by-line read of the code, so small things can be missing.
 
