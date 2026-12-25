@@ -2687,7 +2687,7 @@ mod tests {
         let other = home.join("elsewhere"); fs::create_dir(&other).unwrap(); crate::git::by_hand(&other, &["init", "-q"]); fs::copy(kept.join(".git/config"), other.join(".git/config")).unwrap();
         assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&got).arg(&other).output().unwrap().status.success());
         fs::rename(&kept, home.join("kept")).unwrap(); crate::git::look_again();
-        assert!(gitops::git_far_now(&trees[1].to_string_lossy()).is_some_and(|f| f.file.contains(r"board-2\got") && f.repo.is_empty()), "no yes for a place outside the worktree");
+        assert!(gitops::git_far_now(&trees[1].to_string_lossy()).is_some_and(|f| f.file.ends_with(r"board-2\got\.git\config") && f.repo.is_empty()), "no yes for a place outside the worktree");
         fs::remove_dir(&got).unwrap(); fs::rename(home.join("kept"), &got).unwrap(); crate::git::look_again();
         assert!(gitops::git_far_now(&trees[1].to_string_lossy()).is_some_and(|f| std::path::Path::new(&f.repo) == got), "its own copy is offered");
         let mut all = load_projects(); all.push(Project { name: "nas".into(), path: nas.clone() }); save_projects(&all).unwrap();
