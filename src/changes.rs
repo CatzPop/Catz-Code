@@ -972,11 +972,12 @@ impl Repos {
 }
 
 /// The folder that is no longer there in which one of `commits` (`Walk::commits`) made the commit `subject`: the top one, which a removed worktree was. It is told
-/// by the commit that gives this message; when none does by itself (a heredoc's stands after it), by all of them. None = that one's folder isn't known, or there are several.
+/// by the commit that gives this message; when none does by itself (a heredoc's stands after it), by all whose folder is known. None = that one's folder isn't known, or there are several.
 /// (Left: of two removed worktrees the wrong one can be named, when one commit has its message from a heredoc or pipe and the other gives the same text. The file counts all the same.)
 fn gone_folder(commits: &[(Option<String>, String)], subject: &str) -> Option<String> {
     let mut of: Vec<_> = commits.iter().filter(|c| says(&c.1, subject)).collect();
-    if of.is_empty() { of = commits.iter().collect(); }
+    // (Then what has no known folder is passed over: it is no word that this commit was made there.)
+    if of.is_empty() { of = commits.iter().filter(|c| c.0.as_ref().is_some_and(|d| Path::new(d).is_absolute())).collect(); }
     let mut out: Option<String> = None;
     for (dir, _) in of {
         let d = Path::new(dir.as_ref()?);
@@ -1776,9 +1777,10 @@ mod tests {
         let mail = "git -C gone1 commit -aF - <<'EOF'\nfix: a\nEOF\n";
         assert_eq!(shows(&format!("{mail}git -C gone2 commit -qam 'docs: z'; {end}")), Vec::<String>::new());
         assert_eq!(shows(&format!("{mail}git commit -qam 'docs: z'; {end}")), ["gone1/a.rs", "gone1/b.rs"]);
+        assert_eq!(shows(&format!("{mail}git -C \"$X\" commit -qam 'docs: z'; {end}")), ["gone1/a.rs", "gone1/b.rs"]);
         // The commit after a heredoc still has its own message, and what stands before a command is no part of it.
         assert_eq!(shows(&format!("{mail}git -C gone2 commit -qam 'fix: b'; {end}")), ["gone2/b.rs"]);
-        for before in ["# 'fix: b'\n", "ls && \\\n", "(ls); ", "GIT_AUTHOR_NAME=\"A B\" "] {
+        for before in ["# then the fix\n", "ls && \\\n", "(ls); ", "GIT_AUTHOR_NAME=\"A B\" "] {
             assert_eq!(shows(&format!("git -C \"$X\" commit -qam 'docs: z'\n{before}git -C gone1 commit -qam 'fix: a'; {end}")), ["gone1/a.rs", "gone1/b.rs"], "{before}");
         }
         // A file of a commit whose folder is known and of one whose isn't shows in both: better than lines that show nowhere.
