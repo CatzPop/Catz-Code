@@ -329,6 +329,8 @@ pub const RESTART_TRIES: u32 = 2;
 pub const STOPPED: &str = "you stopped its check; use \"Re-run check\" to run it again";
 /// A check that never gave a result (`AutoMem::reclaim_lost_run`, `reclaim_lost_solos`).
 pub const LOST: &str = "its check never reported back; use \"Re-run check\" to run it again";
+/// Its chat stopped early at a fix, and nothing goes on by itself (`gate_look`).
+pub const CHAT_ENDED: &str = "its chat stopped early, so nothing was checked again; tell the chat to go on, or use \"Re-run check\"";
 /// How long past its time limit a check may take before it counts as lost (seconds).
 pub const LOST_GRACE_SECS: u64 = 600;
 
@@ -507,6 +509,11 @@ pub fn shown_state(task: &Task, check: Option<&StepCheck>) -> TaskState {
     if task.state == TaskState::Running && task.session.is_none() && check.is_some_and(|c| matches!(c.phase, CheckPhase::Paused(_))) { TaskState::Check } else { task.state }
 }
 
+impl StepCheck {
+    /// Its chat is at work with no failed check behind it (`AutoMem::gate_outdated` dropped the result): the check runs again when the chat is done.
+    pub fn runs_again(&self) -> bool { self.phase == CheckPhase::Fixing && self.result.is_none() }
+}
+
 /// Where a step stands with its check. `attempt` = the effort/model of the current try and the fix rounds used on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepCheck {
@@ -572,10 +579,11 @@ impl AutoMem {
     pub fn checked_from(&self, id: u32) -> Option<f64> { self.checked.get(&id).copied() }
     /// Step `id`'s chat changed something since its check began, so the result says nothing about the step as it is now: no fix round, ask or
     /// tick comes of it, and the check runs again after the chat's next finish, also when that is over already (`gate_look` drops a finish
-    /// it sees while the check still runs). Until then it stands as a step whose chat is at a fix. `passed` = that result was a pass.
+    /// it sees while the check still runs). Until then it stands as a step whose chat is at a fix, but with no result, an older one neither (`StepCheck::runs_again`). `passed` = that result was a pass.
     pub fn gate_outdated(&mut self, id: u32, passed: bool, now: f64) {
         let Some(g) = self.gates.get_mut(&id) else { return };
         g.phase = CheckPhase::Fixing;
+        g.result = None;
         g.attempt.resumes = 0; // (the turn that was checked got to its end)
         g.at = now;
         if passed { self.ahead.insert(id, now); } else { self.ahead.remove(&id); }
@@ -1018,7 +1026,7 @@ impl AutoMem {
 /// One look at the chats of a board's steps. `chats` = how the newest chat of each step is doing. Fires once per chat that was seen working
 /// and has looked finished for `GATE_SETTLE_MS`:
 /// - finished: its check runs when the step has one (`Check:` line); the step's own chat marking it [x] doesn't skip it;
-/// - stopped early (error, not the usage limit): only with `auto` on, and not for a step that is already [x];
+/// - stopped early (error, not the usage limit): only with `auto` on, and not for a step that is already [x]; else a fix it was at waits for the user;
 /// - a failure that waited for the other chats in the project is checked again once none of them is working.
 /// A chat already finished when the dashboard started is left alone (but for `AutoMem::restarted_again`); so is a step whose check is running right now.
 pub fn gate_look(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, auto: bool, now: f64) -> Vec<GateAct> { gate_look_j(mem, b, chats, auto, false, now) }
@@ -1056,7 +1064,9 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
                     C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); } else if s.worktree || (judge && !mem.follow.contains(&s.id)) { acts.push(GateAct::Check { id: s.id, command: String::new() }); }
                         // Nothing follows: a fix or retry that was on it is over, and the step no longer in the dashboard's hands.
                         else if mem.gates.get(&s.id).is_some_and(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)) { mem.gates.remove(&s.id); },
-                    _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); },
+                    _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); }
+                        // (Not while the gate's own next move still waits for BOARD.md.)
+                        else if !mem.undone_stands(s.id) && let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)) { g.phase = CheckPhase::Paused(CHAT_ENDED.into()); g.at = now; },
                 }
             }
             // A limit stop is continued later (`auto_step`), the chat is still the step's.
@@ -1731,6 +1741,34 @@ mod shared_tests {
         m.gate_outdated(1, true, 60e3);
         for (c, t) in [(C::Busy, 90e3), (C::Finished, 100e3)] { assert!(gate_look(&mut m, &b, &one(c), true, t).is_empty()); }
         assert_eq!(gate_look(&mut m, &b, &one(C::Finished), true, 100e3 + GATE_SETTLE_MS), run());
+        // Its chat ends in an error after that: with auto-advance off, or in a step that is done, nothing would follow, so it waits for the user.
+        for (b, auto) in [(&b, false), (&done, true)] {
+            let mut m = checking(b);
+            gate_look(&mut m, b, &one(C::Busy), auto, 30e3);
+            m.gate_outdated(1, true, 60e3);
+            assert!(m.gates[&1].runs_again());
+            for t in [70e3, 70e3 + GATE_SETTLE_MS] { assert!(gate_look(&mut m, b, &one(C::Failed), auto, t).is_empty()); }
+            assert_eq!(phase(&m, 1), CheckPhase::Paused(CHAT_ENDED.into()));
+            // The user has it go on: checked when it is done.
+            gate_look(&mut m, b, &one(C::Busy), auto, 100e3);
+            for t in [110e3, 110e3 + GATE_SETTLE_MS] { assert_eq!(gate_look(&mut m, b, &one(C::Finished), auto, t), if t > 110e3 { run() } else { vec![] }); }
+        }
+        // The same at any fix; with auto-advance on an open step goes on by itself.
+        for auto in [false, true] {
+            let mut m = checking(&b);
+            m.gate_decide(1, End::Finished, Some(bad()), &ctx("cargo test"), 25e3);
+            gate_look(&mut m, &b, &one(C::Busy), auto, 30e3);
+            assert!(phase(&m, 1) == CheckPhase::Fixing && !m.gates[&1].runs_again());
+            gate_look(&mut m, &b, &one(C::Failed), auto, 70e3);
+            assert_eq!(gate_look(&mut m, &b, &one(C::Failed), auto, 70e3 + GATE_SETTLE_MS), if auto { vec![GateAct::Stopped(1)] } else { vec![] });
+            assert_eq!(phase(&m, 1) == CheckPhase::Paused(CHAT_ENDED.into()), !auto);
+        }
+        // A result dropped at a fix round takes the older failure with it.
+        let mut m = checking(&b);
+        m.gate_decide(1, End::Finished, Some(bad()), &ctx("cargo test"), 25e3);
+        m.gate_begin(1, &ctx("cargo test"), 50e3);
+        m.gate_outdated(1, true, 60e3);
+        assert!(m.gates[&1].runs_again() && m.gates[&1].attempt.fixes == 1);
         // Only a question: the result counts, and the finish after it asks for nothing more.
         let mut m = checking(&b);
         gate_look(&mut m, &b, &one(C::Busy), true, 30e3);

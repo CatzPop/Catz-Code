@@ -920,7 +920,7 @@ function usageTab(m) {
 const COLS = ["Done", "Working", "Next up", "Future"], COL_NONE = ["Nothing finished yet", "No chat is working", "Nothing is waiting to start", "Nothing planned after this"];
 const COL_C = ["var(--ok)", "var(--busy)", "var(--text)", "var(--faint)"];
 const TONE = { you: "var(--you)", busy: "var(--busy)", bad: "var(--bad)", ok: "var(--ok)", text: "var(--text)", dim: "var(--dim)" };
-const CHK = { running: "running", queued: "waiting its turn", reviewing: "passed, being reviewed", fixing: "failed, fixing", asked: "passed, reviewer's doubt is with its chat", retrying: "failed, retrying", resumed: "waits, chat carries on after API error", waiting: "waits for other chats", passed: "passed", paused: "needs you" };
+const CHK = { running: "running", queued: "waiting its turn", reviewing: "passed, being reviewed", fixing: "failed, fixing", again: "runs again when its chat is done", asked: "passed, reviewer's doubt is with its chat", retrying: "failed, retrying", resumed: "waits, chat carries on after API error", waiting: "waits for other chats", passed: "passed", paused: "needs you" };
 const boardCol = {}, boardPick = {}; // board path -> the column opened by hand; the step whose card is open
 let followed = "";
 if (!prefs.plans) prefs.plans = {};

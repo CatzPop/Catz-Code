@@ -412,48 +412,88 @@ pub(super) fn studio_fact(own: &[String], dir: &std::path::Path) -> Option<Strin
     Some(format!("Of the step's own files, these are Roblox Studio code: {}. They live in the Studio place, not on disk and not in git, so no fact here can show whether they changed.", v.join(", ")))
 }
 
-/// Did a chat change a file in `dir`, or commit there, after `since` (ms)? By the calls in its transcript (`log`) that ended after that: what its
-/// file tools wrote, what its shell commands name (`rm`, `sed -i`), and what the log, the disk and git show of them (`code::Parser::look`:
-/// a commit of older edits too). Reading and answering is nothing; what subagents and MCP tools change isn't seen. May run git.
+/// Did a chat change a file in `dir`, or commit there, after `since` (ms)? By the calls in its transcript (`log`) that ended after that, also a
+/// background command from before it: what its file tools wrote, what its shell commands name (`rm`, `sed -i`), and what the log, the disk and git show
+/// of them (`code::Parser::look`: a commit of older edits too; here: new files git doesn't have yet). Reading and answering is nothing; what
+/// subagents and MCP tools change isn't seen, nor what a background command did that was stopped. May run git.
 pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut crate::changes::Repos) -> bool {
+    use crate::changes::is_shell;
     let (mut lines, mut calls): (Vec<Value>, HashMap<String, usize>) = (vec![], HashMap::new());
-    let (mut named, mut tried): (Vec<String>, Vec<String>) = (vec![], vec![]);
-    let mut commits = false;
+    let mut named: Vec<String> = vec![];
+    // The shell commands that did something after `since`: text, folder, PowerShell, and from when to when.
+    let mut ran: Vec<(String, String, bool, f64, f64)> = vec![];
+    let (mut shells, mut early, mut late) = (crate::changes::Shells::default(), HashSet::<String>::new(), vec![]);
     let mut p = crate::code::Parser::default();
+    let blocks = |e: &Value, kind: &str| -> Vec<Value> { e["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == kind).cloned().collect() };
+    let shell = |call: &Value, id: &str, from: f64, to: f64| blocks(call, "tool_use").into_iter().find(|c| c["id"] == id && c["name"].as_str().is_some_and(is_shell))
+        .map(|c| (c["input"]["command"].as_str().unwrap_or("").to_string(), call["cwd"].as_str().filter(|c| !c.is_empty()).unwrap_or(dir).to_string(), c["name"] == "PowerShell", from, to));
     for l in log.lines().filter(|l| ["\"tool_use\"", "\"tool_result\"", "<task-notification"].iter().any(|k| l.contains(k))) {
         let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
         if e["type"] == "assistant" {
-            for c in e["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use") { if let Some(id) = c["id"].as_str() { calls.insert(id.into(), lines.len()); } }
+            for c in blocks(&e, "tool_use") { if let Some(id) = c["id"].as_str() { calls.insert(id.into(), lines.len()); shells.call(&e, &c); } }
             lines.push(e);
             continue;
         }
-        if !e["timestamp"].as_str().and_then(crate::util::parse_iso).is_some_and(|t| t > since) { continue; }
-        for c in e["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result") {
-            let Some(call) = c["tool_use_id"].as_str().and_then(|id| calls.get(id)).map(|i| &lines[*i]) else { continue };
-            let shell = || call["message"]["content"].as_array().into_iter().flatten().filter(|c| c["name"].as_str().is_some_and(crate::changes::is_shell));
-            // (A command that failed can have changed files before that, `rm a.rs && cargo test`, or was never run: the disk tells.)
-            if c["is_error"] != true { crate::changes::add_touched(&mut named, call, dir); } else if shell().next().is_some() { crate::changes::add_touched(&mut tried, call, dir); }
-            commits |= shell().filter_map(|c| c["input"]["command"].as_str()).any(|c| ["commit", "cherry-pick", "revert"].iter().any(|v| c.contains(v)));
-            p.feed(call);
+        let at = e["timestamp"].as_str().and_then(crate::util::parse_iso);
+        let after = at.is_some_and(|t| t > since);
+        // (The word that a command is over may come twice; the first one counts.)
+        for mut run in shells.ended(&e) {
+            let Some(call) = calls.get(&run.id).map(|i| &lines[*i]).filter(|_| after) else { continue };
+            run.start = run.start.max(since);
+            ran.extend(shell(call, &run.id, run.start, run.end));
+            // Launched before `since` (`p` has the others): what it names it may have changed only now.
+            if early.contains(&run.id) { crate::changes::add_touched(&mut named, call, dir); late.push(run); }
         }
-        p.feed(&e);
+        for c in blocks(&e, "tool_result") {
+            let Some((id, call)) = c["tool_use_id"].as_str().and_then(|id| Some((id, &lines[*calls.get(id)?]))) else { continue };
+            // (What runs on in the background is over later.)
+            if shells.result(&e, &c).is_some_and(|r| r.background) && !after { early.insert(id.into()); }
+            if !after { continue; }
+            let cmd = shell(call, id, since, at.unwrap_or(since));
+            // A command that failed can have changed files before that (`rm a.rs && cargo test`); one that was refused never ran.
+            if c["is_error"] == true && !(cmd.is_some() && was_run(&c)) { continue; }
+            crate::changes::add_touched(&mut named, call, dir);
+            p.feed(call);
+            ran.extend(cmd.map(|x| { let from = call["timestamp"].as_str().and_then(crate::util::parse_iso).unwrap_or(since).max(since); (x.0, x.1, x.2, from, x.4) }));
+        }
+        if after { p.feed(&e); }
     }
     // (Named from `dir`; what lies elsewhere has a full path. The board is every chat's to write, and no check is about it.)
-    let inside = |f: &String| f != "board.md" && !f.starts_with('/') && !f.contains(':') && !f.starts_with("..");
-    let here = |v: &[String]| v.iter().any(inside);
+    let here = |v: &[String]| v.iter().any(|f| f != "board.md" && !f.starts_with('/') && !f.contains(':') && !f.starts_with(".."));
     if here(&named) { return true; }
-    tried.retain(inside);
-    let (there, gone): (Vec<String>, Vec<String>) = tried.into_iter().partition(|f| std::path::Path::new(dir).join(f).exists());
-    if there.iter().any(|f| fs::metadata(std::path::Path::new(dir).join(f)).is_ok_and(|m| m.is_file() && crate::util::mtime_ms(&m) > since)) { return true; }
-    if !gone.is_empty() {
-        let specs: Vec<String> = gone.iter().map(|f| format!(":(icase){f}")).collect();
-        if git_read(dir, &["ls-files", "--deleted", "--"].into_iter().chain(specs.iter().map(String::as_str)).collect::<Vec<_>>()).is_some_and(|o| !o.trim().is_empty()) { return true; }
+    if ran.is_empty() { return false; }
+    let mut unanswered = false;
+    let mut found: Vec<String> = vec![];
+    for run in &mut late {
+        match repos.more(chat, run, |_| Some(HashSet::new())) { Some(f) => found.extend(f.files.into_iter().map(|f| f.path).chain(f.rest)), None => unanswered = true }
     }
     p.look(chat, repos, Duration::from_secs(5));
     let mut shell = vec![];
+    crate::changes::add_shell_paths(&mut shell, &found, dir);
     crate::changes::add_shell_paths(&mut shell, &p.touched, dir);
-    // (git gave no answer, and there may be a commit: checking once more is cheaper than ticking off work nobody checked.)
-    here(&shell) || (commits && p.open())
+    if here(&shell) { return true; }
+    // A new file that git doesn't have yet (`> notes.md`, a script's output), written while such a command ran that names it or runs a script.
+    // (Another chat's shell or the check itself can have written it: that can't be told, and costs one more check.)
+    let new = git_read(dir, &["ls-files", "--others", "--exclude-standard", "-z"]);
+    unanswered |= new.is_none() || p.open();
+    for f in new.iter().flat_map(|l| l.split('\0')).filter(|f| !f.is_empty() && here(&[f.to_lowercase()])) {
+        let full = format!("{}/{f}", dir.replace('\\', "/").trim_end_matches('/'));
+        let Ok(m) = fs::metadata(&full) else { continue };
+        if !m.is_file() { continue; }
+        // (A copy keeps the modified time of what it was made from.)
+        let made = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        let hit = |t: f64| ran.iter().any(|(cmd, cwd, ps, from, to)| t >= *from && t <= *to && crate::changes::may_have_written(cmd, cwd, *ps, &full)) && !repos.by_other(chat, &full, t);
+        if hit(crate::util::mtime_ms(&m)) || hit(made) { return true; }
+    }
+    // (git gave no answer, and one of them may have written or committed something: checking once more is cheaper than ticking off work nobody checked.)
+    unanswered && ran.iter().any(|(cmd, cwd, ps, ..)| crate::changes::may_write(cmd, cwd, *ps))
+}
+
+/// Was the shell command with this failed result run at all? Claude Code gives its exit code then; a refusal (by the user, a rule or a hook) has none.
+fn was_run(result: &Value) -> bool {
+    let t = match &result["content"] { Value::String(t) => t.clone(), Value::Array(a) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"), _ => String::new() };
+    let t = t.trim_start().trim_start_matches("<tool_use_error>").trim_start();
+    t.starts_with("Exit code") || t.starts_with("Command timed out") || t.contains("[Request interrupted")
 }
 
 /// When a chat started (ms): `started_at` is set anew each time its process starts again, so the first time in its transcript counts when that is earlier.
@@ -1095,8 +1135,8 @@ impl Backend {
                 let follow = m.follow_up(id);
                 m.gate_outdated(id, !failed, now_ms());
                 drop(mem);
-                // (Its chat may have ticked it off: nothing after it starts on unchecked work. A follow-up in a step that was through leaves it done.)
-                if !follow { self.board_reopen(project, &[id]); }
+                // (Its chat may have ticked it off: nothing after it starts on unchecked work. A follow-up in a step that was through leaves it done, but not when that check failed.)
+                if failed || !follow { self.board_reopen(project, &[id]); }
                 self.board_checks_save();
                 self.board_auto_save();
                 self.toast(format!("Board step {}: its chat changed something while the check ran; it is checked again when the chat is done", sref(id)), false);
@@ -2193,15 +2233,15 @@ mod tests {
         assert!(view(run_parts(&[4, 5], &[4, 5], &HashMap::from([(4, t.clone()), (5, t.clone())]))).iter().all(|p| p.1 == Some(t.clone()) && !p.2));
     }
 
-    /// A transcript: each call (tool, input) with the second it was made and the one its result came in (0 = none yet); `!` before the tool = it failed.
+    /// A transcript: each call (tool, input) with the second it was made and the one its result came in (0 = none yet); `!` before the tool = it failed, `?` = it was refused, `&` = it runs on in the background.
     #[cfg(windows)]
     fn calls_log(cwd: &str, calls: &[(&str, Value, u32, u32)]) -> String {
         let at = |s: u32| format!("2026-01-05T10:00:{s:02}.000Z");
         let mut out = String::new();
         for (i, (tool, input, from, to)) in calls.iter().enumerate() {
             let id = format!("t{i}");
-            out += &format!("{}\n", json!({ "type": "assistant", "cwd": cwd, "timestamp": at(*from), "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": tool.trim_start_matches('!'), "input": input }] } }));
-            if *to > 0 { out += &format!("{}\n", json!({ "type": "user", "cwd": cwd, "timestamp": at(*to), "toolUseResult": { "stdout": "" }, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": "", "is_error": tool.starts_with('!') }] } })); }
+            out += &format!("{}\n", json!({ "type": "assistant", "cwd": cwd, "timestamp": at(*from), "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": tool.trim_start_matches(['!', '?', '&']), "input": input }] } }));
+            if *to > 0 { out += &format!("{}\n", json!({ "type": "user", "cwd": cwd, "timestamp": at(*to), "toolUseResult": { "stdout": "", "backgroundTaskId": tool.starts_with('&').then_some("b1") }, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": match tool.as_bytes()[0] { b'!' => "Exit code 1", b'?' => "Permission for this command was denied", _ => "" }, "is_error": tool.starts_with(['!', '?']) }] } })); }
         }
         out
     }
@@ -2238,11 +2278,38 @@ mod tests {
         assert!(new(&[("Edit", file("src\\a.rs"), 30, 31)]));
         assert!(new(&[("Bash", sh("rm src/old.rs"), 30, 31)]));
         assert!(new(&[("!Bash", sh("rm src/gone.rs && cargo test"), 30, 31)]), "it failed after the change");
-        assert!(!new(&[("!Bash", sh("rm src/a.rs"), 30, 31), ("!Bash", sh("rm src/never.rs"), 32, 33)]), "refused, or nothing to delete");
+        assert!(!new(&[("?Bash", sh("rm src/a.rs && python fix.py"), 30, 31)]), "refused");
+        // What git can't show: a file it never had, one taken out of its list, a pattern, a folder, a copy with its old time.
+        for c in ["rm src/new.rs && cargo test", "git rm src/a.rs && cargo test", "rm src/{a,b}.rs && cargo test", "cp -r gen src/gen && cargo test", "cp -p old.rs src/a.rs && cargo test"] { assert!(new(&[("!Bash", sh(c), 30, 31)]), "{c}"); }
         assert!(!new(&[("Edit", file("BOARD.md"), 30, 31)]), "the board");
         assert!(new(&[("Edit", file("src\\b.rs"), 4, 5), ("Bash", sh("git add -A && git commit -q -m 'feat: b.rs'"), 34, 36)]), "a commit of an older edit");
         assert!(!new(&[("Bash", sh("git log -1 --format=%s"), 34, 36)]), "another chat's commit meanwhile");
+        // New files git doesn't have yet, written at second 30.
+        let put = |f: &str| { fs::write(d.join(f), "x").unwrap(); fs::File::options().write(true).open(d.join(f)).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_millis(since as u64 + 10_000)).unwrap(); };
+        put("out.txt");
+        assert!(new(&[("Bash", sh("sort list > out.txt"), 29, 31)]) && new(&[("Bash", sh("python make.py"), 29, 31)]) && new(&[("!Bash", sh("python make.py"), 29, 31)]));
+        assert!(!new(&[("Bash", sh("sort list > out.txt"), 32, 33)]) && !new(&[("Bash", sh("sort list > out.txt"), 4, 5), ("Bash", sh("cargo test"), 29, 31)]), "not while it ran, or not by it");
+        {
+            let mut repos = crate::changes::Repos::default();
+            repos.projects([dir.clone()]);
+            let (file, at) = (format!("{dir}\\out.txt"), since + 10_000.0);
+            repos.edits([("other", file.as_str(), at - 500.0, at + 500.0)]);
+            assert!(!new_work(&calls_log(&dir, &[("Bash", sh("python make.py"), 29, 31)]), since, &dir, "c", &mut repos), "another chat's Write made it");
+        }
+        // A command that went to the background before the check began (`over` = when the word came that it is over).
+        let bg = |cmd: &str, over: u32, status: &str| {
+            let mut repos = crate::changes::Repos::default();
+            repos.projects([dir.clone()]);
+            let word = json!({ "type": "queue-operation", "operation": "enqueue", "timestamp": format!("2026-01-05T10:00:{over:02}.000Z"), "content": format!("<task-notification>\n<tool-use-id>t0</tool-use-id>\n<status>{status}</status>\n</task-notification>") });
+            new_work(&format!("{}{word}\n", calls_log(&dir, &[("&Bash", sh(cmd), 4, 5)])), since, &dir, "c", &mut repos)
+        };
+        assert!(bg("python make.py", 31, "completed") && bg("sleep 9; rm src/old.rs", 31, "failed") && bg("sleep 9; git commit -qam 'feat: b.rs'", 36, "completed"));
+        assert!(!bg("python make.py", 19, "completed") && !bg("cargo test", 31, "completed") && !bg("python make.py", 31, "killed"), "over before the check, wrote nothing, or stopped");
+        assert!(!bg("python make.py", 25, "completed"), "over before the file was written");
+        fs::remove_file(d.join("out.txt")).unwrap();
+        assert!(!new(&[("Bash", sh("python make.py"), 29, 31)]), "it wrote nothing");
         crate::trust::tests::only(&[]);
+        assert!(new(&[("!Bash", sh("python make.py"), 29, 31)]) && !new(&[("Bash", sh("cargo test"), 29, 31)]), "no git: a script counts");
         assert!(new(&[("Bash", sh("git add -A && git commit -q -m 'feat: b.rs'"), 34, 36)]), "git is off here, so nothing says what the commit holds");
         assert!(!new(&[("Bash", sh("git log -1 --format=%s"), 34, 36)]));
         assert!(git_off_fact(&dir).is_some());

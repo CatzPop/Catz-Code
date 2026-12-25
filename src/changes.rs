@@ -315,6 +315,16 @@ pub fn add_shell_paths(out: &mut Vec<String>, paths: &[String], project: &str) {
     for p in paths { let p = norm(p, project); if !p.is_empty() && had.insert(p.clone()) { out.push(p); } }
 }
 
+/// Can this command have written the file `path` (full), as far as its text tells: does it name it, or run a script, which can write any file?
+pub fn may_have_written(cmd: &str, cwd: &str, ps: bool, path: &str) -> bool { let n = Named::new(cmd, cwd, ps); n.walk.script || n.has(path) }
+
+/// Can this command have changed files at all, or committed? By the obvious forms: a script, a `>`, `rm` and its like, the git commands that do.
+pub fn may_write(cmd: &str, cwd: &str, ps: bool) -> bool {
+    let w = command_walk(cmd, cwd, ps);
+    w.script || !w.paths.is_empty() || !w.loose.is_empty() || w.into.iter().any(|p| !p.starts_with("/dev/"))
+        || w.git.iter().any(|g| matches!(g.as_str(), "commit" | "revert" | "cherry-pick" | "am" | "apply" | "merge" | "pull" | "rebase" | "checkout" | "switch" | "restore" | "reset" | "stash" | "clean"))
+}
+
 pub fn is_shell(tool: &str) -> bool { matches!(tool, "Bash" | "PowerShell") }
 
 /// A file one shell command changed. `patch` = its hunks as a `structuredPatch`, null when nobody logged them.
@@ -585,6 +595,9 @@ impl Repos {
         self.edits.clear();
         for (chat, path, start, end) in list { self.edits.entry(crate::util::norm_path(path)).or_default().push((chat.to_string(), start, end)); }
     }
+
+    /// Did another chat's Edit or Write write this file at `t`?
+    pub fn by_other(&self, chat: &str, path: &str, t: f64) -> bool { self.edits.get(&crate::util::norm_path(path)).into_iter().flatten().any(|(c, from, to)| c != chat && t >= *from && t <= *to) }
 
     fn sort_projects(&mut self) {
         if self.ours.is_some() { return; }
