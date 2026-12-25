@@ -673,8 +673,12 @@ const PHP_END: u8 = 255;
 /// Where the next `<?php` or `<?=` in `from..to` is, and behind it.
 fn php_at(t: &str, from: usize, to: usize) -> Option<(usize, usize)> {
     let b = t.as_bytes();
-    t[from..to].match_indices("<?").map(|(i, _)| from + i).find_map(|i| if at(b, i + 2, "=") { Some((i, i + 3)) } else { b.get(i + 2..i + 5).filter(|x| x.eq_ignore_ascii_case(b"php")).map(|_| (i, i + 5)) })
+    let hit = t[from..to].match_indices("<?").map(|(i, _)| from + i).find_map(|i| if at(b, i + 2, "=") { Some((i, i + 3)) } else { b.get(i + 2..i + 5).filter(|x| x.eq_ignore_ascii_case(b"php")).map(|_| (i, i + 5)) });
+    #[cfg(test)] SCANNED.with(|n| n.set(n.get() + hit.map_or(to, |h| h.0) - from));
+    hit
 }
+/// Bytes `php_at` went over: a test counts them, a clock would fail on a busy PC.
+#[cfg(test)] thread_local! { static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 /// Code from the start of `t`; what it pushes is moved by `base`.
 fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8, u8) {
     let (r, b, n) = (lang.r, t.as_bytes(), t.len());
@@ -1015,12 +1019,11 @@ impl Editor {
 }
 
 /// A scroll bar in `track`: moves `at` (0..=`max`; `page` of it is on screen). Gives back its thumb and how strongly to draw it.
-fn bar(ui: &egui::Ui, id: Id, of: Id, track: Rect, axis: usize, at: &mut f64, max: f64, page: f64, touched: &mut bool) -> Option<(Rect, f32)> {
+fn bar(ui: &egui::Ui, id: Id, track: Rect, axis: usize, at: &mut f64, max: f64, page: f64, touched: &mut bool, clicked: &mut bool) -> Option<(Rect, f32)> {
     let len = track.size()[axis];
     if max <= 0.0 || len < 40.0 { return None; }
     let r = ui.interact(track, id, Sense::click_and_drag());
-    // (A click beside a widget takes its keyboard away.)
-    if r.clicked() { ui.memory_mut(|m| m.request_focus(of)); }
+    *clicked |= r.clicked();
     let long = (len as f64 * page / (page + max)).max(30.0) as f32;
     let place = |at: f64| track.min[axis] + (at / max) as f32 * (len - long);
     let held = r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
@@ -1045,6 +1048,8 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
     let gutter = GUTTER.max((e.text.rows().ilog10() + 1) as f32 * cw + GAP + 8.0);
     if area.width() < gutter + 40.0 || area.height() < 2.0 * ROW { return out; }
     ui.allocate_rect(area, Sense::hover());
+    // (Read first: a click beside a widget takes its keyboard away.)
+    let had = ctx.memory(|m| m.focused());
     let resp = ui.interact(area, id, Sense::click_and_drag());
     let view = Rect::from_min_max(pos2(area.left() + gutter, area.top()), area.max);
     let (was, version) = (e.text.sel, e.text.version);
@@ -1052,8 +1057,10 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
     let limit = |e: &mut Editor| [(e.widest() as f64 * cw as f64 + 60.0 - page[0]).max(0.0), (e.text.rows() as f64 * ROW as f64 + 40.0 - page[1]).max(0.0)];
     let max = limit(e);
     let tracks = [Rect::from_min_max(pos2(view.left(), area.bottom() - BAR), pos2(area.right() - BAR, area.bottom())), Rect::from_min_max(pos2(area.right() - BAR, area.top()), area.max)];
-    let mut bars = [None; 2];
-    for a in 0..2 { bars[a] = bar(ui, id.with(("bar", a)), id, tracks[a], a, &mut e.scroll[a], max[a], page[a], &mut out.touched); }
+    let (mut bars, mut on_bar) = ([None; 2], false);
+    for a in 0..2 { bars[a] = bar(ui, id.with(("bar", a)), tracks[a], a, &mut e.scroll[a], max[a], page[a], &mut out.touched, &mut on_bar); }
+    // A click on a bar leaves the keyboard where it was: here in the text, in `find_bar` in its box. (It ends what an IME was writing.)
+    if on_bar && had == Some(id) { resp.request_focus(); e.preedit.clear(); }
     let find_id = id.with("find-text");
     let find_rect = { let w = (area.width() - 2.0 * BAR).min(400.0); Rect::from_min_size(pos2(area.right() - BAR - 6.0 - w, area.top() + 6.0), vec2(w, 42.0)) };
     if e.find.open { ui.interact(find_rect, id.with("find"), Sense::click_and_drag()); }
@@ -1194,7 +1201,7 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
     }
     for (r, a) in bars.into_iter().flatten() { p.rect_filled(r, 3.0, look::white(a)); }
     if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Text); }
-    if e.find.open { find_bar(ui, e, id, find_id, find_rect, &mut out); }
+    if e.find.open { find_bar(ui, e, id, find_id, find_rect, on_bar && had == Some(find_id), &mut out); }
     out
 }
 
@@ -1236,7 +1243,8 @@ fn line(ui: &egui::Ui, p: &egui::Painter, l: &Line, toks: &Toks, (from, mut col,
     }
 }
 
-fn find_bar(ui: &mut egui::Ui, e: &mut Editor, id: Id, box_id: Id, rect: Rect, out: &mut Out) {
+/// `keep`: its box had the keyboard and must not lose it to this frame's click.
+fn find_bar(ui: &mut egui::Ui, e: &mut Editor, id: Id, box_id: Id, rect: Rect, keep: bool, out: &mut Out) {
     let ctx = ui.ctx().clone();
     ui.painter().rect(rect, 8.0, PANEL2, egui::Stroke::new(1.0, crate::ui::LINE2), egui::StrokeKind::Inside);
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -1251,7 +1259,7 @@ fn find_bar(ui: &mut egui::Ui, e: &mut Editor, id: Id, box_id: Id, rect: Rect, o
     let (enter, esc, shift) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape), i.modifiers.shift));
     let r = ui.add(egui::TextEdit::singleline(&mut e.find.q).id(box_id).font(FontId::monospace(13.0)).hint_text("Find").desired_width((rect.width() - 240.0).max(40.0)));
     if r.changed() { e.next(false, Some(e.find.from)); }
-    if r.clicked_elsewhere() && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| rect.contains(p)) { r.request_focus(); }
+    if keep || (r.clicked_elsewhere() && ui.rect_contains_pointer(rect)) { r.request_focus(); }
     let mut step = (r.lost_focus() && enter).then_some(shift);
     if step.is_some() { r.request_focus(); }
     let mut close = r.lost_focus() && esc;
@@ -1270,7 +1278,7 @@ fn find_bar(ui: &mut egui::Ui, e: &mut Editor, id: Id, box_id: Id, rect: Rect, o
 }
 
 /// An editor in a context of its own, without a window: the tests and the bench.
-struct Rig { ctx: egui::Context, e: Editor, size: egui::Vec2, ro: bool, mods: egui::Modifiers, out: Out, copied: Option<String>, ime: Option<egui::output::IMEOutput>, tess: bool }
+struct Rig { ctx: egui::Context, e: Editor, size: egui::Vec2, ro: bool, mods: egui::Modifiers, out: Out, copied: Option<String>, ime: Option<egui::output::IMEOutput>, tess: bool, /** What else is in each frame: called before the editor and (true) after it. */ around: Option<Box<dyn FnMut(&mut egui::Ui, bool)>> }
 impl Rig {
     fn new(path: &str, raw: &str) -> Rig {
         let ctx = egui::Context::default();
@@ -1279,7 +1287,7 @@ impl Rig {
         for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); }
         ctx.set_fonts(fonts);
         let e = Editor::new(path, Arc::new(Disk { hash: 0, raw: raw.into(), enc: crate::backend::files::Enc::Utf8 }));
-        let mut r = Rig { ctx, e, size: vec2(800.0, 600.0), ro: false, mods: egui::Modifiers::NONE, out: Out::default(), copied: None, ime: None, tess: false };
+        let mut r = Rig { ctx, e, size: vec2(800.0, 600.0), ro: false, mods: egui::Modifiers::NONE, out: Out::default(), copied: None, ime: None, tess: false, around: None };
         r.frame(vec![]); r
     }
     fn id() -> Id { Id::unique("editor-rig") }
@@ -1287,8 +1295,8 @@ impl Rig {
         events.insert(0, Event::ModifiersChanged(self.mods));
         let s = std::time::Instant::now();
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), events, ..Default::default() };
-        let (e, ro, mut out) = (&mut self.e, self.ro, Out::default());
-        let mut fo = self.ctx.clone().run_ui(input, |ui| { let o = show(ui, e, Rig::id(), ro); out = Out { save: out.save | o.save, edited: out.edited | o.edited, touched: out.touched | o.touched }; });
+        let (e, ro, around, mut out) = (&mut self.e, self.ro, &mut self.around, Out::default());
+        let mut fo = self.ctx.clone().run_ui(input, |ui| { if let Some(f) = around { f(ui, false); } let o = show(ui, e, Rig::id(), ro); out = Out { save: out.save | o.save, edited: out.edited | o.edited, touched: out.touched | o.touched }; if let Some(f) = around { f(ui, true); } });
         fo.textures_delta.clear();
         self.out = out; self.ime = fo.platform_output.ime;
         for c in &fo.platform_output.commands { if let egui::OutputCommand::CopyText(t) = c { self.copied = Some(t.clone()); } }
@@ -1595,17 +1603,102 @@ mod tests {
         let mut r = Rig::new("a.rs", &"one\n".repeat(300)); let at = spot(&r, 20, 1.0); r.click(at); r.key(Key::F, CTRL); r.frame(vec![]); r.click(at); r.key(Key::A, CTRL); typed(&mut r, "é one");
         let b = pos2(800.0 - 16.0 - 400.0 + 40.0, 27.0); r.click(b); typed(&mut r, "o"); assert_eq!(r.e.text.selected(), "o");
     }
+    /// Open the find bar on `one` in a file of 300 lines of it.
+    fn finding() -> Rig { let mut r = Rig::new("a.rs", &"one\n".repeat(300)); let at = spot(&r, 2, 1.0); r.click(at); r.key(Key::F, CTRL); typed(&mut r, "one"); r.frame(vec![]); r }
+    const BAR_AT: Pos2 = pos2(795.0, 400.0);
     #[test]
-    fn bars_and_arrows_leave_the_keyboard() {
-        let mut r = Rig::new("a.rs", &"one\n".repeat(300)); let at = spot(&r, 2, 1.0); r.click(at); r.click(pos2(795.0, 400.0)); r.frame(vec![]); assert!(r.e.scroll[1] > 1000.0 && focused(&r.ctx));
-        r.key(Key::F, CTRL); typed(&mut r, "one"); r.frame(vec![]);
-        for x in 0..28 { r.click(pos2(640.0 + x as f32 * 4.0, 27.0)); r.frame(vec![]); assert!(r.ctx.text_edit_focused(), "{x}"); }
-        r.key(Key::S, egui::Modifiers { alt: true, ..CTRL }); assert!(!r.out.save, "AltGr+S is a letter in the box too");
+    fn bars_leave_the_keyboard_where_it_was() {
+        let mut r = Rig::new("a.rs", &"one\n".repeat(300)); r.click(BAR_AT); r.frame(vec![]); assert!(r.e.scroll[1] > 1000.0 && !focused(&r.ctx), "nobody had it");
+        r.e.scroll[1] = 0.0; let at = spot(&r, 2, 1.0); r.click(at); r.click(BAR_AT); r.frame(vec![]); assert!(r.e.scroll[1] > 1000.0 && focused(&r.ctx), "the text had it");
+        let mut r = finding(); r.click(BAR_AT); r.frame(vec![]); assert!(r.e.scroll[1] > 1000.0 && r.ctx.text_edit_focused(), "the find box had it");
+        typed(&mut r, "x"); assert_eq!((r.e.find.q.as_str(), r.e.text.dirty()), ("onex", false));
     }
     #[test]
-    fn php_in_a_quoted_string_and_long_lines() {
+    fn a_bar_ends_what_an_ime_writes() {
+        let mut r = Rig::new("a.rs", &"one\n".repeat(300)); let at = spot(&r, 2, 1.0); r.click(at); r.frame(vec![Event::Ime(ImeEvent::Preedit { text: "に".into(), active_range_chars: None })]); assert_eq!(r.e.preedit, "に");
+        r.click(BAR_AT); r.frame(vec![]); assert_eq!((r.e.preedit.as_str(), r.e.text.dirty(), focused(&r.ctx)), ("", false, true));
+    }
+    #[test]
+    fn the_find_bar_keeps_the_keyboard() {
+        let mut r = finding(); let mut heads = std::collections::BTreeSet::new();
+        // Every 4 px from the hits' count to its right edge: only the ✕ closes it.
+        let mut shut = vec![];
+        for x in (640..784).step_by(4) {
+            r.click(pos2(x as f32, 27.0)); r.frame(vec![]);
+            if r.e.find.open { assert!(r.ctx.text_edit_focused(), "{x}"); heads.insert(r.e.text.sel.head); } else { assert!(focused(&r.ctx), "{x}: back in the text"); shut.push(x); r = finding(); }
+        }
+        println!("closes at {shut:?}"); assert!(heads.len() > 2, "the arrows were among them");
+        assert!(shut.len() >= 5 && shut[0] > 740 && shut.windows(2).all(|w| w[1] - w[0] == 4), "{shut:?}");
+    }
+    #[test]
+    fn altgr_s_in_the_find_box_saves_nothing() {
+        let mut r = finding(); r.key(Key::S, egui::Modifiers { alt: true, ..CTRL }); assert!(!r.out.save); r.key(Key::S, CTRL); assert!(r.out.save);
+    }
+    #[test]
+    fn a_click_above_the_find_bar_is_not_its() {
+        let mut r = finding();
+        r.around = Some(Box::new(|ui, after| if after { egui::Area::new(Id::unique("a-dialog")).order(egui::Order::Foreground).fixed_pos(pos2(500.0, 0.0)).show(ui.ctx(), |ui| { ui.allocate_exact_size(vec2(300.0, 200.0), Sense::click()); }); }));
+        r.frame(vec![]); r.frame(vec![]); r.click(pos2(660.0, 27.0)); r.frame(vec![]); assert!(r.e.find.open && !r.ctx.text_edit_focused());
+    }
+    #[test]
+    fn php_in_a_quoted_string_and_open_quotes() {
         let v = toks("a.php", "<script>var a = '<?= $x ?>'; let b = 1;</script>"); assert!(v.iter().any(|x| x.0 == "let" && x.1 == Tok::Word), "{v:?}");
-        let v = toks("a.js", "a = 'x\nlet b"); assert!(v.iter().any(|x| x.0 == "let" && x.1 == Tok::Word), "an open quote ends with its line: {v:?}");
-        let (l, mut out) = ("<b> ".repeat(4900), vec![]); let s = std::time::Instant::now(); for _ in 0..20 { lex(lang_of("a.html").unwrap(), &l, St::default(), &mut out); } assert!(s.elapsed().as_millis() < 700, "{:?}", s.elapsed());
+        // An open quote ends with its line, in every language that has such strings.
+        for l in LANGS.iter().filter(|l| !l.r.quotes.is_empty() && !matches!(l.r.how, How::Html | How::Php | How::Md)) { for q in l.r.quotes.chars() {
+            let st = lex(l, &format!("a = {q}x"), St::default(), &mut vec![]); assert_eq!(st, St::default(), "{} {q}", l.r.of);
+        } }
+        for path in ["a.php", "a.html"] { let v = toks(path, "<script>a = 'x\nlet b"); assert!(v.iter().any(|x| x.0 == "let" && x.1 == Tok::Word), "{path} {v:?}"); }
+    }
+    #[test]
+    fn a_long_html_line_is_searched_once() {
+        for l in ["<b> ".repeat(4900), "<b <?= $x ?>> ".repeat(1400), "<!-- <?= --> ".repeat(1500)] {
+            SCANNED.with(|n| n.set(0)); lex(lang_of("a.php").unwrap(), &l, St::default(), &mut vec![]);
+            let n = SCANNED.with(|n| n.get()); assert!(n <= l.len(), "{n} bytes for a line of {}: {}", l.len(), &l[..14]);
+        }
+    }
+
+    /// The app's shortcuts (`Ui::shortcuts`, run before the editor as `Ui::draw` does) while the editor has the keyboard: in a process of its own whose
+    /// home is a temporary folder, as `Backend` and `Ui` read the user's files.
+    #[cfg(windows)]
+    #[test]
+    fn the_apps_shortcuts_leave_the_editor_alone() {
+        use std::os::windows::process::CommandExt;
+        let home = std::env::temp_dir().join(format!("catz-editor-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "ui::editor::tests::shortcuts_in_a_home_of_their_own", "--ignored", "--nocapture"])
+            .env("CATZ_EDITOR_HOME", &home).env("USERPROFILE", &home).env("CLAUDE_BIN", home.join("no-claude.exe")).creation_flags(crate::util::CREATE_NO_WINDOW).output().unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed") && text.contains("whole way: ok"), "{text}");
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by the_apps_shortcuts_leave_the_editor_alone, with a home of its own"]
+    fn shortcuts_in_a_home_of_their_own() {
+        use crate::ui::{Sel, Ui};
+        let Some(home) = std::env::var_os("CATZ_EDITOR_HOME").map(std::path::PathBuf::from) else { return };
+        assert_eq!(crate::util::home(), home);
+        crate::backend::PASSIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let app = std::rc::Rc::new(std::cell::RefCell::new(Ui::new(crate::backend::Backend::new(Arc::new(|| {})))));
+        let mut r = Rig::new("a.rs", &"one\n".repeat(300)); let hook = app.clone();
+        r.around = Some(Box::new(move |ui, after| { let mut a = hook.borrow_mut(); if after { a.text_focus_prev = ui.ctx().text_edit_focused(); } else { a.shortcuts(ui, &crate::backend::Snapshot::default()); } }));
+        let open = |s: Sel| { let mut a = app.borrow_mut(); a.home.order = vec!["a".into(), "b".into()]; a.home.state().sel_chat = None; a.focus_search = false; a.select(s); };
+        let shows = |s: &Sel| { let a = app.borrow(); a.panes.docked().iter().any(|&i| a.panes.views[i] == *s) };
+        let went = || { let mut a = app.borrow_mut(); (a.focus_search, a.home.state().sel_chat.clone()) };
+        let git = Sel::Git("D:\\Made up".into());
+        let press = |r: &mut Rig, k: Key, t: &str| r.frame(vec![Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: NONE }, Event::Text(t.into())]);
+        // Nobody has the keyboard: they are the app's.
+        open(git.clone()); press(&mut r, Key::J, "j"); press(&mut r, Key::Slash, "/"); assert_eq!(went(), (true, Some("a".into())));
+        r.key(Key::Escape, NONE); assert!(!shows(&git), "Esc closes the pane"); assert!(!r.e.text.dirty());
+        // The editor has it.
+        open(git.clone()); let at = spot(&r, 1, 0.0); r.click(at); assert!(focused(&r.ctx));
+        press(&mut r, Key::J, "j"); press(&mut r, Key::K, "k"); press(&mut r, Key::Slash, "/"); assert_eq!((r.e.text.line(1), went()), ("jk/one", (false, None)));
+        for _ in 0..3 { r.key(Key::Escape, NONE); } r.frame(vec![]); assert!(shows(&git) && focused(&r.ctx), "Esc goes nowhere");
+        // The find box has it: Esc closes the bar, and only that.
+        r.key(Key::F, CTRL); r.frame(vec![]); press(&mut r, Key::J, "j"); assert_eq!((r.e.find.q.as_str(), went()), ("j", (false, None)));
+        r.key(Key::Escape, NONE); r.frame(vec![]); assert!(!r.e.find.open && shows(&git) && focused(&r.ctx));
+        let was = r.e.text.raw(); r.key(Key::N, CTRL); assert!(app.borrow().panes.views.iter().any(|v| matches!(v, Sel::New(_))), "Ctrl+N stays the app's"); assert_eq!(r.e.text.raw(), was);
+        println!("whole way: ok");
     }
 }
