@@ -1018,7 +1018,7 @@ impl Backend {
                 g.name = Some(n.clone()); Some(n)
             } else { None };
             // What the user changed in this chat's files. (Not with a command, which has to stand alone: the next message takes it.)
-            let mine = if text.starts_with('/') { vec![] } else { self.with_my_edits(|m| m.take(&[session_id.unwrap_or(""), &g.session_id])) };
+            let mine = if my_edits::is_command(text) { vec![] } else { self.with_my_edits(|m| m.take(&[session_id.unwrap_or(""), &g.session_id])) };
             let content = my_edits::with_note(crate::attach::content(&format!("{note}{text}"), images), &mine);
             g.note_pics(&content, images.iter().map(crate::attach::Image::small).collect());
             let sent = if aside { g.inject(content, text) } else { g.send(content).map(|_| false) };

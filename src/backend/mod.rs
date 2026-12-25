@@ -638,6 +638,7 @@ pub struct Backend {
     pub unsaved_code: Mutex<Option<Value>>,
     /// What the user changed in the chats' files, until each chat's next message takes it along. Locked after a chat, never before one.
     my_edits: Mutex<my_edits::MyEdits>,
+    my_late: Mutex<my_edits::Late>,
     /// Runs first when the app ends: the Code tab writes down what was typed last.
     pub at_quit: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Touched files per chat, refreshed by their own thread; (hash of what changed, changes).
@@ -718,6 +719,7 @@ impl Backend {
             files: Arc::new(files::Files::start(repaint.clone())),
             unsaved_code: Mutex::new((!passive).then(|| saved(files::unsaved_file())).filter(|_| !is_unread(&files::unsaved_file()))),
             my_edits: Mutex::new(my_edits::MyEdits::from_json(&saved(my_edits::my_edits_file()))),
+            my_late: Mutex::default(),
             at_quit: Mutex::new(None),
             repaint,
             last_levels: Mutex::new(HashMap::new()),
