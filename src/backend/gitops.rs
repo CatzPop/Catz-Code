@@ -376,7 +376,7 @@ impl Backend {
             std::thread::sleep(Duration::from_secs(1));
             // A git its hook ran can't clean up when it is ended. It can as well be another git's that runs now: only said.
             let lock = git::own_dir(std::path::Path::new(p)).map(|d| d.join("index.lock")).filter(|l| l.metadata().and_then(|m| m.modified()).is_ok_and(|at| at >= since));
-            if let (Some(l), Err(e)) = (lock, &mut r) { e.push_str(&format!(". It may have left {}: delete that if git complains about it", l.display())); }
+            if let (Some(l), Err(e)) = (lock, &mut r) && e.contains(git::STOPPED) { e.push_str(&format!(". It may have left {}: delete that if git complains about it", l.display())); }
         }
         self.git_refresh(p); // (first: the pane waits until it draws this list, `git_drawn`)
         PUSHES.lock().unwrap().remove(p); // (before the next action can put its own there)

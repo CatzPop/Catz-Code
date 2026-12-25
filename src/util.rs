@@ -573,12 +573,16 @@ impl Family {
         // (What is gone starts nothing more, so a look after that misses none of its children. Its handle is held: no other process gets its number.)
         let (mut last, mut held) = (vec![child.id()], vec![]);
         let mut gone = wait_at_most(child, left());
+        let mut none = false;
         loop {
             // (Windows won't say who they are: all at once, then. A hook ended like that has failed, which stops a push too.)
             let Some(all) = self.members(keep) else { return self.end(left()) };
             let others: Vec<Member> = all.into_iter().filter(|m| !m.kept).collect();
-            if others.is_empty() { return true; }
-            if left().is_zero() { return false; }
+            // (Twice: one that went during the look can have started another.)
+            if others.is_empty() { if none { return true; } none = true; std::thread::sleep(std::time::Duration::from_millis(20)); continue; }
+            none = false;
+            // (Something won't go. The rest must not go on without it.)
+            if left().is_zero() { end(&others); return false; }
             // Their children, and when there are none any more, what lost its parent before.
             let (next, rest): (Vec<Member>, Vec<Member>) = others.into_iter().partition(|m| last.contains(&m.parent));
             let next = if next.is_empty() || !gone { next.into_iter().chain(rest).collect() } else { next };
