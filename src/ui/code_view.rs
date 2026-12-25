@@ -866,7 +866,8 @@ mod tests {
         for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
         // A frame comes only when somebody asks for one, as in the app.
         let (tx, wakes) = std::sync::mpsc::channel(); let tx = Mutex::new(tx);
-        ctx.set_request_repaint_callback(move |i| { let _ = tx.lock().unwrap().send(Instant::now() + i.delay); });
+        let woke: Arc<Mutex<HashSet<String>>> = Default::default(); let by = woke.clone();
+        ctx.set_request_repaint_callback(move |i| { by.lock().unwrap().insert(std::thread::current().name().unwrap_or("").into()); let _ = tx.lock().unwrap().send(Instant::now() + i.delay); });
         let b = Backend::new({ let c = ctx.clone(); Arc::new(move || c.request_repaint()) });
         assert!(is_unread(&kept));
         let mut st = CodeUi::default(); let snap = Snapshot::default();
@@ -924,6 +925,8 @@ mod tests {
         act(&st, &k, &|t| t.type_text("at the end "));
         let sees = text(&st, &k); assert!(on_disk().unwrap().is_empty());
         b.shutdown(false); assert!(write_later_flush(crate::backend::SETTINGS_WAIT)); assert_eq!(on_disk().unwrap(), [sees]);
+        // (The tab asks for a frame each second anyway: that these threads ask, too, only their names show.)
+        for t in ["unsaved-code", "files", "code-text"] { assert!(woke.lock().unwrap().contains(t), "{t} woke nobody"); }
         println!("whole way: ok");
     }
     /// The tab itself, headless, on made-up files: typing and picking end the following, and the two buttons settle a clash.
