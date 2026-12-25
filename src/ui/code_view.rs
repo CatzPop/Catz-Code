@@ -156,11 +156,16 @@ impl Doc {
         for k in (1..=self.live.len()).rev() {
             if self.live[..k].iter().try_fold(base.clone(), |t, l| l.full(&t).filter(|_| l.done)).as_ref() == Some(&now) { return (0..self.live.len()).map(|i| if i < k { End::In } else { End::Stay }).collect(); }
         }
+        // `was` = the base with the calls before this one: it may stand on what they wrote.
+        let mut was = base;
         self.live.iter().map(|l| {
             let there = if l.whole { l.new == now } else if l.new.contains(&l.old) {
-                // (What it replaces stands there still: also a formatter may have had the rest, so any change right there counts.)
-                base.find(&l.old).is_some_and(|i| { let n = |s: &str| s.matches('\n').count(); let from = n(&base[..i]); editor::changed_at(&base, &now, from..from + n(l.old.trim_end_matches('\n')) + 1) })
+                // (What it replaces stands there still. A formatter may have had the rest: its letters count without the blanks between them, and once its
+                // result was good, any change right there. Before that it may still wait for the user's OK, and the change beside it is somebody else's.)
+                let times = |t: &str| { let bare = |s: &str| s.split_whitespace().collect::<String>(); bare(t).matches(&bare(&l.new)).count() };
+                was.find(&l.old).is_some_and(|i| { let n = |s: &str| s.matches('\n').count(); let from = n(&was[..i]); editor::changed_at(&was, &now, from..from + n(l.old.trim_end_matches('\n')) + 1) }) && (l.ok || times(&now) > times(&was))
             } else { now.contains(&l.new) && !now.contains(&l.old) };
+            if l.done { if let Some(t) = l.full(&was) { was = t; } }
             if l.done && there { End::In } else { End::Stay }
         }).collect()
     }
@@ -219,14 +224,16 @@ impl Doc {
         if ok || (typed && disk.is_none()) {
             for (l, end) in live.iter_mut().zip(&ends) { if *end != End::Stay { e.text.let_go(l.key); } else if disk.is_some() { l.other |= l.done; } }
             // (Half of Claude's code: it isn't saved by a Ctrl+S from before.)
-            if !ok { self.again = false; self.told = Some(if gone { "Claude's change didn't go through. You typed in it, so what was written of it is still in your text." } else { "The file holds something else than what Claude wrote here. You typed in it, so it is still in your text." }.into()); }
+            if !ok { self.again = false; self.told = Some(if gone { "Claude's change didn't go through. You typed in it, so what was written of it is still in your text." } else { MIXED }.into()); }
             self.live = stay(live);
             e.text.saved(now);
         } else {
             // The user's text alone, against the file's; or the file's, and the calls that go on begin once more.
             let mut left = vec![];
             for l in live.iter().rev() { if !e.take_back(l.key) { left.insert(0, l); } }
-            if typed && !left.is_empty() { let was = left.iter().filter(|l| !e.text.lost(l.key)).fold(lf(&base.raw), |t, l| l.put_in(&t, l.put).unwrap_or(t)); e.merge(&was, &base.raw); }
+            if typed && !left.is_empty() { let was = left.iter().filter(|l| !e.text.lost(l.key)).fold(lf(&base.raw), |t, l| l.put_in(&t, l.put).unwrap_or(t));
+                // (Claude's code stays in it: as above.)
+                if !e.merge(&was, &base.raw) { self.again = false; self.told = Some(MIXED.into()); } }
             for l in &live { e.text.let_go(l.key); }
             if typed { e.text.saved(base); } else {
                 e.reload(&self.path, now);
@@ -272,6 +279,7 @@ struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tre
     /// Tests: a thread for the smallest text, too.
     always: bool }
 
+const MIXED: &str = "The file holds something else than what Claude wrote here. You typed in it, so it is still in your text.";
 const GONE: &str = "This file isn't there (any more).";
 impl Desk {
     fn got(&mut self, g: Got) {
@@ -1078,6 +1086,28 @@ mod tests {
             let mut d = open("a {}\nz\ny\n"); writes(&mut d, "1", "a {}\n", "a {}\nb(){}\n", 99); if typed { put(&mut d, "y", "my "); }
             d.read("a", disk("a {}\nb() {}\nz\ny\n")); assert_eq!(state(&d), is(if typed { "a {}\nb() {}\nz\nmy y\n" } else { "a {}\nb() {}\nz\ny\n" }, typed, false));
         }
+    }
+    /// What the review of those fixes found.
+    #[test]
+    fn a_save_from_before_never_writes_what_claude_was_not_allowed_yet() {
+        let mut d = open("a\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "foo\nbar\n", 99); put(&mut d, "bar", "x"); assert!(d.save("a").is_none()); assert!(d.docs["a"].again);
+        d.docs.get_mut("a").unwrap().live[0].ok = true; d.read("a", disk("A\nfoo\nz\n")); assert_eq!(state(&d), is("A\nfoo\nxbar\nz\n", true, false)); assert!(d.docs["a"].live.is_empty() && !d.docs["a"].again && d.docs["a"].told.is_some());
+    }
+    #[test]
+    fn a_change_beside_a_call_that_waits_is_not_its_landing() {
+        for near in ["A\nfoo\nz\n", "a\nfoo\nZ\n"] {
+            let mut d = open("a\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "foo\nbar\n", 99); d.read("a", disk(near));
+            assert_eq!(state(&d), is(&near.replace("foo\n", "foo\nbar\n"), false, false)); assert_eq!(d.docs["a"].live.len(), 1); fails(&mut d); assert_eq!(state(&d), is(near, false, false));
+        }
+        // Its result was good, and a formatter left nothing of its letters: any change there is it.
+        let mut d = open("a\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "foo\n'bar'\n", 99); d.docs.get_mut("a").unwrap().live[0].ok = true; d.read("a", disk("a\nfoo\n\"bar\"\nz\n")); assert_eq!(state(&d), is("a\nfoo\n\"bar\"\nz\n", false, false)); assert!(d.docs["a"].live.is_empty());
+    }
+    #[test]
+    fn a_call_on_top_of_another_lands_with_somebody_elses_change() {
+        let start = || { let mut d = open("one\nmid\nend\n"); writes(&mut d, "1", "one\n", "two\n", 99); writes(&mut d, "2", "two\n", "two\nthree\n", 99); d };
+        let mut d = start(); d.read("a", disk("two\nthree\nmid\nEND\n")); assert_eq!(state(&d), is("two\nthree\nmid\nEND\n", false, false)); assert!(d.docs["a"].live.is_empty());
+        // Only the first one did.
+        let mut d = start(); d.read("a", disk("two\nmid\nEND\n")); assert_eq!(state(&d), is("two\nthree\nmid\nEND\n", false, false)); assert_eq!(d.docs["a"].live.len(), 1); fails(&mut d); assert_eq!(state(&d), is("two\nmid\nEND\n", false, false));
     }
     #[test]
     fn somebody_changes_the_line_claude_writes_in() {
