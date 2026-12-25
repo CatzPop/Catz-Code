@@ -810,13 +810,15 @@ pub(crate) mod tests_pipe {
     /// A command that never reads what it is given (more than the pipe holds) is stopped at its limit like any other.
     #[test]
     fn a_command_that_never_reads_its_stdin_is_stopped() {
-        // (ping itself, not through cmd: only the process started here is stopped. It ends by itself, so a write that waits for it fails the test and doesn't hang it.)
+        // (ping itself, not through cmd: only the process started here is stopped. It ends by itself after five minutes: a write that waited for it comes back then, also as "timed out", so the time counts.)
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("ping.exe");
-        c.args(["-n", "120", "127.0.0.1"]).creation_flags(CREATE_NO_WINDOW);
+        c.args(["-n", "300", "127.0.0.1"]).creation_flags(CREATE_NO_WINDOW);
         let t = Instant::now();
         let (ok, _, err) = run_timeout(c, Some("x".repeat(1 << 20)), 2).unwrap();
-        assert!(!ok && err == b"timed out" && t.elapsed() >= Duration::from_secs(2), "{ok} {:?} after {:?}", String::from_utf8_lossy(&err), t.elapsed());
+        let took = t.elapsed();
+        assert!(!ok && err == b"timed out", "{ok} {:?}", String::from_utf8_lossy(&err));
+        assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(150), "{took:?}");
     }
 
     /// Stdin arrives whole and ends, a short one and one so long that the command answers before it has read it all.
