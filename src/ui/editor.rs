@@ -106,6 +106,8 @@ impl Line {
         let n = self.step(i, at);
         if x - at as f32 > (n.1 - at) as f32 / 2.0 { n.0 } else { i }
     }
+    /// `byte` lies inside a letter of several characters: its start or its end.
+    fn whole(&self, byte: usize, end: bool) -> usize { if byte >= self.text.len() { return byte; } let a = self.before(byte + 1); if a < byte && end { next_edge(&self.text, a) } else { a } }
     /// Where the character before `byte` begins.
     fn before(&self, byte: usize) -> usize {
         if self.plain { return byte.saturating_sub(1); }
@@ -389,11 +391,16 @@ impl Text {
     /// The file holds something new: take it over where it differs, so the cursor stays with its line. One undo step, unsaved text included.
     pub fn reload(&mut self, path: &str, disk: Arc<Disk>) -> Vec<Shift> {
         let new = parse(&disk.raw);
+        let (before, mut ch) = (self.sel, vec![]);
+        // Lines were added below a last line without an end: it gets its end first, so it counts as the same line and the cursor stays on it.
+        let end = self.last();
+        let grew = end.byte > 0 && new.last().is_some_and(|l| l.text != self.lines[end.line].text);
+        if let Some(l) = new.iter().rev().find(|l| grew && l.eol != Eol::None && l.text == self.lines[end.line].text) { ch.push(self.splice(end, end, vec![(String::new(), l.eol), (String::new(), Eol::None)])); }
         // Lines as numbers, equal ones the same.
         let (mut ids, mut n) = (HashMap::new(), [vec![], vec![]]);
         for (n, lines) in n.iter_mut().zip([&self.lines, &new]) { for l in lines { let next = ids.len() as u32; n.push(*ids.entry((l.text.as_str(), l.eol)).or_insert(next)); } }
         let diff = hunks(&n[0], &n[1]);
-        let (before, mut sel, mut ch, mut shifts) = (self.sel, self.sel, vec![], vec![]);
+        let (mut sel, mut shifts) = (before, vec![]);
         // From the bottom up: the places above stay right.
         for (o, n) in diff.into_iter().rev() {
             let even = o.len() == n.len();
@@ -429,8 +436,8 @@ impl Text {
             Go::Left | Go::WordLeft if p.byte == 0 => if p.line > 0 { Pos { line: p.line - 1, byte: self.lines[p.line - 1].text.len() } } else { p },
             Go::Right | Go::WordRight if p.byte >= l.text.len() => if p.line + 1 < self.lines.len() { Pos { line: p.line + 1, byte: 0 } } else { p },
             Go::Right => Pos { line: p.line, byte: next_edge(&l.text, p.byte) },
-            Go::WordLeft => { let t = l.text[..p.byte].trim_end(); let c = word(t.chars().next_back()); Pos { line: p.line, byte: t.trim_end_matches(|x| word_class(x) == c).len() } }
-            Go::WordRight => { let t = l.text[p.byte..].trim_start(); let c = word(t.chars().next()); Pos { line: p.line, byte: l.text.len() - t.trim_start_matches(|x| word_class(x) == c).len() } }
+            Go::WordLeft => { let t = l.text[..p.byte].trim_end(); let c = word(t.chars().next_back()); Pos { line: p.line, byte: l.whole(t.trim_end_matches(|x| word_class(x) == c).len(), false) } }
+            Go::WordRight => { let t = l.text[p.byte..].trim_start(); let c = word(t.chars().next()); Pos { line: p.line, byte: l.whole(l.text.len() - t.trim_start_matches(|x| word_class(x) == c).len(), true) } }
             Go::Home => { let n = l.indent(); Pos { line: p.line, byte: if p.byte == n { 0 } else { n } } }
             Go::End => Pos { line: p.line, byte: l.text.len() },
             Go::Top => Pos::default(),
@@ -459,7 +466,8 @@ impl Text {
         let Some(c) = t[p.byte..].chars().next().or(t.chars().next_back()).map(word_class) else { return (p, p) };
         let p = p.byte;
         let (a, b) = (t[..p].trim_end_matches(|x| word_class(x) == c).len(), t.len() - t[p..].trim_start_matches(|x| word_class(x) == c).len());
-        (Pos { line, byte: a }, Pos { line, byte: b })
+        let l = &self.lines[line];
+        (Pos { line, byte: l.whole(a, false) }, Pos { line, byte: l.whole(b, true) })
     }
 
     /// The next hit after `from` (before it with `back`), round the end of the text if need be.
@@ -511,7 +519,22 @@ fn hunks(a: &[u32], b: &[u32]) -> Vec<(Range<usize>, Range<usize>)> {
         }
         let (mut keep, mut at) = (vec![], tails.last().copied());
         while let Some(i) = at { keep.push(once[i]); at = Some(prev[i]).filter(|&p| p != usize::MAX); }
-        if keep.is_empty() { out.push((x, y)); continue; }
+        if keep.is_empty() {
+            // Only lines that occur several times: the longest common run of them, if the table for it isn't too big.
+            let (n, m) = (x.len(), y.len());
+            if n * m == 0 || n * m > 1 << 20 { out.push((x, y)); continue; }
+            let mut len = vec![0u32; (n + 1) * (m + 1)];
+            let at = |i: usize, k: usize| i * (m + 1) + k;
+            for i in (0..n).rev() { for k in (0..m).rev() { len[at(i, k)] = if a[x.start + i] == b[y.start + k] { len[at(i + 1, k + 1)] + 1 } else { len[at(i + 1, k)].max(len[at(i, k + 1)]) }; } }
+            let (mut i, mut k, mut from) = (0, 0, (0, 0));
+            loop {
+                let same = i < n && k < m && a[x.start + i] == b[y.start + k];
+                if (same || (i == n && k == m)) && from != (i, k) { out.push((x.start + from.0..x.start + i, y.start + from.1..y.start + k)); }
+                if i == n && k == m { break; }
+                if same { (i, k) = (i + 1, k + 1); from = (i, k); } else if k == m || (i < n && len[at(i + 1, k)] >= len[at(i, k + 1)]) { i += 1; } else { k += 1; }
+            }
+            continue;
+        }
         let (mut i, mut k) = (x.start, y.start);
         for &(p, q) in keep.iter().rev() { todo.push((i..p, k..q)); (i, k) = (p + 1, q + 1); }
         todo.push((i..x.end, k..y.end));
@@ -558,12 +581,12 @@ impl Tok {
     }
 }
 
-/// What a line begins inside of: `host` only in HTML and Markdown, `kind` 0 = code, 1 = block comment (`n` deep), 2 = the `n`-th of `multi`, 3 = a Rust raw string with `n` #.
+/// What a line begins inside of: `host` only in HTML and Markdown, `kind` 0 = code, 1 = block comment (`n` deep), 2 = the `n`-th of `multi`, 3 = a Rust raw string with `n` #, 4 / 5 = a Lua string / comment in brackets with `n` =.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct St { host: u8, kind: u8, n: u8 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum How { C, Rust, Js, Py, Sh, Css, Json, Yaml, Toml, Html, Md }
+enum How { C, Lua, Php, Rust, Js, Py, Sh, Css, Json, Yaml, Toml, Html, Md }
 struct Rules {
     /// File endings, or whole names.
     of: &'static str, how: How,
@@ -583,8 +606,8 @@ static RULES: [Rules; 20] = [
     Rules { of: "cs", how: How::C, line: &["//"], block: CC, nest: false, quotes: "'\"", multi: &[("\"\"\"", "\"\"\"", false)], word: "abstract as async base class const delegate enum event explicit extern false fixed get implicit init interface internal is lock namespace new null operator out override params partial private protected public readonly record ref required sealed set sizeof stackalloc static struct this true typeof unchecked unsafe using virtual volatile where", flow: "await break case catch continue default do else finally for foreach goto if in return switch throw try when while yield", ty: "bool byte char decimal double dynamic float int long nint object sbyte short string uint ulong ushort var void" },
     Rules { of: "java kt kts swift dart scala groovy gradle", how: How::C, line: &["//"], block: CC, nest: false, quotes: "'\"", multi: &[("\"\"\"", "\"\"\"", true)], word: "abstract actor as class companion const data enum extends extension false final fun func get guard implements in init inner instanceof interface internal is lateinit let native new nil null object open operator override package private protected protocol public record sealed self set static struct super suspend synchronized this trait transient true typealias val var volatile where", flow: "await async break case catch continue default defer do else finally for if import repeat return switch throw throws try when while yield", ty: "boolean byte char double float int long short void" },
     Rules { of: "go", how: How::C, line: &["//"], block: CC, nest: false, quotes: "'\"", multi: &[("`", "`", false)], word: "chan const false func interface iota map nil package struct true type var", flow: "break case continue default defer else fallthrough for go goto if import range return select switch", ty: "any bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr" },
-    Rules { of: "php", how: How::C, line: &["//", "#"], block: CC, nest: false, quotes: "", multi: &[("'", "'", true), ("\"", "\"", true)], word: "abstract array as class clone const echo enum extends false final fn function global implements instanceof interface namespace new null private protected public readonly self static this trait true use var", flow: "break case catch continue default do else elseif endforeach endif finally for foreach if include include_once match require require_once return switch throw try while yield", ty: "bool float int iterable mixed object string void" },
-    Rules { of: "lua luau", how: How::C, line: &["--"], block: Some(("--[[", "]]")), nest: false, quotes: "'\"", multi: &[("[[", "]]", false), ("`", "`", true)], word: "and export false function local nil not or self true type typeof", flow: "break continue do else elseif end for goto if in repeat return then until while", ty: "any boolean never number string thread unknown" },
+    Rules { of: "php", how: How::Php, line: &["//", "#"], block: CC, nest: false, quotes: "", multi: &[("'", "'", true), ("\"", "\"", true)], word: "abstract array as class clone const echo enum extends false final fn function global implements instanceof interface namespace new null private protected public readonly self static this trait true use var", flow: "break case catch continue default do else elseif endforeach endif finally for foreach if include include_once match require require_once return switch throw try while yield", ty: "bool float int iterable mixed object string void" },
+    Rules { of: "lua luau", how: How::Lua, line: &["--"], block: None, nest: false, quotes: "'\"", multi: &[("`", "`", true)], word: "and export false function local nil not or self true type typeof", flow: "break continue do else elseif end for goto if in repeat return then until while", ty: "any boolean never number string thread unknown" },
     Rules { of: "sh bash zsh fish dockerfile makefile mk .bashrc .gitignore .gitattributes .dockerignore", how: How::Sh, line: &["#"], block: None, nest: false, quotes: "'\"", multi: &[], word: "alias cd declare echo eval exec export false function local printf read readonly set shift source test trap true unset ADD ARG CMD COPY ENTRYPOINT ENV EXPOSE FROM RUN USER VOLUME WORKDIR", flow: "break case continue do done elif else esac exit fi for if in return select then until while", ty: "" },
     Rules { of: "ps1 psm1 psd1", how: How::Sh, line: &["#"], block: Some(("<#", "#>")), nest: false, quotes: "'\"", multi: &[("@'", "'@", false), ("@\"", "\"@", false)], word: "function param filter class enum using", flow: "begin break catch continue do else elseif end exit finally for foreach if in process return switch throw trap try until while", ty: "" },
     Rules { of: "sql", how: How::C, line: &["--"], block: CC, nest: false, quotes: "", multi: &[("'", "'", false)], word: "add all alter and as asc begin between by case check column commit constraint create cross default delete desc distinct drop else end exists foreign from full group having if in index inner insert into is join key left like limit not null offset on or order outer primary references replace returning right rollback select set table then transaction trigger union unique update using values view when where with ADD ALL ALTER AND AS ASC BEGIN BETWEEN BY CASE CHECK COLUMN COMMIT CONSTRAINT CREATE CROSS DEFAULT DELETE DESC DISTINCT DROP ELSE END EXISTS FOREIGN FROM FULL GROUP HAVING IF IN INDEX INNER INSERT INTO IS JOIN KEY LEFT LIKE LIMIT NOT NULL OFFSET ON OR ORDER OUTER PRIMARY REFERENCES REPLACE RETURNING RIGHT ROLLBACK SELECT SET TABLE THEN TRANSACTION TRIGGER UNION UNIQUE UPDATE USING VALUES VIEW WHEN WHERE WITH", flow: "", ty: "bigint blob boolean date integer int numeric real text timestamp varchar BIGINT BLOB BOOLEAN DATE INTEGER INT NUMERIC REAL TEXT TIMESTAMP VARCHAR" },
@@ -620,7 +643,7 @@ fn lex(lang: &Lang, t: &str, st: St, out: &mut Toks) -> St {
     out.clear();
     if t.len() > LEX_MAX { return st; }
     match lang.r.how {
-        How::Html => html(t, st, out),
+        How::Html | How::Php => html(t, st, out),
         How::Md => markdown(t, st, out),
         _ => { let (kind, n) = code(lang, t, 0, (st.kind, st.n), out); St { host: 0, kind, n } }
     }
@@ -647,12 +670,15 @@ fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8,
         put(i, Tok::Note);
         (i, deep)
     };
+    // Lua's [==[ ... ]==].
+    let long = |i: usize, k: u8, put: &mut dyn FnMut(usize, Tok), tok: Tok| -> Option<usize> { let c = format!("]{}]", "=".repeat(k as usize)); let e = t[i..].find(&c).map(|e| i + e + c.len()); put(e.unwrap_or(n), tok); e };
     let raw_end = |k: u8| format!("\"{}", "#".repeat(k as usize));
     let mut i = 0;
     match st.0 {
         1 => { let (e, deep) = block(0, st.1, &mut put); if deep > 0 { return (1, deep); } i = e; }
         2 => if let Some(m) = r.multi.get(st.1 as usize) { let (e, done) = string(0, m.1, m.2, &mut put); if !done { return st; } i = e; },
         3 => { let (e, done) = string(0, &raw_end(st.1), false, &mut put); if !done { return st; } i = e; }
+        4 | 5 => match long(0, st.1, &mut put, if st.0 == 4 { Tok::Str } else { Tok::Note }) { Some(e) => i = e, None => return st },
         _ => {}
     }
     // A key at the line's start: YAML up to its `:`, TOML and INI up to the `=`, a TOML table whole.
@@ -672,6 +698,11 @@ fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8,
         if c == b' ' || c == b'\t' { i += 1; put(i, Tok::Text); continue; }
         let spaced = i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t';
         if let Some((open, _)) = r.block.filter(|o| at(b, i, o.0)) { let (e, deep) = block(i + open.len(), 1, &mut put); if deep > 0 { return (1, deep); } i = e; continue; }
+        if r.how == How::Lua && (c == b'[' || at(b, i, "--[")) {
+            let (note, from) = (c == b'-', i + if c == b'-' { 3 } else { 1 });
+            let k = b[from..].iter().take_while(|c| **c == b'=').count();
+            if k < 200 && b.get(from + k) == Some(&b'[') { match long(from + k + 1, k as u8, &mut put, if note { Tok::Note } else { Tok::Str }) { Some(e) => { i = e; last = b'"'; continue; } None => return (if note { 5 } else { 4 }, k as u8) } }
+        }
         if r.line.iter().any(|l| at(b, i, l)) && (spaced || !matches!(r.how, How::Sh | How::Yaml)) { put(n, Tok::Note); break; }
         if r.how == How::Rust && (c == b'r' || at(b, i, "br")) && (i == 0 || !ident(b[i - 1])) {
             let from = i + if c == b'r' { 1 } else { 2 };
@@ -733,7 +764,7 @@ fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8,
     (0, 0)
 }
 
-/// `host`: 0 text, 1 in a tag, 2 / 3 in the tag that opens a script / style, 4 / 5 in its body, 6 in a comment.
+/// `host`: 0 text, 1 in a tag, 2 / 3 in the tag that opens a script / style, 4 / 5 in its body, 6 in a comment, 7 in PHP. In a tag `n` is the quote a value is still open with (1 ", 2 ').
 fn html(t: &str, st: St, out: &mut Toks) -> St {
     let (b, n, mut st, mut i) = (t.as_bytes(), t.len(), st, 0);
     let find = |s: &str, from: usize| t[from..].find(s).map(|x| x + from);
@@ -747,10 +778,18 @@ fn html(t: &str, st: St, out: &mut Toks) -> St {
                 i = end.unwrap_or(n);
                 if end.is_some() { st = St { host: 1, ..St::default() }; i += close.len(); push(out, i - close.len() + 2, Tok::Text); push(out, i, Tok::Word); }
             }
+            7 => {
+                let end = find("?>", i);
+                if let Some(l) = lang_of("a.php") { (st.kind, st.n) = code(l, &t[i..end.unwrap_or(n)], i, (st.kind, st.n), out); }
+                i = end.map_or(n, |e| e + 2);
+                if end.is_some() { push(out, i, Tok::Word); st = St::default(); }
+            }
+            1..=3 if st.n > 0 => { let e = find(if st.n == 1 { "\"" } else { "'" }, i); i = e.map_or(n, |e| e + 1); push(out, i, Tok::Str); if e.is_some() { st.n = 0; } }
             0 => {
                 let Some(e) = find("<", i) else { push(out, n, Tok::Text); break };
                 push(out, e, Tok::Text); i = e;
                 if at(b, e, "<!--") { st.host = 6; continue; }
+                if let Some(o) = ["<?php", "<?="].iter().find(|o| at(b, e, o)) { i = e + o.len(); push(out, i, Tok::Word); st = St { host: 7, ..St::default() }; continue; }
                 let from = e + 1 + usize::from(at(b, e + 1, "/"));
                 let name = b[from.min(n)..].iter().take_while(|c| c.is_ascii_alphanumeric() || b"-:!_.".contains(c)).count();
                 push(out, from, Tok::Text); i = from;
@@ -760,7 +799,7 @@ fn html(t: &str, st: St, out: &mut Toks) -> St {
             }
             _ => match b[i] {
                 b'>' => { let own = i > 0 && b[i - 1] == b'/'; i += 1; push(out, i, Tok::Text); st = St { host: if own || st.host == 1 { 0 } else { st.host + 2 }, ..St::default() }; }
-                q @ (b'"' | b'\'') => { i = find(if q == b'"' { "\"" } else { "'" }, i + 1).map_or(n, |e| e + 1); push(out, i, Tok::Str); }
+                q @ (b'"' | b'\'') => { i += 1; push(out, i, Tok::Str); st.n = if q == b'"' { 1 } else { 2 }; }
                 c if ident(c) || c == b'-' || c == b'@' || c == b':' => { while i < n && (ident(b[i]) || b"-:@.".contains(&b[i])) { i += 1; } push(out, i, Tok::Name); }
                 _ => { i += 1; push(out, i, Tok::Text); }
             }
@@ -769,11 +808,14 @@ fn html(t: &str, st: St, out: &mut Toks) -> St {
     st
 }
 
-/// `kind` 2 = inside a ``` block.
+/// `kind` 2 = inside a block between fences; `n` is how long the fence is, + 128 for one of `~`.
 fn markdown(t: &str, st: St, out: &mut Toks) -> St {
     let (n, s) = (t.len(), t.trim_start());
-    let fence = s.starts_with("```") || s.starts_with("~~~");
-    if fence || st.kind == 2 { push(out, n, Tok::Str); return St { kind: if fence && st.kind == 2 { 0 } else { 2 }, ..st }; }
+    let c = if s.starts_with('~') { '~' } else { '`' };
+    let rest = s.trim_start_matches(c);
+    let (long, tilde) = ((s.len() - rest.len()).min(127) as u8, if c == '~' { 128 } else { 0 });
+    if st.kind == 2 { push(out, n, Tok::Str); return if rest.trim().is_empty() && st.n & 128 == tilde && long >= st.n & 127 { St::default() } else { st }; }
+    if long >= 3 && (c == '~' || !rest.contains('`')) { push(out, n, Tok::Str); return St { host: 0, kind: 2, n: long | tilde }; }
     if s.starts_with('#') { push(out, n, Tok::Word); return st; }
     if s.starts_with('>') { push(out, n, Tok::Note); return st; }
     let mut i = 0;
@@ -932,5 +974,30 @@ mod tests {
         has("a.toml", "[dep]\nname = \"x\" # c", &[("[dep]", Type), ("name", Name), ("\"x\"", Str), ("# c", Note)]);
         has("a.md", "# T\n```\nx\n```\na `b`", &[("# T", Word), ("x", Str), ("`b`", Str)]);
         assert!(lang_of("notes.txt").is_none());
+    }
+    /// What the review of 4f14ad2 found.
+    #[test]
+    fn colours_over_lines() {
+        use Tok::*;
+        let last = |path: &str, lines: &str, want: (&str, Tok)| { let v = toks(path, lines); assert!(v.iter().any(|x| x.0 == want.0 && x.1 == want.1), "{want:?} not in {v:?}"); };
+        last("a.html", "<div class=\"a\n  b\">\n<script>\nlet x = 1", ("let", Word));
+        last("a.php", "<p>Don't panic</p>\n<?php echo $x; ?>\n<b>it's</b><?= $y", ("echo", Word)); last("a.php", "<p>Don't</p>\n<?php\n$x = 'a';", ("'a'", Str));
+        last("a.md", "````\n```\n````\n# T", ("# T", Word)); last("a.md", "```cargo test```\n# T", ("# T", Word)); last("a.md", "~~~\n```\n~~~\n# T", ("# T", Word));
+        last("a.luau", "--[=[\nthe player's data\n]=] local x", ("the player's data", Note)); last("a.luau", "--[=[\nx\n]=] local x", ("local", Word)); last("a.lua", "x = [==[\n]] a\n]==] y", ("]] a", Str)); last("a.lua", "--[[ a\nb ]] end", ("end", Flow));
+    }
+    #[test]
+    fn the_cursor_stays_when_the_disk_changes_round_it() {
+        let mut t = text("a\nb"); put(&mut t, 1, 1);
+        t.reload("a.rs", disk("a\nb\nc")); assert_eq!((t.sel, t.raw().as_str()), (Sel::at(p(1, 1)), "a\nb\nc")); t.undo(); assert_eq!(t.raw(), "a\nb");
+        let mut t = text("A\n}\n}\n\n\nB\n"); put(&mut t, 2, 1);
+        let s = t.reload("a.rs", disk("A1\nA2\n}\n}\n\n\nB1\n")); assert_eq!(t.sel.head, p(3, 1)); assert_eq!(s, [Shift { at: 0, old: 1, new: 2 }]);
+    }
+    #[test]
+    fn word_steps_never_cut_an_emoji() {
+        for e in ["👍🏽", "❤\u{fe0f}", "👨\u{200d}👩"] {
+            let mut t = text(&format!("ok {e}")); t.go(Go::End, false);
+            assert_eq!(t.word_at(p(0, 3)), (p(0, 3), t.last()), "{e}"); t.backspace(true); assert_eq!(t.raw(), "ok ", "{e}");
+            let mut t = text(&format!("{e} ok")); t.delete(true); assert_eq!(t.raw(), " ok", "{e}");
+        }
     }
 }
