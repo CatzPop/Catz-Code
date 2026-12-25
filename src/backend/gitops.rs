@@ -375,15 +375,34 @@ impl Backend {
             // (Else "Push" is back where "Stop" was, under a double click.)
             std::thread::sleep(Duration::from_secs(1));
             // A git its hook ran can't clean up when it is ended. It can as well be another git's that runs now: only said.
-            let lock = git::own_dir(std::path::Path::new(p)).map(|d| d.join("index.lock")).filter(|l| l.metadata().and_then(|m| m.modified()).is_ok_and(|at| at >= since));
-            if let (Some(l), Err(e)) = (lock, &mut r) && e.contains(git::STOPPED) { e.push_str(&format!(". It may have left {}: delete that if git complains about it", l.display())); }
+            if let Err(e) = &mut r && e.contains(git::STOPPED) && let Some(l) = locks_left(std::path::Path::new(p), since) { e.push_str(&format!(". It may have left {l}: delete that if git complains about it")); }
         }
         self.git_refresh(p); // (first: the pane waits until it draws this list, `git_drawn`)
         PUSHES.lock().unwrap().remove(p); // (before the next action can put its own there)
         self.git_busy.lock().unwrap().remove(p);
         self.wake();
-        match r { Ok(t) => self.toast(clip(&t, 200), false), Err(e) => self.toast(clip(&format!("git: {e}"), 300), !e.contains(git::STOPPED)) }
+        match r { Ok(t) => self.toast(clip(&t, 200), false), Err(e) => self.toast(clip(&format!("git: {e}"), if e.contains(git::STOPPED) { 500 } else { 300 }), !e.contains(git::STOPPED)) } // (more: the locks come last)
     }
+}
+/// The locks in the git folder of the repo `p` is in that were written since then, as "a.lock, b.lock in <folder>". None = there are none.
+/// On the index and the settings, and on a branch, which can be in a folder of its own (`refs/heads/x/y.lock`). A worktree has its own index and HEAD.
+fn locks_left(p: &std::path::Path, since: std::time::SystemTime) -> Option<String> {
+    fn look(dir: &std::path::Path, deep: bool, since: std::time::SystemTime, out: &mut Vec<PathBuf>) {
+        for f in fs::read_dir(dir).into_iter().flatten().flatten() {
+            // (A link counts as neither: nothing outside is looked at.)
+            let (at, Ok(kind)) = (f.path(), f.file_type()) else { continue };
+            if kind.is_dir() { if deep { look(&at, true, since, out); } }
+            else if kind.is_file() && at.extension().is_some_and(|x| x == "lock") && f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t >= since) { out.push(at); }
+        }
+    }
+    let all = crate::trust::common(p)?;
+    let own = git::own_dir(crate::trust::repo_of(p)?).and_then(|d| fs::canonicalize(d).ok()).filter(|d| *d != all);
+    let mut v = vec![];
+    for d in own.iter().chain([&all]) { look(d, false, since, &mut v); for refs in ["refs", "reftable"] { look(&d.join(refs), true, since, &mut v); } }
+    let names: Vec<String> = v.iter().map(|l| l.strip_prefix(&all).unwrap_or(l).to_string_lossy().replace('\\', "/")).collect();
+    // (A toast is short.)
+    let more = if names.len() > 2 { format!(" and {} more", names.len() - 2) } else { String::new() };
+    (!names.is_empty()).then(|| format!("{}{more} in {}", names[..names.len().min(2)].join(", "), crate::trust::plain(&all).display()))
 }
 fn push_at(project: &str) -> StopAt { PUSHES.lock().unwrap().get(project).map_or(StopAt::Before, |s| s.at()) }
 
@@ -463,6 +482,32 @@ pub(super) fn uncommitted(sessions: &[SessionView], projects: &[Project], change
 mod tests {
     use super::*;
     use crate::git::tests::{in_the_hook, never_went_out, slow_push_repo};
+
+    /// What a stopped push names: only new locks, also those on a branch, and in a worktree its own and the repo's.
+    #[test]
+    fn locks_that_were_left_are_named() {
+        let base = std::env::temp_dir().join(format!("catz-locks-{}", crate::util::new_uuid()));
+        let (dir, wt) = (base.join("main"), base.join("side"));
+        let g = dir.join(".git");
+        for d in ["refs/heads/feat", "refs/remotes/origin", "worktrees/side", "objects/x"] { fs::create_dir_all(g.join(d)).unwrap(); }
+        fs::create_dir_all(dir.join("sub")).unwrap(); fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", g.join("worktrees/side").to_string_lossy().replace('\\', "/"))).unwrap();
+        fs::write(g.join("worktrees/side/commondir"), "../..\n").unwrap();
+        let put = |f: &str, age: u64| { let f = fs::File::create(g.join(f)).unwrap(); f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap(); };
+        let since = std::time::SystemTime::now() - Duration::from_secs(60);
+        let at = crate::trust::plain(&fs::canonicalize(&g).unwrap()).display().to_string();
+        let left = |p: &std::path::Path| locks_left(p, since).map(|l| l.strip_suffix(&format!(" in {at}")).unwrap_or_else(|| panic!("{l}")).to_string());
+        for f in ["index.lock", "refs/heads/old.lock"] { put(f, 600); }
+        for f in ["refs/heads/main", "objects/x/y.lock"] { put(f, 0); }
+        assert_eq!(left(&dir), None);
+        put("refs/heads/feat/one.lock", 0);
+        assert_eq!((left(&dir), left(&dir.join("sub")), left(&wt)), (Some("refs/heads/feat/one.lock".into()), Some("refs/heads/feat/one.lock".into()), Some("refs/heads/feat/one.lock".into())));
+        put("worktrees/side/index.lock", 0);
+        assert_eq!((left(&dir).unwrap(), left(&wt).unwrap()), ("refs/heads/feat/one.lock".into(), "worktrees/side/index.lock, refs/heads/feat/one.lock".into()));
+        for f in ["packed-refs.lock", "refs/remotes/origin/main.lock"] { put(f, 0); }
+        assert!(left(&dir).unwrap().ends_with(" and 1 more"));
+        let _ = fs::remove_dir_all(&base);
+    }
 
     /// The Git pane's Stop, while the push hangs in its hook: the pane is free again, and nothing went out. The same for a push after a commit,
     /// whose own part can't be stopped. In a process of its own, with an empty home: the backend reads and writes the user's folders.

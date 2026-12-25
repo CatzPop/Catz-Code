@@ -559,15 +559,15 @@ impl Family {
         }
     }
     /// `end`, but from `child` down, each only when what started it is gone: no program gets to see that one it waits for was cut off. (`end` alone goes
-    /// in no order one can count on.) The program `keep` and what it started live on. Whether all others are gone.
-    pub fn end_from_the_top(&self, child: &mut std::process::Child, most: std::time::Duration, keep: Option<&Path>) -> bool {
+    /// in no order one can count on.) A browser as `keep` says and what it started live on. Whether all others are gone.
+    pub fn end_from_the_top(&self, child: &mut std::process::Child, most: std::time::Duration, keep: Option<&Browser>) -> bool {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
         let until = std::time::Instant::now() + most;
         let left = || until.saturating_duration_since(std::time::Instant::now());
         let end = |v: &[Member]| {
-            for m in v { unsafe { TerminateProcess(m.handle.as_raw_handle(), 1); } }
-            v.iter().all(|m| unsafe { WaitForSingleObject(m.handle.as_raw_handle(), left().as_millis() as u32) } == 0)
+            for h in v.iter().filter_map(|m| m.handle.as_ref()) { unsafe { TerminateProcess(h.as_raw_handle(), 1); } }
+            v.iter().filter_map(|m| m.handle.as_ref()).all(|h| unsafe { WaitForSingleObject(h.as_raw_handle(), left().as_millis() as u32) } == 0)
         };
         let _ = child.kill();
         // (What is gone starts nothing more, so a look after that misses none of its children. Its handle is held: no other process gets its number.)
@@ -575,27 +575,50 @@ impl Family {
         let mut gone = wait_at_most(child, left());
         let mut none = false;
         loop {
-            // (Windows won't say who they are: all at once, then. A hook ended like that has failed, which stops a push too.)
+            // (Windows won't even list them, ten times in a row: all at once, then, the browser too. Left like that on purpose: a PC that is this far gone
+            // gives nothing to go by, and the push has to end. A hook ended like that has failed, which stops a push too.)
             let Some(all) = self.members(keep) else { return self.end(left()) };
-            let others: Vec<Member> = all.into_iter().filter(|m| !m.kept).collect();
+            let (spared, young) = (all.iter().any(|m| m.kept), all.iter().any(|m| m.young));
+            let (others, barred): (Vec<Member>, Vec<Member>) = all.into_iter().filter(|m| !m.kept).partition(|m| m.can_end);
+            // Only what can't be ended by itself is left, or a browser that may still show itself.
+            if others.is_empty() && (young || !barred.is_empty()) {
+                // (The job can end those: that takes all in it, so not with a browser among them.)
+                if !spared { return self.end(left()); }
+                if left().is_zero() { return barred.is_empty(); }
+                none = false;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
             // (Twice: one that went during the look can have started another.)
             if others.is_empty() { if none { return true; } none = true; std::thread::sleep(std::time::Duration::from_millis(20)); continue; }
             none = false;
             // (Something won't go. The rest must not go on without it.)
-            if left().is_zero() { end(&others); return false; }
-            // Their children, and when there are none any more, what lost its parent before.
+            if left().is_zero() { if !spared { return self.end(left()); } end(&others); return false; }
+            // Their children, and when there are none any more, what lost its parent before (or has one that can't be ended), from its own top down.
+            let ids: Vec<u32> = others.iter().map(|m| m.pid).collect();
             let (next, rest): (Vec<Member>, Vec<Member>) = others.into_iter().partition(|m| last.contains(&m.parent));
-            let next = if next.is_empty() || !gone { next.into_iter().chain(rest).collect() } else { next };
+            let next: Vec<Member> = if !gone { next.into_iter().chain(rest).collect() } else if next.is_empty() {
+                let (tops, below): (Vec<Member>, Vec<Member>) = rest.into_iter().partition(|m| !ids.contains(&m.parent));
+                if tops.is_empty() { below } else { tops }
+            } else { next };
             gone = end(&next);
             last = next.iter().map(|m| m.pid).collect();
             held.extend(next);
         }
     }
-    /// All that run in it now. None = Windows doesn't say, also not when asked again.
-    fn members(&self, keep: Option<&Path>) -> Option<Vec<Member>> {
-        (0..10).find_map(|i| { if i > 0 { std::thread::sleep(std::time::Duration::from_millis(50)); } self.members_now(keep) })
+    /// All that run in it now. None = Windows doesn't say, also not when asked again. (One it won't open is asked for again too: it can be on its way out.)
+    fn members(&self, keep: Option<&Browser>) -> Option<Vec<Member>> {
+        let mut got = None;
+        for i in 0..10 {
+            if i > 0 { std::thread::sleep(std::time::Duration::from_millis(50)); }
+            let Some(v) = self.members_now(keep) else { continue };
+            let whole = v.iter().all(|m| m.can_end || m.kept);
+            got = Some(v);
+            if whole { break; }
+        }
+        got
     }
-    fn members_now(&self, keep: Option<&Path>) -> Option<Vec<Member>> {
+    fn members_now(&self, keep: Option<&Browser>) -> Option<Vec<Member>> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::{Foundation::{GetLastError, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, INVALID_HANDLE_VALUE}, System::{JobObjects::*, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE}}};
         const TH32CS_SNAPPROCESS: u32 = 2;
@@ -619,26 +642,93 @@ impl Family {
             let mut out = vec![];
             for &pid in &list[1..][..n.min(list.len() - 1)] {
                 let pid = pid as u32;
-                let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                if h.is_null() { if GetLastError() == ERROR_INVALID_PARAMETER { continue; } return None; } // (that one is gone)
-                let (handle, mut ours) = (OwnedHandle::from_raw_handle(h), 0);
-                // (Its number can be a stranger's by now.)
-                if IsProcessInJob(handle.as_raw_handle(), self.0, &mut ours) == 0 { return None; }
-                if ours == 0 { continue; }
-                let kept = keep.is_some_and(|k| image_of(&handle).is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&k.to_string_lossy())));
-                out.push(Member { pid, parent: parents.get(&pid).copied().unwrap_or(0), handle, kept });
+                let mut h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                let can_end = !h.is_null();
+                if !can_end {
+                    if GetLastError() == ERROR_INVALID_PARAMETER { continue; } // (that one is gone)
+                    h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid); // (at least what it is)
+                }
+                let handle = (!h.is_null()).then(|| OwnedHandle::from_raw_handle(h));
+                if let Some(h) = &handle {
+                    // (Its number can be a stranger's by now.)
+                    let mut ours = 0;
+                    if IsProcessInJob(h.as_raw_handle(), self.0, &mut ours) == 0 { return None; }
+                    if ours == 0 { continue; }
+                }
+                let web = keep.is_some_and(|k| handle.as_ref().and_then(image_of).is_some_and(|p| k.is(&p)));
+                out.push(Member { pid, parent: parents.get(&pid).copied().unwrap_or(0), born: handle.as_ref().and_then(born), handle, can_end, web, kept: false, young: false });
             }
-            loop {
-                let kept: Vec<u32> = out.iter().filter(|m| m.kept).map(|m| m.pid).collect();
-                let mut new = false;
-                for m in out.iter_mut().filter(|m| !m.kept && kept.contains(&m.parent)) { m.kept = true; new = true; }
-                if !new { return Some(out); }
-            }
+            real_parents(&mut out);
+            if let Some(k) = keep && out.iter().any(|m| m.web) { k.spare(&mut out); }
+            Some(out)
         }
     }
 }
-/// One process of a `Family`. `kept` = it isn't to be ended.
-struct Member { pid: u32, parent: u32, handle: std::os::windows::io::OwnedHandle, kept: bool }
+/// One process of a `Family`. `born` = when it started (FILETIME ticks), `can_end` = Windows lets us, `web` = it runs the user's browser, `kept` = it isn't
+/// to be ended, `young` = only because it started just now.
+struct Member { pid: u32, parent: u32, born: Option<u64>, handle: Option<std::os::windows::io::OwnedHandle>, can_end: bool, web: bool, kept: bool, young: bool }
+/// Windows names a parent by a number, and gives that to another process once the parent is gone: one that started after its "child" isn't its parent.
+fn real_parents(all: &mut [Member]) {
+    let born: std::collections::HashMap<u32, u64> = all.iter().filter_map(|m| Some((m.pid, m.born?))).collect();
+    for m in all { if born.get(&m.parent).zip(m.born).is_some_and(|(p, own)| *p > own) { m.parent = 0; } }
+}
+/// Which browser `Family::end_from_the_top` leaves open: the user's, that a sign-in opened. By now it can have tabs of the user's.
+/// A hook can start the same program, to run tests in. Nobody sees that one, so it is told by its windows: headless Chrome and Firefox have none that is
+/// visible (looked at on 2026-12-25), one with a minimized window or on another desktop has. A hook's browser that does show a window stays, on purpose:
+/// it can't be told from the user's, who can close it.
+pub struct Browser<'a> {
+    /// What Windows opens a link with.
+    pub exe: PathBuf,
+    /// The processes that have a visible window. None = Windows doesn't say: then all count as seen.
+    pub shown: &'a dyn Fn() -> Option<std::collections::HashSet<u32>>,
+    /// One that started less than this ago may still be about to open its window.
+    pub grace: std::time::Duration,
+}
+impl Browser<'_> {
+    /// Is `image` this browser? Also one in a folder beside it that is named after a version: `exe` can be a launcher that is gone by now (`Opera\launcher.exe`
+    /// starts `Opera\58.0.3135.65\opera.exe`). Not all that lies beside it: that can be System32.
+    fn is(&self, image: &Path) -> bool {
+        let low = |p: &Path| p.to_string_lossy().to_lowercase();
+        let version = |n: &str| n.contains('.') && n.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        let in_version = || { let d = image.parent()?; Some(version(d.file_name()?.to_str()?) && low(d.parent()?) == low(self.exe.parent()?)) };
+        low(image) == low(&self.exe) || in_version() == Some(true)
+    }
+    /// Mark what is `kept`: each browser with all it started, by the windows of all of them. (Firefox starts itself anew: the window is its child's.)
+    fn spare(&self, all: &mut [Member]) {
+        const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64) + UNIX_EPOCH_TICKS;
+        let shown = (self.shown)();
+        let at: std::collections::HashMap<u32, usize> = all.iter().enumerate().map(|(i, m)| (m.pid, i)).collect();
+        // The topmost browser each one comes from.
+        let top: Vec<Option<usize>> = (0..all.len()).map(|i| {
+            let (mut i, mut top) = (i, None);
+            for _ in 0..all.len() { if all[i].web { top = Some(i); } match at.get(&all[i].parent) { Some(&p) => i = p, None => break } }
+            top
+        }).collect();
+        let seen: Vec<usize> = (0..all.len()).filter(|&i| shown.as_ref().is_none_or(|s| s.contains(&all[i].pid))).filter_map(|i| top[i]).collect();
+        let young: Vec<bool> = all.iter().map(|m| m.born.is_none_or(|b| now.saturating_sub(b) < (self.grace.as_nanos() / 100) as u64)).collect();
+        for (m, top) in all.iter_mut().zip(top) { if let Some(t) = top { let seen = seen.contains(&t); m.kept = seen || young[t]; m.young = !seen && young[t]; } }
+    }
+}
+/// The processes that have a visible window (a minimized one counts). None = Windows doesn't say.
+fn shown() -> Option<std::collections::HashSet<u32>> {
+    use windows_sys::Win32::{Foundation::{HWND, LPARAM}, UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible}};
+    type Pids = std::collections::HashSet<u32>;
+    unsafe extern "system" fn each(w: HWND, to: LPARAM) -> i32 {
+        unsafe { if IsWindowVisible(w) != 0 { let mut pid = 0; GetWindowThreadProcessId(w, &mut pid); (*(to as *mut Pids)).insert(pid); } }
+        1
+    }
+    let mut v = Pids::new();
+    (unsafe { EnumWindows(Some(each), &mut v as *mut Pids as LPARAM) } != 0).then_some(v)
+}
+/// When a process started (FILETIME ticks).
+fn born(h: &std::os::windows::io::OwnedHandle) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    let mut t = [windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [c, e, k, u] = &mut t;
+    let ok = unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(h.as_raw_handle(), c, e, k, u) } != 0;
+    ok.then(|| ((t[0].dwHighDateTime as u64) << 32) | t[0].dwLowDateTime as u64)
+}
 /// The program a process runs.
 fn image_of(h: &std::os::windows::io::OwnedHandle) -> Option<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
@@ -683,6 +773,8 @@ pub fn wait_at_most(child: &mut std::process::Child, most: std::time::Duration) 
 }
 /// How long a killed process gets to be gone before nobody waits for it any more.
 pub const GONE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a browser gets to open its window (`Browser::grace`). Shorter than `GONE_WAIT`: a stop waits for that.
+const BROWSER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The reading end of a child's stdout or stderr.
 pub trait OutPipe: Read + std::os::windows::io::AsRawHandle {}
@@ -805,7 +897,8 @@ pub fn run_stoppable(mut cmd: std::process::Command, stop: &Stop) -> Option<(boo
     let family = Family::of(&child);
     if family.is_some() { *stop.0.lock().unwrap() = StopAt::Runs(std::time::Instant::now()); }
     crate::chathost::resume_process(&child);
-    let r = answer(child, || stop.at() == StopAt::Asked, |c| if family.as_ref().is_some_and(|f| f.end_from_the_top(c, GONE_WAIT, browser().as_deref())) { STOPPED } else { NOT_STOPPED });
+    let web = || browser().map(|exe| Browser { exe, shown: &shown, grace: BROWSER_WAIT });
+    let r = answer(child, || stop.at() == StopAt::Asked, |c| if family.as_ref().is_some_and(|f| f.end_from_the_top(c, GONE_WAIT, web().as_ref())) { STOPPED } else { NOT_STOPPED });
     let mut at = stop.0.lock().unwrap();
     if matches!(*at, StopAt::Runs(_)) { *at = StopAt::Over; }
     r
@@ -999,25 +1092,137 @@ pub(crate) mod tests_pipe {
         assert!(all.end(Duration::from_secs(120)), "its ping, which would keep the output of `cargo test | ...` open for ten minutes");
     }
 
-    /// Stopped from the top: also what lost its parent goes, but not the browser a sign-in opened, nor what that one started.
+    /// A folder of its own with copies of `cmd` at these places, that stand in for programs which start others.
+    fn stand_ins(tag: &str, at: &[&str]) -> (PathBuf, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("catz-{tag}-{}", new_uuid()));
+        let all: Vec<PathBuf> = at.iter().map(|p| dir.join(p)).collect();
+        for p in &all { fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::copy(std::env::var("ComSpec").unwrap(), p).unwrap(); }
+        (dir, all)
+    }
+    const PING: &str = "ping -n 600 127.0.0.1 > nul";
+    fn runs(m: &Member, exe: &str) -> bool { m.handle.as_ref().and_then(image_of).is_some_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(exe))) }
+    /// Wait until `n` of them run `exe`.
+    fn until_run(all: &Family, exe: &str, n: usize) {
+        let t = Instant::now();
+        while all.members(None).unwrap().iter().filter(|m| runs(m, exe)).count() != n { assert!(t.elapsed() < Duration::from_secs(120), "{exe}"); std::thread::sleep(Duration::from_millis(50)); }
+    }
+
+    /// Stopped from the top: also what lost its parent goes, but not the browser a sign-in opened, nor what that one started. The same browser without
+    /// a window goes: a hook runs its tests in it.
     #[test]
     fn a_stopped_command_leaves_the_browser_open() {
         assert!(browser().is_none_or(|b| b.is_absolute()), "{:?}", browser());
-        let dir = std::env::temp_dir().join(format!("catz-browser-{}", new_uuid()));
-        fs::create_dir_all(&dir).unwrap();
-        // (`cmd` stands in for the browser: it starts a program of its own.)
-        let web = dir.join("browser.exe");
-        fs::copy(std::env::var("ComSpec").unwrap(), &web).unwrap();
-        let mut c = cmd(&format!("start /b {} /c ping -n 600 127.0.0.1 > nul& cmd /c start /b ping -n 600 127.0.0.1 > nul& ping -n 600 127.0.0.1 > nul", web.display())).spawn().unwrap();
+        let (dir, web) = stand_ins("browser", &["browser.exe"]);
+        let mut c = cmd(&format!("start /b {0} /c {PING}& start /b {0} /c {PING}& cmd /c start /b {PING}& {PING}", web[0].display())).spawn().unwrap();
         let all = Family::of(&c).unwrap();
-        let t = Instant::now();
-        // (That is: itself, the browser and its ping, the one without a parent, the last one. Consoles of their own come on top.)
-        let pings = |kept: bool| all.members(Some(&web)).unwrap().iter().filter(|m| m.kept == kept && image_of(&m.handle).is_some_and(|p| p.ends_with("PING.EXE") || p.ends_with("ping.exe"))).count();
-        while (pings(true), pings(false)) != (1, 2) { assert!(t.elapsed() < Duration::from_secs(120)); std::thread::sleep(Duration::from_millis(50)); }
-        assert!(all.end_from_the_top(&mut c, Duration::from_secs(120), Some(&web)));
-        assert_eq!((pings(true), pings(false), all.members(Some(&web)).unwrap().iter().all(|m| m.kept)), (1, 0, true));
+        until_run(&all, "ping.exe", 4);
+        let seen = all.members(None).unwrap().iter().find(|m| runs(m, "browser.exe")).unwrap().pid;
+        let keep = Browser { exe: web[0].clone(), shown: &|| Some([seen].into()), grace: Duration::ZERO };
+        assert!(all.end_from_the_top(&mut c, Duration::from_secs(120), Some(&keep)));
+        let left = all.members(Some(&keep)).unwrap();
+        let of = |exe: &str| left.iter().filter(|m| runs(m, exe)).map(|m| (m.pid == seen, m.parent == seen)).collect::<Vec<_>>();
+        assert_eq!((of("browser.exe"), of("ping.exe"), left.iter().all(|m| m.kept)), (vec![(true, false)], vec![(false, true)], true));
         assert!(all.end(Duration::from_secs(120)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The browser is one that a launcher started which is gone by now. And one that has only just started gets a moment to show its window.
+    #[test]
+    fn a_stopped_command_leaves_a_launched_browser_open() {
+        for shows in [true, false] {
+            let (dir, web) = stand_ins("launched", &["launcher.exe", "58.0.3135.65/opera.exe"]);
+            let mut c = cmd(&format!("{} /c start /b {} /c {PING}& {PING}", web[0].display(), web[1].display())).spawn().unwrap();
+            let all = Family::of(&c).unwrap();
+            until_run(&all, "ping.exe", 2); until_run(&all, "launcher.exe", 0);
+            let web_pid = all.members(None).unwrap().iter().find(|m| runs(m, "opera.exe")).unwrap().pid;
+            let looks = std::cell::Cell::new(0);
+            // (Its window comes late, or never.)
+            let shown = || { looks.set(looks.get() + 1); Some(if shows && looks.get() > 5 { [web_pid].into() } else { Default::default() }) };
+            let keep = Browser { exe: web[0].clone(), shown: &shown, grace: Duration::from_secs(if shows { 100 } else { 3 }) };
+            assert!(all.end_from_the_top(&mut c, Duration::from_secs(120), Some(&keep)));
+            assert!(looks.get() > 5 || !shows);
+            let left = all.members(None).unwrap();
+            assert_eq!((left.iter().filter(|m| runs(m, "opera.exe")).count(), left.iter().filter(|m| runs(m, "ping.exe")).count()), if shows { (1, 1) } else { (0, 0) });
+            assert!(all.end(Duration::from_secs(120)));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// One that Windows won't open: the others end as ever, and the browser stays, also when that one won't go (then the stop says so). Without a browser
+    /// the job ends it.
+    #[test]
+    fn a_process_that_cant_be_opened_does_not_take_the_browser_along() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{Security::*, System::Threading::OpenProcess};
+        const WRITE_DAC: u32 = 0x40000;
+        // Nobody may do anything with it from here on.
+        let bar = |pid: u32| unsafe {
+            let h = OwnedHandle::from_raw_handle(OpenProcess(WRITE_DAC, 0, pid));
+            let (mut acl, mut sd): (ACL, SECURITY_DESCRIPTOR) = (std::mem::zeroed(), std::mem::zeroed());
+            let p = &mut sd as *mut _ as PSECURITY_DESCRIPTOR;
+            assert!(InitializeAcl(&mut acl, std::mem::size_of::<ACL>() as u32, 2) != 0 && InitializeSecurityDescriptor(p, 1) != 0 && SetSecurityDescriptorDacl(p, 1, &acl, 0) != 0);
+            assert!(SetKernelObjectSecurity(h.as_raw_handle(), DACL_SECURITY_INFORMATION, p) != 0);
+        };
+        for (web_there, barred, goes) in [(true, "barred.exe", true), (true, "ping.exe", false), (false, "ping.exe", true)] {
+            let (dir, web) = stand_ins("barred", &["browser.exe", "barred.exe"]);
+            let first = if web_there { format!("start /b {} /c {PING}& ", web[0].display()) } else { String::new() };
+            let mut c = cmd(&format!("{first}start /b {} /c {PING}& {PING}", web[1].display())).spawn().unwrap();
+            let all = Family::of(&c).unwrap();
+            until_run(&all, "ping.exe", 2 + web_there as usize);
+            let now = all.members(None).unwrap();
+            let shell = now.iter().find(|m| runs(m, "barred.exe")).unwrap().pid;
+            let pid = if barred == "ping.exe" { now.iter().find(|m| runs(m, barred) && m.parent == shell).unwrap().pid } else { shell };
+            drop(now);
+            bar(pid);
+            assert!(all.members(None).unwrap().iter().any(|m| m.pid == pid && !m.can_end), "it can still be opened");
+            let keep = Browser { exe: web[0].clone(), shown: &|| None, grace: Duration::ZERO };
+            // (`cmd` ends by itself when its ping is gone. A ping goes on.)
+            assert_eq!(all.end_from_the_top(&mut c, Duration::from_secs(if goes { 120 } else { 5 }), Some(&keep)), goes);
+            let left = all.members(None).unwrap();
+            assert_eq!(left.iter().any(|m| m.pid == pid && !m.can_end), !goes);
+            assert_eq!((left.iter().filter(|m| runs(m, "browser.exe")).count(), left.iter().filter(|m| runs(m, "ping.exe")).count()), if web_there { (1, 1) } else { (0, 0) });
+            assert!(all.end(Duration::from_secs(120)));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// What is spared, told from numbers, times and windows alone.
+    #[test]
+    fn a_browser_is_told_by_its_windows_and_its_real_children() {
+        let m = |pid, parent, born, web| Member { pid, parent, born: Some(born), handle: None, can_end: true, web, kept: false, young: false };
+        let spared = |mut all: Vec<Member>, seen: Option<Vec<u32>>, grace: u64| {
+            real_parents(&mut all);
+            Browser { exe: "C:/b.exe".into(), shown: &|| seen.clone().map(|s| s.into_iter().collect()), grace: Duration::from_secs(grace) }.spare(&mut all);
+            all.iter().filter(|m| m.kept).map(|m| (m.pid, m.young)).collect::<Vec<_>>()
+        };
+        // 1 = git, 2 = a browser, 3 = what it started (the window is that one's), 4 = older than 2, so the child of an earlier 2, 5 = its child.
+        let all = || vec![m(1, 0, 10, false), m(2, 1, 50, true), m(3, 2, 60, true), m(4, 2, 40, false), m(5, 4, 70, false)];
+        assert_eq!(spared(all(), Some(vec![3]), 0), [(2, false), (3, false)]);
+        assert_eq!(spared(all(), Some(vec![1, 4, 5, 99]), 0), []);
+        assert_eq!(spared(all(), None, 0), [(2, false), (3, false)], "Windows doesn't say");
+        assert_eq!(spared(all(), Some(vec![]), 1 << 40), [(2, true), (3, true)], "it only just started");
+        // Two that go round in a circle (their times aren't known) end the look too.
+        let round = |pid, parent| Member { born: None, ..m(pid, parent, 0, true) };
+        assert_eq!(spared(vec![round(7, 8), round(8, 7)], Some(vec![]), 0).len(), 2);
+
+        let is = |exe: &str, image: &str| Browser { exe: exe.into(), shown: &|| None, grace: Duration::ZERO }.is(Path::new(image));
+        assert!(is(r"C:\Apps\Web\web.exe", r"c:\apps\web\WEB.exe") && is(r"C:\Apps\Opera\launcher.exe", r"C:\Apps\Opera\58.0.3135.65\opera.exe"));
+        for other in [r"C:\Windows\System32\cmd.exe", r"C:\Windows\System32\1033\x.exe", r"C:\Windows\System32\a\1.0\x.exe", r"C:\1.0\x.exe"] { assert!(!is(r"C:\Windows\System32\launch.exe", other), "{other}"); }
+    }
+
+    /// (The window is one of a pixel, far off the screen, and never active.)
+    #[test]
+    fn a_visible_window_is_seen() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let (class, me): (Vec<u16>, u32) = ("STATIC\0".encode_utf16().collect(), std::process::id());
+        let null = std::ptr::null_mut();
+        let w = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP, -32000, -32000, 1, 1, null, null, null, std::ptr::null()) };
+        assert!(!w.is_null());
+        let hidden = shown().unwrap().contains(&me);
+        unsafe { ShowWindow(w, SW_SHOWNOACTIVATE); }
+        let there = shown().unwrap().contains(&me);
+        unsafe { DestroyWindow(w); }
+        assert_eq!((hidden, there), (false, true));
     }
 
     /// What a command leaves running with its pipes open neither holds up the answer nor spoils it.
