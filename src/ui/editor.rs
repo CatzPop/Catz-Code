@@ -899,8 +899,8 @@ fn ends_alike(x: &str, y: &str) -> (usize, usize) {
     while !x.is_char_boundary(x.len() - s) { s -= 1; }
     (p, s)
 }
-/// The lines of `a` that `old` (from its byte `i` on) lies in are in `b` as they were, with nothing put right beside them, and what `new` brings in its place
-/// isn't in `b` more often than in `a`: a formatter may have moved it or joined it with the next line. (Blanks don't count.)
+/// The lines of `a` that `old` (from its byte `i` on) lies in are in `b` as they were, with nothing put right beside them, and the lines `new` brings
+/// aren't all in `b` more often than in `a`: a formatter may have moved them or joined them with the next one. (Blanks don't count.)
 pub fn as_it_was(a: &str, b: &str, i: usize, old: &str, new: &str) -> bool {
     let lines = |s: &str| s.matches('\n').count();
     let from = lines(&a[..i]);
@@ -915,8 +915,9 @@ pub fn as_it_was(a: &str, b: &str, i: usize, old: &str, new: &str) -> bool {
     for l in a.split('\n') { *more.entry(bare(l)).or_default() -= 1; }
     let (x, y) = (bare(a), bare(b));
     let times = |raw: &str, all: &str, l: &str| if l.is_empty() { raw.split('\n').filter(|r| r.trim().is_empty()).count() } else { all.matches(l).count() };
-    // (The first ones tell: in a long piece it isn't worth looking for each.)
-    !more.iter().filter(|m| *m.1 > 0).take(20).any(|(l, _)| times(b, &y, l) > times(a, &x, l))
+    // (All of them: one more `}` somewhere else says nothing. The first ones tell: in a long piece it isn't worth looking for each.)
+    more.retain(|_, n| *n > 0);
+    more.is_empty() || !more.keys().take(20).all(|l| times(b, &y, l) > times(a, &x, l))
 }
 /// By `mine` (`hunks` of `a` and `b`) a line went from right above the lines `at` to right below them, or up. It may as well be a copy of `at` that stands
 /// there now, and the real ones were changed: nobody can tell.
