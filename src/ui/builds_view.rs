@@ -154,7 +154,7 @@ impl Ui {
                     let time = match part { Some(_) => format!("{} so far, about {} left", dur(ran), dur(j.last - ran)), None if j.last > 0.0 => format!("{} so far, longer than last time", dur(ran)), None => format!("{} so far", dur(ran)) };
                     let tw = (ui.painter().layout_no_wrap(time.clone(), egui::FontId::proportional(12.5), *DIM).size().x + 4.0).min(l.width());
                     text_in(ui, l, RichText::new(time).size(12.5).color(DIM), true);
-                    text_in(ui, l.with_max_x((l.max.x - tw - 10.0).max(l.min.x)), RichText::new(format!("{}  ·  cargo {}", project_of(snap, &j.root), j.args)).size(12.5).color(DIM), false);
+                    text_in(ui, l.with_max_x((l.max.x - tw - 10.0).max(l.min.x)), RichText::new(format!("{}  ·  {}", project_of(snap, &j.root), crate::buildq::command(&j.args))).size(12.5).color(DIM), false);
                 }
             }
 
@@ -188,7 +188,8 @@ impl Ui {
             let mut line = |ui: &mut egui::Ui, id: (&str, u64), first: (String, Color32), from: &str, chat: &str, root: &str, args: &str, end: String, tip: &str| {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 31.0), Sense::hover());
                 let (name, chat) = who(snap, from, chat);
-                let tip = if tip.is_empty() { format!("cargo {args}") } else { format!("cargo {args}\n{tip}") };
+                let args = crate::buildq::command(args);
+                let tip = if tip.is_empty() { args.clone() } else { format!("{args}\n{tip}") };
                 let resp = if chat.is_some() { ui.interact(r, ui.id().with(id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
                 if chat.is_some() && resp.hovered() { ui.painter().rect_filled(r, 5.0, white(0.05)); }
                 ui.painter().hline(r.x_range(), r.max.y, Stroke::new(1.0, LINE));
@@ -200,7 +201,7 @@ impl Ui {
                 text_in(ui, at(28.0, nw), RichText::new(name).size(13.0).color(TEXT), false);
                 text_in(ui, at(28.0 + nw + 8.0, pw), RichText::new(project_of(snap, root)).size(12.5).color(DIM), false);
                 let x = 28.0 + nw + pw + 16.0;
-                if wide { text_in(ui, at(x, w - x - ew - 8.0), RichText::new(format!("cargo {args}")).size(12.0).monospace().color(DIM), false); }
+                if wide { text_in(ui, at(x, w - x - ew - 8.0), RichText::new(args).size(12.0).monospace().color(DIM), false); }
                 text_in(ui, at(w - ew - 2.0, ew), RichText::new(end).size(12.5).color(DIM), true);
             };
             if !q.off { caption(ui, "Waiting, next one first"); if q.wait.is_empty() { note(ui, "Nobody is waiting."); } }

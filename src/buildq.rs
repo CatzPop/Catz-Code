@@ -31,18 +31,22 @@ impl Build {
         if self.testing { return "testing".into(); }
         // longer than last time: nobody knows how much is left (a build after a small change says nothing about a full one)
         let done = (now - self.run).max(0.0) / self.last * 100.0;
-        if self.last > 0.0 && done < 100.0 { format!("building {}%", done as u32) } else { "building".into() }
+        let does = if self.args.starts_with("blender ") { "rendering" } else { "building" };
+        if self.last > 0.0 && done < 100.0 { format!("{does} {}%", done as u32) } else { does.into() }
     }
     /// The row's hover: the command and how long it has to go, or why it waits.
     pub fn tip(&self, now: f64) -> String {
         let dur = |ms: f64| crate::ui::chat_view::fmt_dur((ms / 1000.0).max(0.0));
-        if self.place > 0 { return format!("cargo {}: waits for its turn to build since {}{}", self.args, dur(now - self.at), if self.why.is_empty() { String::new() } else { format!(" ({})", self.why) }); }
+        if self.place > 0 { return format!("{}: waits for its turn to build since {}{}", command(&self.args), dur(now - self.at), if self.why.is_empty() { String::new() } else { format!(" ({})", self.why) }); }
         let left = self.last - (now - self.run);
-        format!("cargo {}: {} so far{}", self.args, dur(now - self.run), if self.last <= 0.0 || self.app { String::new() } else if left > 0.0 { format!(", about {} left", dur(left)) } else { ", longer than last time".into() })
+        format!("{}: {} so far{}", command(&self.args), dur(now - self.run), if self.last <= 0.0 || self.app { String::new() } else if left > 0.0 { format!(", about {} left", dur(left)) } else { ", longer than last time".into() })
     }
     /// It builds or tests right now: neither waits nor is a program that `cargo run` started.
     pub fn builds(&self) -> bool { self.place == 0 && !self.app }
 }
+
+/// The whole command of a ticket: the queue leaves `cargo` out; a background render says `blender` itself.
+pub fn command(args: &str) -> String { if args.starts_with("blender ") { args.into() } else { format!("cargo {args}") } }
 
 fn nth(n: usize) -> String {
     let end = match (n % 10, n % 100) { (_, 11..=13) => "th", (1, _) => "st", (2, _) => "nd", (3, _) => "rd", _ => "th" };
@@ -534,6 +538,8 @@ mod tests {
     #[test]
     fn the_hover_says_how_long() {
         let mut b = Build { run: NOW - 60_000.0, last: 180_000.0, args: "build --release".into(), ..Default::default() };
+        let r = Build { args: "blender -b talon.blend".into(), ..b.clone() };
+        assert!(r.tip(NOW).starts_with("blender -b talon.blend: ") && r.word(NOW).starts_with("rendering"), "{} {}", r.tip(NOW), r.word(NOW));
         assert!(b.tip(NOW).starts_with("cargo build --release: ") && b.tip(NOW).ends_with(" left"), "{}", b.tip(NOW));
         assert!(b.tip(NOW + 300_000.0).ends_with("longer than last time"));
         (b.place, b.why) = (2, "1 ahead".into());
