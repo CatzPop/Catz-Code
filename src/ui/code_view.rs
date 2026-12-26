@@ -1734,6 +1734,33 @@ mod tests {
             let (y, line, _) = see(&st); assert!(line as f64 * 21.0 > y && (line as f64) * 21.0 < y + 350.0, "{way}: back at Claude's line");
         }
     }
+    /// The wheel, both ways, one notch at a time, with Claude's piece in the text (still written, or waiting for its OK) and the user's own letters beside it; then
+    /// a click and letters inside the piece.
+    #[test]
+    fn the_wheel_rolls_both_ways_beside_claude() {
+        let ctx = egui::Context::default(); let mut fonts = egui::FontDefinitions::default(); let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
+        let mut snap = Snapshot::default(); snap.code = Arc::new([("c".to_string(), demo_code("C:\\demo"))].into());
+        let k = norm_path("C:\\demo\\src\\recent.rs");
+        let call = |n: usize, done: bool| { let new: String = (0..n).map(|i| format!("new {i}\n")).collect(); crate::chat::LiveView { id: "1".into(), name: "Edit".into(), path: Some("C:\\demo\\src\\recent.rs".into()), total: new.chars().count(), lines: n + 1, code: new.clone(), full: Some(Arc::new(("    out\n".into(), new))), written: done.then_some(1.0), ..Default::default() } };
+        let time = std::cell::Cell::new(0.0);
+        for done in [false, true] {
+            let l = call(80, done);
+            let mut st = CodeUi { fake: Some(("code".into(), Default::default())), ..Default::default() };
+            let frame = |st: &mut CodeUi, events: Vec<egui::Event>| { time.set(time.get() + 0.016); let input = egui::RawInput { time: Some(time.get()), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 400.0))), events, ..Default::default() }; let mut o = ctx.clone().run_ui(input, |ui| show(ui, &snap, st, "c", "C:\\demo", Some(&l))); o.textures_delta.clear(); };
+            let click = |st: &mut CodeUi, y: f32| { let b = |pressed| egui::Event::PointerButton { pos: egui::pos2(600.0, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }; for e in [egui::Event::PointerMoved(egui::pos2(600.0, y)), b(true), b(false)] { frame(st, vec![e]); } };
+            let notch = |st: &mut CodeUi, up: f32| { frame(st, vec![egui::Event::PointerMoved(egui::pos2(600.0, 200.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, up), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]); for _ in 0..40 { frame(st, vec![]); } };
+            let see = |st: &CodeUi| { let d = st.fake.as_ref().unwrap().1.lock().unwrap(); let e = d.docs[&k].ed.as_ref().unwrap(); (e.scroll[1], e.text.sel.head.line, lf(&e.text.raw())) };
+            for _ in 0..3 { frame(&mut st, vec![]); }
+            for _ in 0..80 { notch(&mut st, 1.0); } assert_eq!(see(&st).0, 0.0, "{done}: up to the top");
+            click(&mut st, 60.0); frame(&mut st, vec![egui::Event::Text("mine".into())]); assert!(see(&st).2.lines().next().unwrap().contains("mine"), "{done}");
+            for i in 1..=10 { let y = see(&st).0; notch(&mut st, -1.0); assert!((see(&st).0 - y - 40.0).abs() < 0.5, "{done}, notch {i}: {y} -> {}", see(&st).0); }
+            for i in 1..=4 { let y = see(&st).0; notch(&mut st, 1.0); assert!((y - see(&st).0 - 40.0).abs() < 0.5, "{done}, notch {i} up"); }
+            for _ in 0..12 { notch(&mut st, -1.0); }
+            click(&mut st, 200.0); frame(&mut st, vec![egui::Event::Text("inside".into())]);
+            let (y, line, text) = see(&st); let l = text.lines().nth(line).unwrap(); assert!(l.contains("inside") && l.contains("new "), "{done}: {l}"); for _ in 0..5 { frame(&mut st, vec![]); } assert_eq!(see(&st), (y, line, text), "{done}: it stays");
+        }
+    }
     /// A Write takes the whole text out and types the new one in: the scroll comes back to its line, and with the last letter the cursor and the selection to
     /// theirs; also when it is denied. Who follows Claude, or looks around meanwhile, stays there.
     #[test]
