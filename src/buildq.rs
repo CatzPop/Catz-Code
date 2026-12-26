@@ -538,8 +538,8 @@ mod tests {
     #[test]
     fn the_hover_says_how_long() {
         let mut b = Build { run: NOW - 60_000.0, last: 180_000.0, args: "build --release".into(), ..Default::default() };
-        let r = Build { args: "blender -b talon.blend".into(), ..b.clone() };
-        assert!(r.tip(NOW).starts_with("blender -b talon.blend: ") && r.word(NOW).starts_with("rendering"), "{} {}", r.tip(NOW), r.word(NOW));
+        let r = Build { args: "blender -b ship.blend".into(), ..b.clone() };
+        assert!(r.tip(NOW).starts_with("blender -b ship.blend: ") && r.word(NOW).starts_with("rendering"), "{} {}", r.tip(NOW), r.word(NOW));
         assert!(b.tip(NOW).starts_with("cargo build --release: ") && b.tip(NOW).ends_with(" left"), "{}", b.tip(NOW));
         assert!(b.tip(NOW + 300_000.0).ends_with("longer than last time"));
         (b.place, b.why) = (2, "1 ahead".into());
