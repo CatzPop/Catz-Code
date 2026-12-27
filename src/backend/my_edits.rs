@@ -3,6 +3,7 @@
 //! Which chats edited a file: first by what the app has at hand (`user_saved_now`), then by the whole logs of the same chats and of their subagents
 //! (`late_look`, a moment later). A subagent's log has only the text of its shell commands, not what they changed (`toolUseResult`), and once the user saved,
 //! the file's time is the user's: so the text decides (`changes::wrote_by_text`), and a chat whose subagent's script only read the file is told too.
+//! Such a command counts from its start, also while it runs. A save made before the app knows its chats waits for the next save or message.
 //! Left as it is: a chat that isn't live and was quiet for a day isn't told (two weeks of logs are gigabytes); nor one whose subagent changed the file by a
 //! command that doesn't name it (`python fix.py`, `git checkout`), or that changed it by the shell itself longer ago than `code_tick` reads back (8 MB). A save is
 //! lost for the note when its answer comes while the app quits: the file itself is safe. One `late_look` isn't through with then waits for the next start
