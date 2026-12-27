@@ -1521,7 +1521,8 @@ mod rest_tests {
         let log = crate::chathost::log_path(&crate::chathost::hosts_dir(), n.lock().unwrap().host_id());
         let t = Instant::now(); while !fs::read_to_string(&log).unwrap_or_default().contains("and the roof") { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
         // Closed again (its last turn made to say "done" an hour ago): the row stays, also after a restart of the dashboard, until the user closes it.
-        let t = Instant::now(); while n.lock().unwrap().busy { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+        // (Its answer is read when it isn't busy and no longer "done": the line it starts with ends a turn too, and that one says "done".)
+        let t = Instant::now(); while { let g = n.lock().unwrap(); g.busy || g.signs.done } { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
         { let mut g = n.lock().unwrap(); g.settled_for_test(now_ms() - 61.0 * 60e3); }
         assert_eq!(row(), open);
         rest(&n);
