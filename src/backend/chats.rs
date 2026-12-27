@@ -1515,7 +1515,7 @@ mod rest_tests {
         b.reattach_hosts();
         assert_eq!(row(), open);
         let c = b.chats.get(id).unwrap();
-        { let g = c.lock().unwrap(); assert_eq!((g.name.as_deref(), g.started_at, g.credit), (Some("Walls"), began, false)); }
+        { let g = c.lock().unwrap(); assert_eq!((g.name.as_deref(), g.credit), (Some("Walls"), false)); assert!((g.started_at - began).abs() < 1.0, "(JSON may move its last digit)"); }
         // An ended background job with its id, or a session file whose process id another program has now, doesn't take its row.
         b.bg_list.lock().unwrap().push(json!({ "sessionId": id, "id": "job", "kind": "background", "state": "stopped" }));
         fs::create_dir_all(sessions_dir()).unwrap();
