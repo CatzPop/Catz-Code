@@ -419,6 +419,20 @@ mod tests {
     }
 
     #[test]
+    fn links_in_plain_text_open_on_every_line() {
+        let long = "a link of many words that goes on to a second line";
+        for md in ["[docs](https://x.y)".to_string(), "- [docs](https://x.y)".into(), "> [docs](https://x.y)".into(), "## [docs](https://x.y)".into(), format!("[{long}](https://x.y)"), format!("1. one\n   - [{long}](https://x.y)")] {
+            let frame = pane(&md, 220.0);
+            let lines: Vec<egui::Rect> = frame(vec![]).shapes.iter().find_map(|s| match &s.shape { egui::Shape::Text(x) if ["docs", long].contains(&x.galley.text()) => Some(x.galley.rows.iter().map(|r| r.rect().translate(x.pos.to_vec2())).collect()), _ => None }).unwrap();
+            assert_eq!(lines.len() > 1, md.contains(long), "{md}");
+            for at in lines.iter().map(|l| l.center()) {
+                let opened = [vec![egui::Event::PointerMoved(at)], vec![button(at, true)], vec![button(at, false)]].into_iter().any(|e| frame(e).platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(_))));
+                assert!(opened, "{md} at {at:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_drag_inside_one_label_copies_as_before() {
         assert_eq!(dragged(COSTS, 600.0, "one\ntwo", "one\ntwo", (0.0, 1.0)), "one\ntwo", "a line break inside one cell stays");
         let part = dragged(COSTS, 600.0, "Late fee", "Late fee", (0.0, 0.4));
