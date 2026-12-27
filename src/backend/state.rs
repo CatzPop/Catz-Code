@@ -1252,7 +1252,7 @@ impl Backend {
         prof.mark("board-tasks");
         let held_look = hold || !meta_known || !projects_known || boards_unread();
         let (mut board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, held_look);
-        let stopped = self.board_errors_tick(&boards, &mut board_auto, now, held_look);
+        let stopped = self.board_errors_tick(&boards, &board_why, &mut board_auto, now, held_look);
         prof.mark("board-auto");
         // A step chat whose check or review is under way shows as working (after the boards read it: they still see it finished).
         for (path, chats) in &board_chats {
@@ -1408,8 +1408,9 @@ impl Backend {
         prof.done("state", &format!("sessions={} looked={n_looked} shown={n_shown} repaint={moved} by={by} notices={notices}", sessions.len()));
         // The automation's decisions, now that the snapshot they were made from is the current one.
         if hold { return; }
-        if !PASSIVE.load(Ordering::Relaxed) { crate::notify::tick(&alert_chats); crate::notify::tick_boards(&alert_boards, &stopped, broken_now); }
-        for (_, name, error) in &stopped { self.toast(board_ops::board_stopped_text(name, error), true); }
+        if !PASSIVE.load(Ordering::Relaxed) { crate::notify::tick(&alert_chats); crate::notify::tick_boards(&alert_boards, &stopped, broken_now.clone()); }
+        let says = { let mut w = self.board_says.lock().unwrap(); board_ops::says_now(&mut w, stopped, &broken_now, self.visible.load(Ordering::Relaxed)) };
+        for text in says { self.toast(text, true); }
         for (project, list) in starts { self.board_start_job(&project, list, false); }
         for (project, id) in continues { self.board_retry(&project, id, None, None); }
         for w in gate_work { self.board_gate_run(w); }

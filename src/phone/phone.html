@@ -928,8 +928,8 @@ let followed = "";
 if (!prefs.plans) prefs.plans = {};
 // Boards that run by themselves and stand still because of an error in their file: one notice each, a tap opens the board.
 const BROKEN_SAYS = "The board stands still because of an error in its BOARD.md";
-function brokenAt(key) { return (state.boards || []).some(b => b.broken && pkey(b.path) === key); }
-function brokenNotes() { return (state.boards || []).filter(b => b.broken).map(b => { const d = el("div", "notice bad", b.project + ": the board stands still, nothing starts until its BOARD.md is fixed: " + b.broken); d.style.cursor = "pointer"; d.onclick = () => { prefs.board = b.path; savePrefs(); setTab("board"); location.hash = "#board"; }; return d; }); }
+function brokenAt(key) { return (state.broken || []).some(b => pkey(b.path) === key); }
+function brokenNotes() { return (state.broken || []).map(b => { const d = el("div", "notice bad", b.project + ": the board stands still, nothing starts until its BOARD.md is fixed: " + b.error); d.style.cursor = "pointer"; d.onclick = () => { prefs.board = b.path; savePrefs(); setTab("board"); location.hash = "#board"; }; return d; }); }
 function curBoard() { const bs = state.boards || []; return bs.find(x => pkey(x.path) === pkey(prefs.board) && x.total) || bs.find(x => !x.closed && x.done < x.total) || bs.find(x => !x.closed && x.total) || bs[0]; }
 // The plan picked on a board (null = all of them, also once that plan has nothing left in the list).
 function planOf(b) { const n = prefs.plans[pkey(b.path)]; return n != null && b.stages.some(st => st.feature === n) ? n : null; }

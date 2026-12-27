@@ -610,6 +610,8 @@ pub struct Backend {
     board_mem: BoardLock<HashMap<String, crate::board::AutoMem>>,
     /// The errors in the files of the boards that run by themselves. The told ones are saved in `board-auto.json`.
     board_errors: Mutex<board_ops::BoardErrors>,
+    /// Their notices the window hasn't shown yet, (project path, text): a toast made while it is in the tray would run out unseen.
+    board_says: Mutex<Vec<(String, String)>>,
     /// Goes up with each turn of the state thread's loop, and with each start and end of a job (`Watch`).
     look_beat: AtomicU64,
     job_beat: AtomicU64,
@@ -760,6 +762,7 @@ impl Backend {
             board_auto: Mutex::new(board_auto_from(&auto)),
             board_mem: BoardLock::new(board_mem_from(&checks, &auto)),
             board_errors: Mutex::new(board_ops::BoardErrors::from_json(&auto["errors"])),
+            board_says: Mutex::new(vec![]),
             look_beat: AtomicU64::new(0), job_beat: AtomicU64::new(0), stuck: Mutex::new(None), merging: AtomicBool::new(false), outbox: Default::default(),
             board_override: AtomicU64::new(0),
             low_mem: Mutex::new(None),

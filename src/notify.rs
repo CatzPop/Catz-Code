@@ -122,6 +122,8 @@ impl State {
     /// Pure rule: what to post now. Inside the gap the new alerts wait; one whose chat no longer needs the user
     /// (or whose board runs again, or that got switched off in the settings) is dropped.
     fn due(&mut self, new: Vec<Alert>, now: Instant) -> Vec<Alert> {
+        // A newer error of a board takes the place of the one that waits.
+        for a in new.iter().filter(|a| a.board && !a.title.is_empty()) { self.waiting.retain(|w| !(w.board && w.id == a.id && !w.title.is_empty())); }
         for a in new { if !self.waiting.iter().any(|w| w.board == a.board && w.id == a.id && w.title.is_empty() == a.title.is_empty()) { self.waiting.push(a); } }
         let State { chats, boards, broken, waiting, settings, .. } = self;
         let on = settings.usable();
@@ -292,12 +294,17 @@ mod tests {
         assert_eq!(message(&got, true).1, "Board stopped: Shop: Step 2 appears twice");
         assert_eq!(message(&got, false).1, "A board is stopped by an error in its file");
         assert!(st.boards_with(&[board("x", true)], &[], both.clone(), at(20)).is_empty(), "sent once");
+        // Another error comes while the first still waits: the newer one goes out, once.
+        st.last_post = Some(at(21));
+        let newer = [("x".to_string(), "Shop".to_string(), "Feature 1 appears twice".to_string())];
+        for b in [&bad, &newer] { assert!(st.boards_with(&[board("x", true)], b, both.clone(), at(22)).is_empty()); }
+        assert_eq!(message(&st.boards_with(&[board("x", true)], &[], both.clone(), at(31)), true).1, "Board stopped: Shop: Feature 1 appears twice");
         // Inside the gap it waits; right again meanwhile: nothing goes out.
         for fixed in [false, true] {
-            st.last_post = Some(at(30));
-            assert!(st.boards_with(&[board("x", false)], &bad, both.clone(), at(31)).is_empty());
+            st.last_post = Some(at(32));
+            assert!(st.boards_with(&[board("x", false)], &bad, both.clone(), at(33)).is_empty());
             assert!(st.chats_at(&[], at(35)).is_empty());
-            assert_eq!(st.boards_with(&[board("x", false)], &[], if fixed { HashSet::new() } else { both.clone() }, at(41)).len(), !fixed as usize);
+            assert_eq!(st.boards_with(&[board("x", false)], &[], if fixed { HashSet::new() } else { both.clone() }, at(42)).len(), !fixed as usize);
         }
     }
     #[test] fn settings_default_off_and_url_check() {

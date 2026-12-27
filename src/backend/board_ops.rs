@@ -629,10 +629,18 @@ pub(super) const BOARD_ERROR_AFTER: f64 = 60e3;
 /// What the toast of a board that an error stopped says.
 pub(super) fn board_stopped_text(name: &str, error: &str) -> String { format!("{name}: the board stands still, nothing starts until its BOARD.md is fixed: {}", clip(error, 300)) }
 
+/// The notices to show now: none while the window is hidden, they wait in `waiting` for it (one per board, the newest), and go when the board is right again.
+pub(super) fn says_now(waiting: &mut Vec<(String, String)>, stopped: Vec<(String, String, String)>, broken: &HashSet<String>, visible: bool) -> Vec<String> {
+    for (path, name, error) in stopped { waiting.retain(|w| w.0 != path); waiting.push((path, board_stopped_text(&name, &error))); }
+    waiting.retain(|w| broken.contains(&w.0));
+    if visible { waiting.drain(..).map(|w| w.1).collect() } else { vec![] }
+}
+
 /// The errors in the files of the boards that run by themselves: project path -> error -> since when (ms), None = told. Each is told once, also over a
 /// restart (the told ones are saved), and forgotten when it is out of the file.
+/// `.1` = the boards told of and not right since: they stay marked while a chat turns one error into another.
 #[derive(Default)]
-pub(super) struct BoardErrors(HashMap<String, HashMap<String, Option<f64>>>);
+pub(super) struct BoardErrors(HashMap<String, HashMap<String, Option<f64>>>, HashSet<String>);
 impl BoardErrors {
     /// One look: `now_bad` = the errors of each board that runs by itself (none = it is right), `unread` = boards that can't be read now, which keep
     /// what is known. Gives back what to tell now, one line per board, and whether the told ones changed (then they are saved).
@@ -640,6 +648,7 @@ impl BoardErrors {
         let told = |m: &Self| m.0.values().flat_map(|e| e.values()).filter(|t| t.is_none()).count();
         let before = told(self);
         self.0.retain(|p, known| match now_bad.get(p.as_str()) { Some(errors) => { known.retain(|e, _| errors.contains(e)); !known.is_empty() } None => unread.contains(p) });
+        self.1.retain(|p| match now_bad.get(p.as_str()) { Some(errors) => !errors.is_empty(), None => unread.contains(p) });
         let (gone, mut tell) = (told(self) != before, vec![]);
         for (p, errors) in now_bad.iter().filter(|(_, e)| !e.is_empty()) {
             let known = self.0.entry(p.to_string()).or_default();
@@ -648,37 +657,45 @@ impl BoardErrors {
                 let since = known.entry(e.clone()).or_insert(Some(now));
                 if since.is_some_and(|t| now - t >= BOARD_ERROR_AFTER) { *since = None; due.push(e); }
             }
-            if let Some(first) = due.first() { tell.push((p.to_string(), if due.len() > 1 { format!("{first} (and {} more)", due.len() - 1) } else { first.to_string() })); }
+            if let Some(first) = due.first() { self.1.insert(p.to_string()); tell.push((p.to_string(), if due.len() > 1 { format!("{first} (and {} more)", due.len() - 1) } else { first.to_string() })); }
         }
         tell.sort();
         let changed = gone || !tell.is_empty();
         (tell, changed)
     }
     /// `look` at the boards that are `on` (`decide` = false: nothing is told or forgotten), then what to show, what to tell, and whether to save.
-    pub(super) fn tick(&mut self, boards: &HashMap<String, Arc<crate::board::Board>>, on: &HashSet<String>, unread: &HashSet<String>, decide: bool, now: f64) -> (HashMap<String, String>, Vec<(String, String)>, bool) {
-        let bad: HashMap<&str, &[String]> = boards.iter().filter(|(p, _)| on.contains(*p)).map(|(p, b)| (p.as_str(), b.errors.as_slice())).collect();
+    /// `why` = why a board can't be read (`Snapshot::board_why`): one never read since the start has no `Board`, and stands still too.
+    pub(super) fn tick(&mut self, boards: &HashMap<String, Arc<crate::board::Board>>, why: &HashMap<String, String>, on: &HashSet<String>, unread: &HashSet<String>, decide: bool, now: f64) -> (HashMap<String, String>, Vec<(String, String)>, bool) {
+        let mut bad: HashMap<&str, &[String]> = why.iter().filter(|(p, _)| on.contains(*p)).map(|(p, w)| (p.as_str(), std::slice::from_ref(w))).collect();
+        bad.extend(boards.iter().filter(|(p, _)| on.contains(*p)).map(|(p, b)| (p.as_str(), b.errors.as_slice())));
         let (tell, changed) = if decide { self.look(&bad, unread, now) } else { (vec![], false) };
         (bad.iter().filter_map(|(p, e)| Some((p.to_string(), self.shown(p, e)?))).collect(), tell, changed)
     }
-    /// The first told error that is still in the board's file.
-    pub(super) fn shown(&self, path: &str, errors: &[String]) -> Option<String> { let known = self.0.get(path)?; errors.iter().find(|e| known.get(*e) == Some(&None)).cloned() }
+    /// What a marked board shows: the first told error that is still in its file, else the first there is.
+    pub(super) fn shown(&self, path: &str, errors: &[String]) -> Option<String> {
+        if !self.1.contains(path) { return None; }
+        let known = self.0.get(path);
+        errors.iter().find(|e| known.is_some_and(|k| k.get(*e) == Some(&None))).or(errors.first()).cloned()
+    }
     pub(super) fn to_json(&self) -> Value {
         self.0.iter().filter_map(|(p, m)| { let mut t: Vec<&String> = m.iter().filter(|x| x.1.is_none()).map(|x| x.0).collect(); t.sort(); (!t.is_empty()).then(|| (p.clone(), json!(t))) }).collect::<serde_json::Map<String, Value>>().into()
     }
     pub(super) fn from_json(v: &Value) -> Self {
-        BoardErrors(v.as_object().into_iter().flatten().map(|(p, l)| (p.clone(), l.as_array().into_iter().flatten().filter_map(|e| Some((e.as_str()?.to_string(), None))).collect())).collect())
+        let told: HashMap<String, HashMap<String, Option<f64>>> = v.as_object().into_iter().flatten().map(|(p, l)| (p.clone(), l.as_array().into_iter().flatten().filter_map(|e| Some((e.as_str()?.to_string(), None))).collect::<HashMap<_, _>>())).filter(|(_, m)| !m.is_empty()).collect();
+        let marked = told.keys().cloned().collect();
+        BoardErrors(told, marked)
     }
     /// The file, read late: what it says was told is told.
-    pub(super) fn merge_under(&mut self, saved: Self) { for (p, m) in saved.0 { self.0.entry(p).or_default().extend(m); } }
+    pub(super) fn merge_under(&mut self, saved: Self) { self.1.extend(saved.1); for (p, m) in saved.0 { self.0.entry(p).or_default().extend(m); } }
 }
 
 impl Backend {
     /// Which boards that run by themselves stand still because of an error in their file (`BoardAuto::broken`), and the ones to tell the user now.
     /// A held look and a read-only copy show what was told and decide nothing.
-    pub(super) fn board_errors_tick(&self, boards: &HashMap<String, Arc<crate::board::Board>>, auto: &mut BoardAuto, now: f64, hold: bool) -> Vec<(String, String)> {
+    pub(super) fn board_errors_tick(&self, boards: &HashMap<String, Arc<crate::board::Board>>, why: &HashMap<String, String>, auto: &mut BoardAuto, now: f64, hold: bool) -> Vec<(String, String)> {
         let unread = self.boards.lock().unwrap().unread();
         let decide = !(hold || PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed));
-        let (broken, tell, changed) = self.board_errors.lock().unwrap().tick(boards, &auto.on, &unread, decide, now);
+        let (broken, tell, changed) = self.board_errors.lock().unwrap().tick(boards, why, &auto.on, &unread, decide, now);
         auto.broken = broken;
         if changed { self.board_auto_save(); }
         tell
@@ -2236,13 +2253,43 @@ mod tests {
         let boards = HashMap::from([("P".to_string(), board.clone()), ("Q".to_string(), board.clone())]);
         let on = HashSet::from(["P".to_string()]);
         let (quiet, says) = ((HashMap::new(), vec![], false), ("P".to_string(), board.errors[0].clone()));
-        assert_eq!(k.tick(&boards, &on, &none, true, 0.0), quiet);
-        assert_eq!(k.tick(&boards, &on, &none, false, 60e3), quiet, "a held look decides nothing");
-        assert_eq!(k.tick(&boards, &on, &none, true, 61e3), (HashMap::from([says.clone()]), vec![says.clone()], true));
-        assert_eq!(k.tick(&boards, &on, &none, false, 62e3), (HashMap::from([says]), vec![], false), "and shows what was told");
+        let fine = HashMap::new();
+        assert_eq!(k.tick(&boards, &fine, &on, &none, true, 0.0), quiet);
+        assert_eq!(k.tick(&boards, &fine, &on, &none, false, 60e3), quiet, "a held look decides nothing");
+        assert_eq!(k.tick(&boards, &fine, &on, &none, true, 61e3), (HashMap::from([says.clone()]), vec![says.clone()], true));
+        assert_eq!(k.tick(&boards, &fine, &on, &none, false, 62e3), (HashMap::from([says]), vec![], false), "and shows what was told");
         let says = board_stopped_text("Shop", &board.errors[0]);
         assert!(says.starts_with("Shop: ") && says.contains("Step 7.34 needs") && says.contains("48"), "{says}");
-        assert_eq!(k.tick(&boards, &none, &none, true, 63e3), (HashMap::new(), vec![], true), "switched off");
+        assert_eq!(k.tick(&boards, &fine, &none, &none, true, 63e3), (HashMap::new(), vec![], true), "switched off");
+        // A board that couldn't be read since the start has no `Board`, only the reason: the one told before the restart isn't told again.
+        let why = HashMap::from([("P".to_string(), "a link leads to X".to_string()), ("Q".to_string(), "locked".to_string())]);
+        for saved in [json!(null), json!({ "P": ["a link leads to X"] })] {
+            let (mut k, known) = (BoardErrors::from_json(&saved), saved.is_object());
+            let unread = why.keys().cloned().collect();
+            assert_eq!(k.tick(&fine_boards(), &why, &on, &unread, true, 0.0).0.len(), known as usize);
+            let (shown, tell, _) = k.tick(&fine_boards(), &why, &on, &unread, true, 60e3);
+            assert_eq!((shown.len(), shown["P"].as_str(), tell.len()), (1, "a link leads to X", !known as usize));
+        }
+    }
+    fn fine_boards() -> HashMap<String, Arc<crate::board::Board>> { HashMap::new() }
+    #[test]
+    fn a_board_error_told_to_a_hidden_window_waits_for_it() {
+        let (mut w, broken) = (vec![], HashSet::from(["P".to_string()]));
+        let stop = |e: &str| vec![("P".to_string(), "Shop".to_string(), e.to_string())];
+        assert!(says_now(&mut w, stop("A"), &broken, false).is_empty() && says_now(&mut w, stop("B"), &broken, false).is_empty());
+        assert_eq!(says_now(&mut w, vec![], &broken, true), [board_stopped_text("Shop", "B")]);
+        assert!(says_now(&mut w, vec![], &broken, true).is_empty(), "once");
+        says_now(&mut w, stop("A"), &broken, false);
+        assert!(says_now(&mut w, vec![], &HashSet::new(), true).is_empty(), "right again before anybody looked");
+    }
+    #[test]
+    fn a_marked_board_stays_marked_while_its_error_changes() {
+        let mut k = BoardErrors::default();
+        error_look(&mut k, &["A"], 0.0); error_look(&mut k, &["A"], 60.0);
+        assert_eq!(error_look(&mut k, &["A2"], 70.0), shows(&[], "A2"), "still nothing starts");
+        assert_eq!(error_look(&mut k, &["A2"], 130.0), shows(&["A2"], "A2"));
+        assert_eq!(error_look(&mut k, &[], 131.0), nothing());
+        assert_eq!(error_look(&mut k, &["A2"], 132.0), nothing(), "right in between: a new minute");
     }
 
     /// The project's own config names programs, and so does that of a repo somebody unpacked in it.
