@@ -110,7 +110,9 @@ fn opens(url: &str) -> bool { ["https://", "http://"].iter().any(|s| url.get(..s
 /// The hand over a link in the label `r` (drawn from `g`), and its click.
 fn link_click(ui: &egui::Ui, r: &egui::Response, g: &egui::Galley, links: &[(std::ops::Range<usize>, String)]) {
     let Some(p) = r.hover_pos() else { return };
-    let at = g.cursor_from_pos(p - r.rect.min).index.0;
+    let p = p - r.rect.min;
+    if !g.rows.iter().any(|row| row.rect().contains(p.to_pos2())) { return; } // the blank around the text
+    let at = g.cursor_from_pos(p).index.0;
     let Some((_, url)) = links.iter().find(|(span, url)| span.contains(&at) && opens(url)) else { return };
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     if r.clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(url)); }
@@ -188,6 +190,7 @@ fn stacked(head: Option<&Cell>, x: &Cell) -> Cell {
 }
 
 const CELL_GAP: f32 = 18.0;
+const PAD_X: i8 = 12;
 /// A column that wraps is never narrower than this, and a longer word than `WORD_MAX` may be broken.
 const COL_MIN: f32 = 90.0;
 const WORD_MAX: f32 = 170.0;
@@ -198,7 +201,7 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<Cell>], size: f32) {
     let lay = |ui: &egui::Ui, mut j: LayoutJob, w: f32| { j.wrap.max_width = w; ui.painter().layout_job(j) };
     let menu = |r: &egui::Response| { r.context_menu(|ui| if ui.button("Copy table").clicked() { ui.ctx().copy_text(as_text(rows)); ui.close(); }); };
     let cell = |r: usize, c: &Cell| job(&c.spans, size, r == 0, *TEXT);
-    egui::Frame::new().fill(white(0.04)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
+    egui::Frame::new().fill(white(0.04)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(PAD_X, 4)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let avail = ui.available_width();
         let mut cols = vec![(0.0f32, 0.0f32); n];
@@ -252,8 +255,9 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<Cell>], size: f32) {
             menu(&back);
             let mut left = rect.left();
             for (c, mut g) in gs.into_iter().enumerate() {
-                // As tall as the row: egui ends a drag in every label above the pointer, so in a short cell beside the wrapped one it is in.
-                if g.size().y < h { Arc::make_mut(&mut g).rect.max.y = h; }
+                // The label fills its cell (to just before the next column): a drag may end in the blank around a short text, and egui
+                // takes along every label that is above the pointer, so also a short cell beside the wrapped one the pointer is in.
+                Arc::make_mut(&mut g).rect.max = egui::pos2(w[c] + if c + 1 < n { CELL_GAP - 1.0 } else { PAD_X as f32 }, h);
                 let at = egui::Rect::from_min_size(egui::pos2(left, rect.top() + 5.0), Vec2::new(w[c], h));
                 left += w[c] + CELL_GAP;
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt((r, c)).max_rect(at).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -335,26 +339,35 @@ mod tests {
         assert!(x.spans[0].1.link && x.spans[0].1.bold);
     }
 
-    /// What Ctrl+C gives after a drag from the label `from` to the label `to`, in a pane `w` wide.
-    /// `ends`: where in their widths it starts and stops (0 = left, 1 = right).
-    fn dragged(md: &str, w: f32, from: &str, to: &str, ends: (f32, f32)) -> String {
-        let ctx = egui::Context::default();
+    /// Draws a frame of `md` in a pane `w` wide, with these events.
+    fn pane(md: &str, w: f32) -> impl Fn(Vec<egui::Event>) -> egui::FullOutput + use<> {
+        let (ctx, md) = (egui::Context::default(), md.to_string());
         let mut fonts = egui::FontDefinitions::default();
         let list = fonts.families[&egui::FontFamily::Proportional].clone();
         for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); }
         ctx.set_fonts(fonts);
-        let frame = |events: Vec<egui::Event>| {
+        let frame = move |events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, 600.0))), events, ..Default::default() };
-            let mut fo = ctx.run_ui(input, |ui| show(ui, md, 14.0));
+            let mut fo = ctx.run_ui(input, |ui| show(ui, &md, 14.0));
             fo.textures_delta.clear();
             fo
         };
         frame(vec![]);
+        frame
+    }
+    /// Where the label with this text is, and its first line's text in it.
+    fn label(fo: &egui::FullOutput, t: &str) -> (egui::Rect, egui::Rect) {
+        fo.shapes.iter().find_map(|s| match &s.shape { egui::Shape::Text(x) if x.galley.text() == t => Some((egui::Rect::from_min_size(x.pos, x.galley.size()), x.galley.rows[0].rect().translate(x.pos.to_vec2()))), _ => None }).unwrap_or_else(|| panic!("no label {t:?}"))
+    }
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event { egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() } }
+
+    /// What Ctrl+C gives after a drag from the label `from` to the label `to`, in a pane `w` wide.
+    /// `ends`: where in their widths it starts and stops (0 = left, 1 = right).
+    fn dragged(md: &str, w: f32, from: &str, to: &str, ends: (f32, f32)) -> String {
+        let frame = pane(md, w);
         let fo = frame(vec![]);
-        let label = |t: &str| fo.shapes.iter().find_map(|s| match &s.shape { egui::Shape::Text(x) if x.galley.text() == t => Some(egui::Rect::from_min_size(x.pos, x.galley.size())), _ => None }).unwrap_or_else(|| panic!("no label {t:?}"));
-        let (a, b) = (label(from), label(to));
+        let (a, b) = (label(&fo, from).0, label(&fo, to).0);
         let (a, b) = (egui::pos2(a.left() + 0.5 + (a.width() - 1.0) * ends.0, a.top() + 5.0), egui::pos2(b.left() + 0.5 + (b.width() - 1.0) * ends.1, b.bottom() - 5.0));
-        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         frame(vec![egui::Event::PointerMoved(a)]);
         frame(vec![button(a, true)]);
         frame(vec![egui::Event::PointerMoved(a + (b - a) / 2.0)]);
@@ -383,12 +396,32 @@ mod tests {
         let long = "word ".repeat(60); let long = long.trim_end();
         assert_eq!(dragged(&format!("| a | b | c |\n|---|---|---|\n| k | {long} | v |\n| k2 | m | v2 |\n"), 400.0, "a", "v2", (0.0, 1.0)), format!("a\tb\tc\nk\t{long}\tv\nk2\tm\tv2"));
         assert_eq!(dragged(&format!("| a | b | c |\n|---|---|---|\n| k | {long} | v |\n"), 400.0, "c", long, (0.0, 1.0)), format!("c\nk\t{long}"), "not the short cell beside the one it ends in");
+        // Let go in the blank beside and below a short cell's text: `past` = right of the text, at the height of the row's last line.
+        let md = format!("| a | b | c |\n|---|---|---|\n| k | {long} | v |\n");
+        let frame = pane(&md, 400.0);
+        let fo = frame(vec![]);
+        let (from, mid, v) = (label(&fo, "a").1, label(&fo, long).0, label(&fo, "v").1);
+        let past = egui::pos2(v.right() + 5.0, mid.bottom() - 5.0);
+        for e in [egui::Event::PointerMoved(from.left_center()), button(from.left_center() + Vec2::new(0.5, 0.0), true), egui::Event::PointerMoved(mid.center()), egui::Event::PointerMoved(past), button(past, false)] { frame(vec![e]); }
+        let got = frame(vec![egui::Event::Copy]).platform_output.commands.into_iter().find_map(|c| match c { egui::OutputCommand::CopyText(t) => Some(t), _ => None });
+        assert_eq!(got, Some(format!("a\tb\tc\nk\t{long}\tv")), "the whole row");
+    }
+
+    #[test]
+    fn a_link_in_a_cell_opens_on_its_text_only() {
+        let words = "a link of many words that wraps in its cell";
+        let frame = pane(&format!("| a | b |\n|---|---|\n| [{words}](https://x.y) | {} |\n", "word ".repeat(60)), 300.0);
+        let (cell, text) = label(&frame(vec![]), words);
+        assert!(cell.right() > text.right() + 6.0);
+        let opened = |at: egui::Pos2| [vec![egui::Event::PointerMoved(at)], vec![button(at, true)], vec![button(at, false)]].into_iter().any(|e| frame(e).platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(_))));
+        assert!(!opened(egui::pos2(text.right() + 4.0, text.center().y)), "the blank after its first line");
+        assert!(opened(text.center()));
     }
 
     #[test]
     fn a_drag_inside_one_label_copies_as_before() {
         assert_eq!(dragged(COSTS, 600.0, "one\ntwo", "one\ntwo", (0.0, 1.0)), "one\ntwo", "a line break inside one cell stays");
-        let part = dragged(COSTS, 600.0, "Late fee", "Late fee", (0.0, 0.6));
+        let part = dragged(COSTS, 600.0, "Late fee", "Late fee", (0.0, 0.4));
         assert!(part.len() > 2 && part.len() < 8 && "Late fee".starts_with(&part), "{part:?}");
         assert_eq!(dragged("First one.\n\nSecond one.\n\n- item\n", 600.0, "First one.", "Second one.", (0.0, 1.0)), "First one.\n\nSecond one.");
         assert_eq!(dragged("```\na\tb\nc\n```\n\nafter\n", 600.0, "a\tb\nc", "after", (0.0, 1.0)), "a\tb\nc\n\nafter");
