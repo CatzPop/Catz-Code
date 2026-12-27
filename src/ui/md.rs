@@ -124,6 +124,26 @@ fn widths(cols: &[(f32, f32)], avail: f32) -> Option<Vec<f32>> {
     Some(at(lo))
 }
 
+/// A table as text for the clipboard: a tab between cells, a line per row (pastes into a sheet as cells). A drag over several cells
+/// copies them as egui joins labels, without tabs.
+fn as_text(rows: &[Vec<Cell>]) -> String {
+    rows.iter().map(|r| r.iter().map(|c| c.spans.iter().map(|(t, _)| t.replace(['\n', '\t'], " ")).collect::<String>()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n")
+}
+
+/// One line of a stacked row: the column's header in bold, then the cell, with the links of both.
+fn stacked(head: Option<&Cell>, x: &Cell) -> Cell {
+    let mut out = Cell::default();
+    if let Some(h) = head.filter(|h| !h.spans.is_empty()) {
+        out.spans.extend(h.spans.iter().map(|(t, s)| (t.clone(), Style { bold: true, ..*s })));
+        out.spans.push((": ".into(), Style { bold: true, ..Default::default() }));
+        out.links.extend(h.links.iter().cloned());
+    }
+    let by = out.spans.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
+    out.spans.extend(x.spans.iter().cloned());
+    out.links.extend(x.links.iter().map(|(s, u)| (s.start + by..s.end + by, u.clone())));
+    out
+}
+
 const CELL_GAP: f32 = 18.0;
 /// A column that wraps is never narrower than this, and a longer word than `WORD_MAX` may be broken.
 const COL_MIN: f32 = 90.0;
@@ -133,6 +153,7 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<Cell>], size: f32) {
     let n = rows.iter().map(|r| r.len()).max().unwrap_or(0);
     if n == 0 { return; }
     let lay = |ui: &egui::Ui, mut j: LayoutJob, w: f32| { j.wrap.max_width = w; ui.painter().layout_job(j) };
+    let menu = |r: &egui::Response| { r.context_menu(|ui| if ui.button("Copy table").clicked() { ui.ctx().copy_text(as_text(rows)); ui.close(); }); };
     let cell = |r: usize, c: &Cell| job(&c.spans, size, r == 0, *TEXT);
     egui::Frame::new().fill(white(0.04)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -152,22 +173,19 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<Cell>], size: f32) {
         }
         for c in &mut cols { c.0 = c.0.clamp(COL_MIN, WORD_MAX).min(c.1); }
         let line = |ui: &egui::Ui, w: f32, a: f32| { let l = ui.max_rect().left(); ui.painter().hline(l..=l + w, ui.cursor().top(), Stroke::new(1.0, white(a))); };
-        let fit = widths(&cols, avail - CELL_GAP * (n - 1) as f32);
-        let Some(w) = fit.or_else(|| (n == 1 || rows.len() < 2).then(|| vec![((avail - CELL_GAP * (n - 1) as f32) / n as f32).max(1.0); n])) else {
-            // Too narrow for columns: each row as a small stack.
+        let Some(w) = widths(&cols, avail - CELL_GAP * (n - 1) as f32) else {
+            // Too narrow for columns: each row as a small stack (only the header so far, while a reply streams: its cells).
             ui.set_width(avail);
-            for (i, row) in rows[1..].iter().enumerate() {
+            let (head, body) = if rows.len() > 1 { (Some(&rows[0]), &rows[1..]) } else { (None, rows) };
+            for (i, row) in body.iter().enumerate() {
                 if i > 0 { line(ui, avail, 0.12); }
                 ui.add_space(6.0);
                 for (c, x) in row.iter().enumerate().filter(|(_, x)| !x.spans.is_empty()) {
-                    let mut spans: Vec<(String, Style)> = rows[0].get(c).map(|h| h.spans.iter().map(|(t, s)| (t.clone(), Style { bold: true, link: false, ..*s })).collect()).unwrap_or_default();
-                    if !spans.is_empty() { spans.push((": ".into(), Style { bold: true, ..Default::default() })); }
-                    let by = spans.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
-                    spans.extend(x.spans.iter().cloned());
-                    let links: Vec<_> = x.links.iter().map(|(s, u)| (s.start + by..s.end + by, u.clone())).collect();
-                    let g = lay(ui, job(&spans, size, false, *TEXT), avail);
+                    let x = stacked(head.and_then(|h| h.get(c)), x);
+                    let g = lay(ui, job(&x.spans, size, head.is_none(), *TEXT), avail);
                     let r = ui.add(egui::Label::new(g.clone()).selectable(true));
-                    link_click(ui, &r, &g, &links);
+                    link_click(ui, &r, &g, &x.links);
+                    menu(&r);
                     ui.add_space(2.0);
                 }
                 ui.add_space(4.0);
@@ -179,7 +197,8 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<Cell>], size: f32) {
             if r > 0 { line(ui, total, if r == 1 { 0.22 } else { 0.07 }); }
             let gs: Vec<_> = row.iter().enumerate().map(|(c, x)| lay(ui, cell(r, x), w[c])).collect();
             let h = gs.iter().map(|g| g.size().y).fold(size, f32::max);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(total, h + 10.0), Sense::hover());
+            let (rect, back) = ui.allocate_exact_size(Vec2::new(total, h + 10.0), Sense::click());
+            menu(&back);
             let mut left = rect.left();
             for (c, g) in gs.into_iter().enumerate() {
                 let at = egui::Rect::from_min_size(egui::pos2(left, rect.top() + 5.0), Vec2::new(w[c], h));
@@ -187,6 +206,7 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<Cell>], size: f32) {
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt((r, c)).max_rect(at).layout(egui::Layout::top_down(egui::Align::Min)));
                 let resp = child.add(egui::Label::new(g.clone()).selectable(true));
                 link_click(&child, &resp, &g, &row[c].links);
+                menu(&resp);
             }
         }
     });
@@ -246,6 +266,17 @@ mod tests {
         let Block::Table(rows) = &b[1] else { panic!() };
         assert!(rows[1][0].spans[0].1.bold && !rows[1][0].spans[1].1.bold && rows[1][1].spans[0].1.code);
         assert_eq!(rows[1][1].links, vec![(6..10, "https://x.y".to_string())]);
+    }
+
+    #[test]
+    fn table_copies_with_tabs_and_stacks_with_both_links() {
+        let b = parse("| [Issue](https://x.y/i) | Cost |\n|---|---|\n| see [one](https://x.y/1) | -5 |\n");
+        let Block::Table(rows) = &b[0] else { panic!() };
+        assert_eq!(as_text(rows), "Issue\tCost\nsee one\t-5");
+        let x = stacked(rows[0].first(), &rows[1][0]);
+        assert_eq!(x.spans.iter().map(|(t, _)| t.as_str()).collect::<String>(), "Issue: see one");
+        assert_eq!(x.links, vec![(0..5, "https://x.y/i".to_string()), (11..14, "https://x.y/1".to_string())]);
+        assert!(x.spans[0].1.link && x.spans[0].1.bold);
     }
 
     #[test]
