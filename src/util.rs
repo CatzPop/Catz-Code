@@ -411,8 +411,13 @@ pub fn git_branch_ttl(dir: &str, ttl: std::time::Duration) -> Option<String> {
 /// The git dir that the text of the `.git` file in `d` names (`gitdir: <path>`: a worktree, a submodule). None = none, or it lies on a network
 /// path or device that `d` itself isn't on: Windows signs in with the user's account to any host whose path is opened, and the file may be somebody else's.
 pub(crate) fn git_file_dir(d: &Path, text: &str) -> Option<PathBuf> {
-    use std::path::{Component, Prefix};
     let to = d.join(text.trim().strip_prefix("gitdir:")?.trim()); // (`join` takes a full path as it is)
+    // (`d` can be on a network drive with a letter: its real path names the share.)
+    (on_share_of(&to, d) || fs::canonicalize(d).is_ok_and(|d| on_share_of(&to, &d))).then_some(to)
+}
+/// Is `to` on a drive with a letter, or on the network share that `d` is on, too? Goes by the names alone: nothing is opened.
+pub(crate) fn on_share_of(to: &Path, d: &Path) -> bool {
+    use std::path::{Component, Prefix};
     // The share a path is on, lower case; "" = a drive of this PC.
     let share = |p: &Path| match p.components().next() {
         Some(Component::Prefix(x)) => match x.kind() {
@@ -423,8 +428,7 @@ pub(crate) fn git_file_dir(d: &Path, text: &str) -> Option<PathBuf> {
         },
         _ => if p.to_string_lossy().starts_with(['/', '\\']) { None } else { Some(String::new()) },
     };
-    // (`d` can be on a network drive with a letter: its real path names the share.)
-    share(&to).filter(|s| s.is_empty() || share(d).as_ref() == Some(s) || fs::canonicalize(d).is_ok_and(|d| share(&d).as_ref() == Some(s))).map(|_| to)
+    share(to).is_some_and(|s| s.is_empty() || share(d) == Some(s))
 }
 
 /// Current git branch of the repo that holds `dir`, read straight from .git/HEAD (no git process).

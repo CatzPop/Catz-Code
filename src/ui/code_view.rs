@@ -29,7 +29,7 @@ struct Kept { text: Arc<Disk>, base: Option<u64> }
 #[derive(Debug)]
 struct Clash { disk: Option<Arc<Disk>>, there: bool, say: String, ed: Editor }
 #[derive(Debug, Default)]
-struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, not "there is none". */ there: bool, /** Why there is no text to show. */ say: Option<String>, kept: Option<Kept>, clash: Option<Clash>,
+struct Doc { path: String, /** The disk may be asked for it: it isn't on another PC, or the user clicked "Open it" (`Desk::near`). */ yes: bool, ed: Option<Editor>, /** The text's base is a file, not "there is none". */ there: bool, /** Why there is no text to show. */ say: Option<String>, kept: Option<Kept>, clash: Option<Clash>,
     /// The editor of a file that is gone, for when it comes back: its undo steps and its scroll.
     was: Option<Editor>,
     /// What Claude is writing into the text right now, each call on top of those before it, and the calls that are over (they aren't put in again).
@@ -310,7 +310,7 @@ impl Doc {
 
 /// The open files, by normalised path.
 #[derive(Debug, Default)]
-struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tree_asked: HashMap<String, Instant>, sent: Vec<String>, asked: Option<Instant>, /** What was written down last, and when it may be again. */ wrote: (Vec<(String, u64, Option<u64>)>, Option<Instant>),
+struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tree_asked: HashMap<String, Instant>, sent: Vec<String>, asked: Option<Instant>, /** The real paths of chats' folders by what the chats call them; None = asked for. */ real: HashMap<String, Option<std::path::PathBuf>>, /** What was written down last, and when it may be again. */ wrote: (Vec<(String, u64, Option<u64>)>, Option<Instant>),
     /// What the threads have done, by file, and whom they wake.
     out: Arc<Mutex<Vec<(String, Vec<Ready>)>>>, wake: Option<egui::Context>,
     /// Files the user saved: the text before, and the one after (`Backend::user_saved`).
@@ -324,6 +324,7 @@ impl Desk {
     fn got(&mut self, g: Got) {
         match g {
             Got::Tree(dir, t) => { self.trees.insert(norm_path(&dir), t); }
+            Got::Real(dir, p) => { self.real.insert(norm_path(&dir), Some(p)); }
             Got::Read(p, r) => self.read(&norm_path(&p), r),
             Got::Anew(p, of) => if let Some(d) = self.docs.get_mut(&norm_path(&p)) { for l in &mut d.live { l.sure |= of.contains(&l.id); } },
             Got::Saved(p, s) => {
@@ -344,6 +345,21 @@ impl Desk {
                 }
             }
         }
+    }
+    /// May a file be opened for a chat in `cwd` without a click? Not one on a network share or a device path that the chat's folder isn't on itself: Windows
+    /// signs in with the user's account at any PC whose path is opened, and Claude may have the path from anywhere (a call that waits for its OK shows here, too).
+    fn near(&mut self, path: &str, cwd: &str, io: Option<&Files>) -> bool {
+        use std::path::Path;
+        if crate::util::on_share_of(Path::new(path), Path::new(cwd)) { return true; }
+        let k = norm_path(cwd);
+        if let Some(r) = self.real.get(&k) { return r.as_deref().is_some_and(|r| crate::util::on_share_of(Path::new(path), r)); }
+        if let Some(io) = io.filter(|_| Path::new(cwd).is_absolute()) { self.real.insert(k, None); io.ask(Ask::Real(cwd.into())); }
+        false
+    }
+    /// The files on screen, and those Claude writes in: the disk is asked for them.
+    fn watched(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.docs.values().filter(|d| d.yes).filter(|d| !d.live.is_empty() || d.seen.is_some_and(|t| t.elapsed() < Duration::from_millis(2500))).map(|d| d.path.clone()).collect();
+        v.sort(); v
     }
     /// The files with a call whose good result was heard just now are read once more: what was read before may be older than that, also if it is still on
     /// its way here. The answer names the calls, and each text that comes after it has them (`Live::sure`).
@@ -636,8 +652,7 @@ impl CodeUi {
         }
         for (path, old, new) in std::mem::take(&mut desk.saves) { b.user_saved(path, old, new); }
         for a in desk.anew() { files.ask(a); }
-        let mut want: Vec<String> = desk.docs.values().filter(|d| !d.live.is_empty() || d.seen.is_some_and(|t| t.elapsed() < Duration::from_millis(2500))).map(|d| d.path.clone()).collect();
-        want.sort();
+        let want = desk.watched();
         if want.is_empty() { desk.sent.clear(); } else if want != desk.sent || desk.asked.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { files.ask(Ask::Watch(want.clone())); (desk.sent, desk.asked) = (want, Some(Instant::now())); }
         // Files nobody looked at for long make room (never one with unsaved text).
         while desk.docs.len() > 60 { let Some(k) = desk.docs.iter().filter(|(_, d)| !d.unsaved() && d.saving.is_none() && d.todo.is_empty() && d.live.is_empty() && d.seen.is_none_or(|t| t.elapsed().as_secs() > 60)).min_by_key(|(_, d)| d.seen).map(|(k, _)| k.clone()) else { break }; desk.docs.remove(&k); }
@@ -687,7 +702,8 @@ fn words(ui: &egui::Ui, r: egui::Rect, s: &str) { let g = ui.painter().layout(s.
 pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd: &str, live: Option<&crate::chat::LiveView>) {
     let edits = snap.code.get(chat).cloned().unwrap_or_default();
     let wid = st.ids.get(chat).cloned().unwrap_or_else(|| chat.to_string()); // (for the ids of the widgets only)
-    let full = |p: &str| full_path(p, cwd);
+    let far_demo = st.fake.as_ref().is_some_and(|f| f.0 == "code-far"); // (every file on another PC)
+    let full = |p: &str| if far_demo { format!("\\\\build-pc\\work\\{}", basename(p)) } else { full_path(p, cwd) };
     let call = live.filter(|l| writes_file(l));
     let live = call.and_then(|l| l.path.as_deref()).map(full);
     let mut files: Vec<FileSum> = crate::code::files(&edits).into_iter().map(|f| FileSum { path: full(&f.path), ..f }).collect();
@@ -696,8 +712,9 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let busy = st.fake.is_some() || live.is_some() || snap.sessions.iter().any(|s| s.session_id == chat && s.level == Level::Busy);
     let claude = live.clone().or_else(|| files.first().map(|f| f.path.clone()));
     let at = claude.as_deref().filter(|_| busy).map(norm_path);
-    let (desk, io) = match &st.fake { Some((name, d)) => { fake_fill(&mut d.lock().unwrap(), name, cwd, &files); if name == "code-project" { for d in ["src", "tests"] { st.unfolded.insert(norm_path(&full(d))); } st.project.insert(chat.into()); } if name == "code-back" { st.pick.entry(chat.into()).or_insert(full("src/theme.rs")); } (d.clone(), None) } None => (st.real.clone(), st.files.clone()) };
+    let (desk, io) = match &st.fake { Some((name, d)) => { if !far_demo { fake_fill(&mut d.lock().unwrap(), name, cwd, &files); } if name == "code-project" { for d in ["src", "tests"] { st.unfolded.insert(norm_path(&full(d))); } st.project.insert(chat.into()); } if name == "code-back" { st.pick.entry(chat.into()).or_insert(full("src/theme.rs")); } (d.clone(), None) } None => (st.real.clone(), st.files.clone()) };
     let desk = &mut *desk.lock().unwrap();
+    if st.fake.is_some() && !far_demo { for d in desk.docs.values_mut() { d.yes = true; } } // (no disk behind them)
     ui.ctx().request_repaint_after(Duration::from_secs(1)); // the watch on the file ends without a frame now and then
 
     let area = ui.available_rect_before_wrap();
@@ -770,9 +787,11 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let mut lost = Doc { say: Some("This chat's folder isn't known, so this file can't be found.".into()), ..Default::default() };
     let is_lost = io.is_some() && !std::path::Path::new(&path).is_absolute();
     if !is_lost && !desk.docs.contains_key(&k) { desk.docs.insert(k.clone(), Doc { path: path.clone(), ..Default::default() }); ui.ctx().request_repaint(); }
+    let near = is_lost || desk.docs[&k].yes || desk.near(&path, cwd, io.as_deref());
     let d = if is_lost { &mut lost } else { desk.docs.get_mut(&k).unwrap() };
     if !is_lost && d.seen.is_none_or(|t| t.elapsed() > Duration::from_millis(2500)) { ui.ctx().request_repaint(); } // (watched from the next frame on)
     d.seen = Some(Instant::now());
+    d.yes |= near;
     // Claude's code goes into the text as it is typed out; a call that failed takes it out again.
     if let Some((l, f)) = call.filter(|_| live.as_deref().map(norm_path).as_ref() == Some(&k)).and_then(|l| Some((l, l.full.as_ref()?))) { st.typed(ui, chat, l); d.write(&l.id, l.name == "Write", f, st.typed.get(chat).map_or(l.total, |t| t.shown as usize), l.written.is_some()); }
     if !d.live.is_empty() && !d.again && st.fake.as_ref().is_some_and(|f| f.0 == "code-wait") { if let Some(e) = &mut d.ed { e.text.type_text("// my own note\n"); d.again = true; } }
@@ -818,6 +837,10 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         let r = ui.interact(nr, ui.make_persistent_id(("code-note", &wid)), if told { Sense::click() } else { Sense::hover() });
         if r.on_hover_text(if told { format!("{note}\n\nClick: hide this note") } else { waits.map_or(note, |w| w.1.into()) }).clicked() { d.told = None; }
     }
+    if !d.yes && d.ed.is_none() {
+        if far_file(ui, body, &(&wid, &k), d.kept.is_some(), &far_rows(&edits, call.filter(|_| live.as_deref().map(norm_path).as_ref() == Some(&k)), &|p| norm_path(&full(p)) == k)) { d.yes = true; ui.ctx().request_repaint(); }
+        return;
+    }
     let Some(e) = &mut d.ed else {
         let say = if live.as_deref().map(norm_path).as_ref() == Some(&k) && d.say.as_deref() == Some(GONE) { "Claude is writing this new file. It shows here as soon as it is on disk." } else { d.say.as_deref().unwrap_or("Opening…") };
         return words(ui, body, say);
@@ -862,6 +885,49 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     match settle { Some(true) => desk.keep(&k), Some(false) => desk.theirs(&k, true), None => {} }
     if out.save { if let Some(a) = desk.save(&k) { match (&io, a) { (Some(io), a) => io.ask(a), (None, Ask::Save { path, .. }) => desk.got(Got::Saved(path, Saved::Done(1))), _ => {} } } }
     if settle.is_some() || out.save { ui.ctx().request_repaint(); }
+}
+
+/// So many lines of a file that isn't opened show at most (the newest), and so much of each.
+const FAR_ROWS: usize = 2000;
+const FAR_LINE: usize = 1000;
+/// What the log has of the chat's calls to the file `is` says yes to, and the call that runs, as rows of a diff; '@' = a heading.
+fn far_rows<'a>(edits: &'a [crate::code::Edit], call: Option<&'a crate::chat::LiveView>, is: &dyn Fn(&str) -> bool) -> Vec<(char, &'a str)> {
+    use crate::code::State;
+    let mut out = vec![]; // (the last row first)
+    if let Some(l) = call.filter(|l| !edits.iter().any(|e| e.tool_id == l.id)) {
+        out.extend(l.code.split('\n').rev().map(|t| ('+', t)));
+        if let Some(o) = &l.old { out.extend(o.split('\n').rev().map(|t| ('-', t))); }
+        out.push(('@', "Claude's change now"));
+    }
+    for e in edits.iter().rev().filter(|e| is(&e.path)) {
+        if out.len() >= FAR_ROWS { break; }
+        for (i, h) in e.hunks.iter().enumerate().rev() { out.extend(h.lines.iter().rev().filter_map(|l| Some((l.chars().next()?, l.get(1..).unwrap_or(""))))); if i > 0 { out.push(('@', "…")); } }
+        out.push(('@', match e.state { State::Done => "Changed", State::Running => "Not done yet", State::Failed => "Didn't go through" }));
+    }
+    out.truncate(FAR_ROWS); out.reverse(); out
+}
+/// Instead of a file on another PC: why it isn't open, the button that opens it (true = clicked), and what Claude's calls say of it.
+fn far_file(ui: &mut egui::Ui, body: egui::Rect, id: &dyn std::fmt::Debug, kept: bool, rows: &[(char, &str)]) -> bool {
+    let mut say = "This file isn't on this PC's drives. Opening it can sign you in to the PC in its path, so it stays closed until you click. Below is what Claude's calls say.".to_string();
+    if kept { say += " Your unsaved text of it is kept and shows then, too."; }
+    let r = body.shrink2(Vec2::new(22.0, 6.0)).intersect(body);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(body));
+        ui.label(RichText::new(say).size(13.5).color(*DIM));
+        ui.add_space(6.0);
+        let open = button(ui, "Open it", Btn::Normal, false).clicked();
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let (font, w) = (egui::FontId::monospace(12.0), ui.available_width());
+        egui::ScrollArea::vertical().id_salt(("code-far", format!("{id:?}"))).auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, ROW, rows.len(), |ui, range| for (sign, t) in &rows[range] {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, ROW), Sense::hover());
+            let p = ui.painter_at(r);
+            let t = t.char_indices().nth(FAR_LINE).map_or(*t, |(i, _)| &t[..i]);
+            if *sign == '@' { p.text(r.left_center(), egui::Align2::LEFT_CENTER, t, egui::FontId::proportional(12.5), *DIM2); continue; }
+            code_line(&p, r, &font, 4.0, *sign, t, match sign { '-' => Some(alpha(BAD, 0.12)), '+' => Some(alpha(OK, 0.10)), _ => None }, false);
+        });
+        open
+    }).inner
 }
 
 fn short_in(path: &str, cwd: &str) -> bool { norm_path(path).strip_prefix(&norm_path(cwd)).is_some_and(|r| r.starts_with('\\')) }
@@ -1887,6 +1953,48 @@ mod tests {
             for f in &files { assert!(desk.docs[&norm_path(&f.path)].ed.is_some(), "{}", f.path); }
         } }
         assert!(later > 0, "no second chat with a file of its own: the demo shows nothing here");
+    }
+    /// A file on another PC isn't opened because Claude named it: its lines from the log show, and the button opens it. One on the chat's own share is.
+    /// (No disk thread here: the test would call that PC itself.)
+    #[test]
+    fn a_far_file_waits_for_a_click() {
+        let ctx = egui::Context::default(); let mut fonts = egui::FontDefinitions::default(); let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
+        // What the log has of the chat (a refused call stays in it), and the call that runs or waits for its OK.
+        let edit = |p: &str, state| crate::code::Edit { tool_id: "1".into(), tool: "Edit".into(), path: p.into(), state, hunks: vec![crate::code::Hunk { lines: vec!["-old words".into(), "+new words".into()], ..Default::default() }], ..Default::default() };
+        let call = |p: &str| crate::chat::LiveView { id: "2".into(), name: "Write".into(), path: Some(p.into()), code: "live words".into(), total: 10, lines: 1, full: Some(Arc::new((String::new(), "live words".into()))), ..Default::default() };
+        let frame = |st: &mut CodeUi, cwd: &str, logged: Option<&str>, live: Option<&str>, events: Vec<egui::Event>| -> String {
+            let mut snap = Snapshot::default(); if let Some(p) = logged { snap.code = Arc::new([("c".to_string(), Arc::new(vec![edit(p, crate::code::State::Failed)]))].into()); }
+            let live = live.map(call);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 600.0))), events, ..Default::default() };
+            let mut o = ctx.clone().run_ui(input, |ui| show(ui, &snap, st, "c", cwd, live.as_ref())); o.textures_delta.clear();
+            fn of(s: &egui::Shape, out: &mut String) { match s { egui::Shape::Text(t) => { *out += t.galley.text(); out.push('\n'); } egui::Shape::Vec(v) => for s in v { of(s, out); }, _ => {} } }
+            let mut t = String::new(); for s in &o.shapes { of(&s.shape, &mut t); } t
+        };
+        let asked = |st: &CodeUi| st.real.lock().unwrap().watched();
+        for far in [r"\\host\share\x.rs", "//host/share/x.rs", r"\\?\UNC\host\share\x.rs", "//?/UNC/host/share/x.rs", r"\\.\UNC\host\share\x.rs", r"\\?\GLOBALROOT\Device\Mup\host\share\x.rs", r"\\host\share\sub\..\x.rs"] {
+            for cwd in [r"C:\demo", r"\\nas\work\p", r"\\host\other\p"] {
+                let mut st = CodeUi::default();
+                for _ in 0..3 { let t = frame(&mut st, cwd, None, Some(far), vec![]); assert!(t.contains("live words") && t.contains("Open it"), "{t}"); assert!(asked(&st).is_empty(), "a running call: {far} from {cwd}"); }
+                let mut st = CodeUi::default();
+                for _ in 0..3 { let t = frame(&mut st, cwd, Some(far), None, vec![]); assert!(t.contains("old words") && t.contains("new words") && t.contains("Didn't go through"), "{t}"); assert!(asked(&st).is_empty(), "a refused call: {far} from {cwd}"); }
+            }
+        }
+        // Only the button opens it, and then it stays open, also after another file.
+        let far = r"\\host\share\x.rs"; let mut st = CodeUi::default(); let b = |x: f32, y: f32, pressed| egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut click = |st: &mut CodeUi, x: f32, y: f32| for e in [egui::Event::PointerMoved(egui::pos2(x, y)), b(x, y, true), b(x, y, false)] { frame(st, r"C:\demo", Some(far), None, vec![e]); };
+        click(&mut st, 100.0, 60.0); assert_eq!(st.pick["c"], far, "picked in the list"); assert!(asked(&st).is_empty(), "that shows its lines");
+        assert!((60..200).step_by(6).any(|y| { click(&mut st, 300.0, y as f32); !asked(&st).is_empty() }), "the button"); assert_eq!(asked(&st), [far]);
+        st.pick.clear(); frame(&mut st, r"C:\demo", None, Some(r"C:\demo\a.rs"), vec![]); frame(&mut st, r"C:\demo", None, Some(far), vec![]); assert!(asked(&st).iter().any(|p| p == far));
+        // A network drive with a letter, and the file by the share's own name (as git says it): the folder's real path tells.
+        let mut st = CodeUi::default(); st.real.lock().unwrap().got(Got::Real(r"Z:\p".into(), r"\\?\UNC\nas\work\p".into()));
+        frame(&mut st, r"Z:\p", None, Some(r"\\nas\work\p\a.rs"), vec![]); assert_eq!(asked(&st).len(), 1);
+        let mut st2 = CodeUi { real: Arc::new(Mutex::new(Desk { real: st.real.lock().unwrap().real.clone(), ..Default::default() })), ..Default::default() };
+        frame(&mut st2, r"Z:\p", None, Some(far), vec![]); assert!(asked(&st2).is_empty(), "another PC than the drive's");
+        // The project is there itself, or on a drive with a letter.
+        for (cwd, p) in [(r"\\nas\work\p", r"\\NAS\Work\p\a.rs"), (r"\\nas\work\p", "src/a.rs"), (r"\\?\UNC\nas\work\p", "//nas/work/p/a.rs"), (r"\\nas\work\p", r"C:\demo\a.rs"), (r"Z:\p", r"Z:\p\a.rs"), (r"Z:\p", "a.rs"), (r"C:\demo", r"\\?\C:\demo\a.rs")] {
+            let mut st = CodeUi::default(); frame(&mut st, cwd, None, Some(p), vec![]); assert_eq!(asked(&st).len(), 1, "{p} from {cwd}");
+        }
     }
     #[test]
     fn a_file_picked_before_the_folder_was_known() {
