@@ -1,5 +1,6 @@
 //! Claude's replies as Markdown, drawn so a click-and-drag selects like plain text: every paragraph, heading, list item,
-//! code block and table is ONE selectable label (egui_commonmark draws a label per inline piece, so a drag jumped between pieces).
+//! code block and table cell is ONE selectable label (egui_commonmark draws a label per inline piece, so a drag jumped between pieces).
+//! A table's columns share the pane's width and wrap inside their cells; a pane too narrow for that shows each row as "header: text" lines.
 use super::*;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -12,8 +13,13 @@ pub enum Block {
     /// A paragraph, heading (`head` 1..=6, 0 = none) or list item (`mark` = "•" / "3."), `depth` = list/quote nesting.
     Text { spans: Vec<(String, Style)>, links: Vec<(std::ops::Range<usize>, String)>, head: u8, mark: String, depth: usize, quote: bool },
     Code(String),
+    /// Rows of cells, the header first.
+    Table(Vec<Vec<Cell>>),
     Rule,
 }
+
+#[derive(Debug, PartialEq, Default)]
+pub struct Cell { pub spans: Vec<(String, Style)>, pub links: Vec<(std::ops::Range<usize>, String)> }
 
 /// Markdown -> blocks (pure; tested below).
 pub fn parse(text: &str) -> Vec<Block> {
@@ -24,7 +30,7 @@ pub fn parse(text: &str) -> Vec<Block> {
     let mut mark = String::new(); // the next text block's list marker
     let mut link: Option<(usize, String)> = None;
     let mut code: Option<String> = None;
-    let mut table: Option<Vec<Vec<String>>> = None;
+    let mut table: Option<Vec<Vec<Cell>>> = None;
     let chars = |s: &Vec<(String, Style)>| s.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
     let flush = |out: &mut Vec<Block>, spans: &mut Vec<(String, Style)>, links: &mut Vec<(std::ops::Range<usize>, String)>, mark: &mut String, head: u8, depth: usize, quote: usize| {
         while spans.last().is_some_and(|(t, _)| t.trim().is_empty()) { spans.pop(); }
@@ -36,17 +42,6 @@ pub fn parse(text: &str) -> Vec<Block> {
         let depth = if mark.is_empty() { lists.len() } else { lists.len().saturating_sub(1) } + quote;
         if let Some(c) = code.as_mut() {
             match ev { Event::Text(t) => c.push_str(&t), Event::End(TagEnd::CodeBlock) => { out.push(Block::Code(code.take().unwrap_or_default().trim_end_matches('\n').to_string())); } _ => {} }
-            continue;
-        }
-        if let Some(rows) = table.as_mut() {
-            match ev {
-                Event::Start(Tag::TableHead) | Event::Start(Tag::TableRow) => rows.push(vec![]),
-                Event::Start(Tag::TableCell) => { if let Some(r) = rows.last_mut() { r.push(String::new()); } }
-                Event::Text(t) | Event::Code(t) => { if let Some(c) = rows.last_mut().and_then(|r| r.last_mut()) { c.push_str(&t); } }
-                Event::SoftBreak | Event::HardBreak => { if let Some(c) = rows.last_mut().and_then(|r| r.last_mut()) { c.push(' '); } }
-                Event::End(TagEnd::Table) => { let rows = table.take().unwrap_or_default(); out.push(Block::Code(grid(&rows))); }
-                _ => {}
-            }
             continue;
         }
         match ev {
@@ -65,6 +60,14 @@ pub fn parse(text: &str) -> Vec<Block> {
             Event::End(TagEnd::Item) => flush(&mut out, &mut spans, &mut links, &mut mark, 0, depth, quote),
             Event::Start(Tag::CodeBlock(_)) => { flush(&mut out, &mut spans, &mut links, &mut mark, 0, depth, quote); code = Some(String::new()); }
             Event::Start(Tag::Table(_)) => { flush(&mut out, &mut spans, &mut links, &mut mark, 0, depth, quote); table = Some(vec![]); }
+            Event::Start(Tag::TableHead) | Event::Start(Tag::TableRow) => { if let Some(t) = table.as_mut() { t.push(vec![]); } }
+            Event::End(TagEnd::TableCell) => {
+                let cell = Cell { spans: std::mem::take(&mut spans), links: std::mem::take(&mut links) };
+                if let Some(r) = table.as_mut().and_then(|t| t.last_mut()) { r.push(cell); }
+            }
+            Event::End(TagEnd::Table) => out.push(Block::Table(table.take().unwrap_or_default())),
+            // The only way to break a line inside a cell.
+            Event::InlineHtml(t) if table.is_some() && matches!(&*t.to_ascii_lowercase(), "<br>" | "<br/>" | "<br />") => spans.push(("\n".into(), st)),
             Event::Start(Tag::Emphasis) => st.italic = true,
             Event::End(TagEnd::Emphasis) => st.italic = false,
             Event::Start(Tag::Strong) => st.bold = true,
@@ -86,17 +89,107 @@ pub fn parse(text: &str) -> Vec<Block> {
     out
 }
 
-/// A table as aligned monospace columns (copies as readable text).
-fn grid(rows: &[Vec<String>]) -> String {
-    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    let w: Vec<usize> = (0..cols).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|s| s.trim().chars().count()).max().unwrap_or(0)).collect();
-    let line = |r: &Vec<String>| (0..cols).map(|c| { let s = r.get(c).map_or("", |s| s.trim()); format!("{s}{}", " ".repeat(w[c] - s.chars().count())) }).collect::<Vec<_>>().join("  ").trim_end().to_string();
-    let mut out = vec![];
-    for (i, r) in rows.iter().enumerate() {
-        out.push(line(r));
-        if i == 0 && rows.len() > 1 { out.push(w.iter().map(|n| "─".repeat(*n)).collect::<Vec<_>>().join("  ")); }
+/// Spans as one text job. `strong`: all of it semibold (headings, a table's header).
+fn job(spans: &[(String, Style)], fsize: f32, strong: bool, base: Color32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    for (t, s) in spans {
+        let font = if s.code { egui::FontId::monospace(fsize - 1.5) } else if s.bold || strong { semibold(fsize) } else { egui::FontId::proportional(fsize) };
+        let color = if s.link { BUSY } else if s.code { Color32::from_rgb(0xf0, 0xb8, 0x9a) } else { base };
+        let mut f = TextFormat { font_id: font, color, italics: s.italic, ..Default::default() };
+        if s.code { f.background = white(0.07); }
+        if s.link { f.underline = Stroke::new(1.0, alpha(BUSY, 0.6)); }
+        if s.strike { f.strikethrough = Stroke::new(1.0, color); }
+        job.append(t, 0.0, f);
     }
-    out.join("\n")
+    job
+}
+
+/// The hand over a link in the label `r` (drawn from `g`), and its click.
+fn link_click(ui: &egui::Ui, r: &egui::Response, g: &egui::Galley, links: &[(std::ops::Range<usize>, String)]) {
+    let Some(p) = r.hover_pos() else { return };
+    let at = g.cursor_from_pos(p - r.rect.min).index.0;
+    let Some((_, url)) = links.iter().find(|(span, _)| span.contains(&at)) else { return };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    if r.clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(url)); }
+}
+
+/// Column widths for `avail` (gaps taken off): `cols` = (least, whole text on one line). Short columns keep their whole text, the long
+/// ones share the rest evenly. None = not even the least widths fit.
+fn widths(cols: &[(f32, f32)], avail: f32) -> Option<Vec<f32>> {
+    if cols.iter().map(|c| c.1).sum::<f32>() <= avail { return Some(cols.iter().map(|c| c.1).collect()); }
+    if cols.iter().map(|c| c.0).sum::<f32>() > avail { return None; }
+    let at = |level: f32| cols.iter().map(|c| level.clamp(c.0, c.1)).collect::<Vec<_>>();
+    let (mut lo, mut hi) = (0.0, avail);
+    for _ in 0..24 { let mid = (lo + hi) / 2.0; if at(mid).iter().sum::<f32>() <= avail { lo = mid; } else { hi = mid; } }
+    Some(at(lo))
+}
+
+const CELL_GAP: f32 = 18.0;
+/// A column that wraps is never narrower than this, and a longer word than `WORD_MAX` may be broken.
+const COL_MIN: f32 = 90.0;
+const WORD_MAX: f32 = 170.0;
+
+fn table(ui: &mut egui::Ui, rows: &[Vec<Cell>], size: f32) {
+    let n = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if n == 0 { return; }
+    let lay = |ui: &egui::Ui, mut j: LayoutJob, w: f32| { j.wrap.max_width = w; ui.painter().layout_job(j) };
+    let cell = |r: usize, c: &Cell| job(&c.spans, size, r == 0, *TEXT);
+    egui::Frame::new().fill(white(0.04)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let avail = ui.available_width();
+        let mut cols = vec![(0.0f32, 0.0f32); n];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, x) in row.iter().enumerate() {
+                let g = lay(ui, cell(r, x), f32::INFINITY);
+                let mut word = 0.0f32;
+                for line in &g.rows {
+                    let mut w = 0.0;
+                    for gl in &line.glyphs { if gl.chr.is_whitespace() { w = 0.0; } else { w += gl.advance_width; word = word.max(w); } }
+                }
+                let whole = g.size().x.ceil() + 1.0;
+                cols[c] = (cols[c].0.max(word.ceil() + 1.0), cols[c].1.max(whole));
+            }
+        }
+        for c in &mut cols { c.0 = c.0.clamp(COL_MIN, WORD_MAX).min(c.1); }
+        let line = |ui: &egui::Ui, w: f32, a: f32| { let l = ui.max_rect().left(); ui.painter().hline(l..=l + w, ui.cursor().top(), Stroke::new(1.0, white(a))); };
+        let fit = widths(&cols, avail - CELL_GAP * (n - 1) as f32);
+        let Some(w) = fit.or_else(|| (n == 1 || rows.len() < 2).then(|| vec![((avail - CELL_GAP * (n - 1) as f32) / n as f32).max(1.0); n])) else {
+            // Too narrow for columns: each row as a small stack.
+            ui.set_width(avail);
+            for (i, row) in rows[1..].iter().enumerate() {
+                if i > 0 { line(ui, avail, 0.12); }
+                ui.add_space(6.0);
+                for (c, x) in row.iter().enumerate().filter(|(_, x)| !x.spans.is_empty()) {
+                    let mut spans: Vec<(String, Style)> = rows[0].get(c).map(|h| h.spans.iter().map(|(t, s)| (t.clone(), Style { bold: true, link: false, ..*s })).collect()).unwrap_or_default();
+                    if !spans.is_empty() { spans.push((": ".into(), Style { bold: true, ..Default::default() })); }
+                    let by = spans.iter().map(|(t, _)| t.chars().count()).sum::<usize>();
+                    spans.extend(x.spans.iter().cloned());
+                    let links: Vec<_> = x.links.iter().map(|(s, u)| (s.start + by..s.end + by, u.clone())).collect();
+                    let g = lay(ui, job(&spans, size, false, *TEXT), avail);
+                    let r = ui.add(egui::Label::new(g.clone()).selectable(true));
+                    link_click(ui, &r, &g, &links);
+                    ui.add_space(2.0);
+                }
+                ui.add_space(4.0);
+            }
+            return;
+        };
+        let total = w.iter().sum::<f32>() + CELL_GAP * (n - 1) as f32;
+        for (r, row) in rows.iter().enumerate() {
+            if r > 0 { line(ui, total, if r == 1 { 0.22 } else { 0.07 }); }
+            let gs: Vec<_> = row.iter().enumerate().map(|(c, x)| lay(ui, cell(r, x), w[c])).collect();
+            let h = gs.iter().map(|g| g.size().y).fold(size, f32::max);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(total, h + 10.0), Sense::hover());
+            let mut left = rect.left();
+            for (c, g) in gs.into_iter().enumerate() {
+                let at = egui::Rect::from_min_size(egui::pos2(left, rect.top() + 5.0), Vec2::new(w[c], h));
+                left += w[c] + CELL_GAP;
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt((r, c)).max_rect(at).layout(egui::Layout::top_down(egui::Align::Min)));
+                let resp = child.add(egui::Label::new(g.clone()).selectable(true));
+                link_click(&child, &resp, &g, &row[c].links);
+            }
+        }
+    });
 }
 
 /// Draws the blocks into `ui` (width already set by the caller). Links open on a click that didn't select anything.
@@ -106,6 +199,7 @@ pub fn show(ui: &mut egui::Ui, text: &str, size: f32) {
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 { ui.add_space(match b { Block::Text { head, .. } if *head > 0 => size * 0.7, Block::Text { mark, .. } if !mark.is_empty() => 2.0, _ => size * 0.5 }); }
         match b {
+            Block::Table(rows) => { ui.push_id(("table", i), |ui| table(ui, rows, size)); }
             Block::Rule => { ui.separator(); }
             Block::Code(c) => {
                 egui::Frame::new().fill(white(0.04)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -115,16 +209,7 @@ pub fn show(ui: &mut egui::Ui, text: &str, size: f32) {
             }
             Block::Text { spans, links, head, mark, depth, quote } => {
                 let fsize = match head { 1 => size + 5.0, 2 => size + 3.0, 3 => size + 1.5, _ => size };
-                let mut job = LayoutJob::default();
-                for (t, s) in spans {
-                    let font = if s.code { mono(fsize - 1.5) } else if s.bold || *head > 0 { semibold(fsize) } else { egui::FontId::proportional(fsize) };
-                    let color = if s.link { BUSY } else if s.code { Color32::from_rgb(0xf0, 0xb8, 0x9a) } else if *quote { *DIM } else { *TEXT };
-                    let mut f = TextFormat { font_id: font, color, italics: s.italic, ..Default::default() };
-                    if s.code { f.background = white(0.07); }
-                    if s.link { f.underline = Stroke::new(1.0, alpha(BUSY, 0.6)); }
-                    if s.strike { f.strikethrough = Stroke::new(1.0, color); }
-                    job.append(t, 0.0, f);
-                }
+                let mut job = job(spans, fsize, *head > 0, if *quote { *DIM } else { *TEXT });
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if *depth > 0 { ui.add_space(*depth as f32 * 18.0); }
@@ -134,11 +219,7 @@ pub fn show(ui: &mut egui::Ui, text: &str, size: f32) {
                     let galley = if links.is_empty() { None } else { Some(ui.painter().layout_job(job.clone())) };
                     let r = ui.add(egui::Label::new(job).wrap().selectable(true));
                     let Some(g) = galley else { return };
-                    let Some(p) = r.hover_pos() else { return };
-                    let at = g.cursor_from_pos(p - r.rect.min).index.0;
-                    let Some((_, url)) = links.iter().find(|(span, _)| span.contains(&at)) else { return };
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    if r.clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(url)); }
+                    link_click(ui, &r, &g, links);
                 });
             }
         }
@@ -148,14 +229,31 @@ pub fn show(ui: &mut egui::Ui, text: &str, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn texts(b: &[Block]) -> Vec<String> { b.iter().map(|b| match b { Block::Text { spans, mark, .. } => format!("{mark}|{}", spans.iter().map(|(t, _)| t.as_str()).collect::<String>()), Block::Code(c) => format!("code|{c}"), Block::Rule => "rule".into() }).collect() }
+    fn texts(b: &[Block]) -> Vec<String> { b.iter().map(|b| match b { Block::Text { spans, mark, .. } => format!("{mark}|{}", spans.iter().map(|(t, _)| t.as_str()).collect::<String>()), Block::Code(c) => format!("code|{c}"), Block::Table(rows) => format!("table|{}", rows.iter().map(|r| r.iter().map(|c| c.spans.iter().map(|(t, _)| t.as_str()).collect::<String>()).collect::<Vec<_>>().join(";")).collect::<Vec<_>>().join("/")), Block::Rule => "rule".into() }).collect() }
 
     #[test]
     fn one_block_per_paragraph_item_and_code() {
         let b = parse("# Title\n\nSome **bold** and `code`\nnext line.\n\n- one\n- two\n  1. inner\n\n```rust\nfn x() {}\n```\n\n---\n\n| a | bb |\n|---|---|\n| ccc | d |\n");
-        assert_eq!(texts(&b), vec!["|Title", "|Some bold and code next line.", "•|one", "•|two", "1.|inner", "code|fn x() {}", "rule", "code|a    bb\n───  ──\nccc  d"]);
+        assert_eq!(texts(&b), vec!["|Title", "|Some bold and code next line.", "•|one", "•|two", "1.|inner", "code|fn x() {}", "rule", "table|a;bb/ccc;d"]);
         assert!(matches!(&b[0], Block::Text { head: 1, .. }));
         assert!(matches!(&b[4], Block::Text { depth: 1, .. }));
+    }
+
+    #[test]
+    fn table_cells_keep_their_style_and_links() {
+        let b = parse("before\n\n| Part | Where |\n|---|---|\n| **bold** x | `a.rs`, [docs](https://x.y) |\n| one<br>two | |\n\nafter **b**\n");
+        assert_eq!(texts(&b), vec!["|before", "table|Part;Where/bold x;a.rs, docs/one\ntwo;", "|after b"]);
+        let Block::Table(rows) = &b[1] else { panic!() };
+        assert!(rows[1][0].spans[0].1.bold && !rows[1][0].spans[1].1.bold && rows[1][1].spans[0].1.code);
+        assert_eq!(rows[1][1].links, vec![(6..10, "https://x.y".to_string())]);
+    }
+
+    #[test]
+    fn table_columns_share_the_width() {
+        assert_eq!(widths(&[(20.0, 20.0), (30.0, 50.0)], 400.0), Some(vec![20.0, 50.0]), "a small table stays compact");
+        let w = widths(&[(90.0, 120.0), (90.0, 700.0), (90.0, 500.0)], 520.0).unwrap();
+        assert!(w[0] == 120.0 && (w[1] - 200.0).abs() < 0.1 && (w[2] - 200.0).abs() < 0.1, "{w:?}");
+        assert!(widths(&[(90.0, 100.0), (170.0, 900.0), (90.0, 90.0)], 349.0).is_none(), "too narrow: stacked rows");
     }
 
     #[test]
