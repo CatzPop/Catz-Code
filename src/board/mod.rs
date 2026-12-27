@@ -333,28 +333,37 @@ pub fn note_file(board: bool) -> Option<PathBuf> {
 pub struct Cache {
     boards: std::collections::HashMap<String, (Stamp, std::sync::Arc<Board>)>,
     unread: std::collections::HashSet<String>,
+    /// The projects without a board file, since the first look that found none.
+    missing: std::collections::HashMap<String, std::time::Instant>,
 }
+/// A board file counts as gone when it is still gone after this long: an editor that saves by delete and create, or a `git switch`, takes it away for a moment.
+pub(crate) const GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 /// A file's last change and size; None = the file system doesn't say.
 type Stamp = Option<(std::time::SystemTime, u64)>;
 
 impl Cache {
     pub fn load(&mut self, projects: &[String]) -> std::collections::HashMap<String, std::sync::Arc<Board>> {
-        self.load_with(projects, &|p| near(p).and_then(|_| std::fs::metadata(p)).map(|m| m.modified().ok().map(|t| (t, m.len()))), &|p| read_file(p))
+        self.load_with(projects, &|p| near(p).and_then(|_| std::fs::metadata(p)).map(|m| m.modified().ok().map(|t| (t, m.len()))), &|p| read_file(p), std::time::Instant::now())
     }
-    /// The projects whose board is there but couldn't be read even once yet, so `load` leaves them out: what is remembered about them must
+    /// The projects whose board is there but couldn't be read even once yet, or whose file may be back in a moment, so `load` leaves them out: what is remembered about them must
     /// be kept.
     pub fn unread(&self) -> std::collections::HashSet<String> { self.unread.clone() }
-    fn load_with(&mut self, projects: &[String], stat: &dyn Fn(&Path) -> std::io::Result<Stamp>, read: &dyn Fn(&Path) -> std::io::Result<String>) -> std::collections::HashMap<String, std::sync::Arc<Board>> {
+    fn load_with(&mut self, projects: &[String], stat: &dyn Fn(&Path) -> std::io::Result<Stamp>, read: &dyn Fn(&Path) -> std::io::Result<String>, now: std::time::Instant) -> std::collections::HashMap<String, std::sync::Arc<Board>> {
         self.boards.retain(|k, _| projects.contains(k));
+        self.missing.retain(|k, _| projects.contains(k));
         self.unread.clear();
         let mut out = std::collections::HashMap::new();
         for proj in projects {
             let p = path_for(proj);
-            let new = match stat(&p) {
-                // Only a file that is really gone takes its board with it.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => { self.boards.remove(proj); continue }
+            let found = stat(&p);
+            // Only a file that is really gone takes its board with it.
+            if found.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                let since = *self.missing.entry(proj.clone()).or_insert(now);
+                if now.duration_since(since) >= GONE_AFTER { self.boards.remove(proj); continue }
+            } else { self.missing.remove(proj); }
+            let new = match found {
                 Ok(stamp) if stamp.is_some() && self.boards.get(proj).is_some_and(|b| b.0 == stamp) => None,
-                // Read errors (mid-write, locked, no access) keep the last good copy until the next tick.
+                // Read errors (mid-write, locked, no access, not there for a moment) keep the last good copy until the next tick.
                 stamp => stamp.ok().and_then(|stamp| read(&p).ok().map(|raw| (stamp, std::sync::Arc::new(parse_in(&raw, proj))))),
             };
             if let Some(b) = new { self.boards.insert(proj.clone(), b); }
@@ -378,29 +387,42 @@ mod tests {
         let locked = |_: &Path| Err(Error::from(K::PermissionDenied));
         let steps = |m: std::collections::HashMap<String, std::sync::Arc<Board>>| m.get("P").map(|b| b.steps.len());
 
+        let (now, gone) = (std::time::Instant::now(), |_: &Path| Err(Error::from(K::NotFound)));
+        let later = |secs: u64| now + std::time::Duration::from_secs(secs);
+
         let mut c = Cache::default();
-        assert_eq!(steps(c.load_with(&p, &there(1), &text)), Some(1));
-        assert_eq!(steps(c.load_with(&p, &there(2), &locked)), Some(1), "read fails: the last copy");
-        assert_eq!(steps(c.load_with(&p, &|_| Err(Error::from(K::PermissionDenied)), &text)), Some(1), "even its date can't be read: the last copy");
+        assert_eq!(steps(c.load_with(&p, &there(1), &text, now)), Some(1));
+        assert_eq!(steps(c.load_with(&p, &there(2), &locked, now)), Some(1), "read fails: the last copy");
+        assert_eq!(steps(c.load_with(&p, &|_| Err(Error::from(K::PermissionDenied)), &text, now)), Some(1), "even its date can't be read: the last copy");
         assert!(c.unread().is_empty(), "there is a copy to go by");
-        assert_eq!(steps(c.load_with(&p, &|_| Err(Error::from(K::NotFound)), &text)), None, "the file is gone: so is the board");
+        // Gone for a moment, twice: the last copy. Still gone after `GONE_AFTER`: so is the board, until there is a file again.
+        for from in [0, 60] {
+            for s in [0, 9] { assert_eq!(steps(c.load_with(&p, &gone, &text, later(from + s))), Some(1), "{s} s"); }
+            assert_eq!(steps(c.load_with(&p, &there(3), &text, later(from + 9))), Some(1), "it is back");
+        }
+        assert_eq!(steps(c.load_with(&p, &gone, &text, later(100))), Some(1));
+        for s in [110, 111] { assert_eq!(steps(c.load_with(&p, &gone, &text, later(s))), None, "the file is gone: so is the board"); assert!(c.unread().is_empty()); }
+        assert_eq!(steps(c.load_with(&p, &there(4), &text, later(112))), Some(1));
+        assert_eq!(steps(c.load_with(&p, &gone, &text, later(113))), Some(1), "a new absence");
         assert!(c.unread().is_empty());
 
         // The first read after a start fails: no board to show, but not a project without one either.
         for stat_fails in [false, true] {
             let mut c = Cache::default();
             let stat = |_: &Path| if stat_fails { Err(Error::from(K::PermissionDenied)) } else { Ok(at(1)) };
-            assert_eq!(steps(c.load_with(&p, &stat, &locked)), None);
+            assert_eq!(steps(c.load_with(&p, &stat, &locked, now)), None);
             assert!(c.unread().contains("P"), "stat fails: {stat_fails}");
-            assert_eq!(steps(c.load_with(&p, &there(1), &text)), Some(1), "read at last");
+            assert_eq!(steps(c.load_with(&p, &there(1), &text, now)), Some(1), "read at last");
             assert!(c.unread().is_empty());
         }
         let mut c = Cache::default();
-        c.load_with(&p, &there(1), &locked);
-        c.load_with(&p, &|_| Err(Error::from(K::NotFound)), &text);
+        c.load_with(&p, &there(1), &locked, now);
+        c.load_with(&p, &gone, &text, now);
+        assert!(c.unread().contains("P"), "gone at the first looks after a start: it may be back in a moment");
+        c.load_with(&p, &gone, &text, later(10));
         assert!(c.unread().is_empty(), "deleted meanwhile");
-        c.load_with(&p, &there(1), &locked);
-        c.load_with(&none, &there(1), &locked);
+        c.load_with(&p, &there(1), &locked, now);
+        c.load_with(&none, &there(1), &locked, now);
         assert!(c.unread().is_empty(), "the project was removed");
     }
 

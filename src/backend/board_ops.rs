@@ -643,7 +643,7 @@ impl Backend {
         }
         // With a reviewer every finished step is gated, not only the ones with a check (two small file reads, before the lock).
         let judge = !boards.is_empty() && judge_on();
-        // A board that is there but couldn't be read yet (locked at the start) keeps the gates and the queue loaded for it.
+        // A board that is there but couldn't be read yet (locked at the start), or whose file is away for a moment (`board::GONE_AFTER`), keeps the gates and the queue loaded for it.
         let unread = self.boards.lock().unwrap().unread();
         // How each step chat that failed ended (before the lock; the summaries `build_state` just made).
         let failed_ends: HashMap<&str, crate::gate::End> = chats.values().flat_map(|c| c.values()).filter(|c| c.1 == crate::board::ChatState::Failed).map(|(sid, _)| {
@@ -2630,6 +2630,23 @@ mod tests {
         until("it runs after the click", &|| ran(&zip) && ticked(&zip, 1));
         until("nothing waits after it", &|| b.snapshot.read().unwrap().board_auto.trust_waits.is_empty());
 
+        // One whose real path Windows can't tell, as on some RAM disks: the same, though git stays off there.
+        let ram = home.join("ram"); fs::create_dir(&ram).unwrap(); fs::write(ram.join("BOARD.md"), "# Board: t\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n").unwrap();
+        crate::trust::tests::NO_REAL.lock().unwrap().push(ram.clone());
+        let ram = ram.to_string_lossy().into_owned();
+        all.push(Project { name: "ram".into(), path: ram.clone() }); save_projects(&all).unwrap();
+        b.board_check_rerun(&ram, 1);
+        until("the board asks there too", &|| { b.poke(); assert!(!ran(&ram), "it ran without a yes"); b.snapshot.read().unwrap().board_auto.trust_waits.get(&ram).is_some_and(|w| w[&1].as_ref().is_some_and(|f| f.why == crate::trust::ASK_HERE)) });
+        // Its BOARD.md is away for a moment, at several looks: the check waits on. (On a PC so busy that it was away too long, it is asked for again.)
+        let (file, away) = (crate::board::path_for(&ram), home.join("away.md")); let t = Instant::now(); fs::rename(&file, &away).unwrap();
+        for _ in 0..3 { let s = b.snapshot.read().unwrap().clone(); until("another look", &|| { b.poke(); !Arc::ptr_eq(&s, &b.snapshot.read().unwrap()) }); }
+        let kept = gate(&ram, 1).is_some_and(|g| g.phase == P::Queued) && b.snapshot.read().unwrap().boards.contains_key(&ram);
+        fs::rename(&away, &file).unwrap();
+        if t.elapsed() < crate::board::GONE_AFTER { assert!(kept, "forgotten"); } else { b.board_check_rerun(&ram, 1); }
+        b.trust_folder(&ram, &ram);
+        until("it runs there after the click", &|| ran(&ram) && ticked(&ram, 1));
+        until("nothing waits there", &|| b.snapshot.read().unwrap().board_auto.trust_waits.is_empty());
+
         // A file in a trusted project leads to another PC: its checks wait too, and run when it is gone. (`one` ran all the while.)
         for p in [&new, &far] { fs::remove_file(std::path::Path::new(p).join("ran.txt")).unwrap(); fs::create_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
         let known = b.git_status_of(&new).unwrap(); assert!(!known.ask);
@@ -2694,7 +2711,6 @@ mod tests {
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(tree_ran() == [false; 3] && ticked(&tree, 2) && !tp.join("late.txt").exists() && [1, 2].iter().all(|id| paused(&tree, *id, crate::board::MERGE_WAITS)));
         // BOARD.md can't be read when its merge is tried: that is kept beside the wait, and the merge comes all the same.
-        // (Locked, not moved away: a tick that finds no file forgets the board, and the merges that wait with it.)
         { let held = crate::util::hold_locked(&crate::board::path_for(&tree));
           b.board_merge_due(&tree, 1);
           { let mem = b.board_mem.lock().unwrap(); assert!(mem[&tree].undone_stands(1) && mem[&tree].merge_stands(1)); }
