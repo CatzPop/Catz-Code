@@ -257,6 +257,8 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
         Level::Ready | Level::Done => { push(FeedKind::Tool, "Bash: cargo test".into(), 6, true); push(FeedKind::Claude, format!("{}\n\nAll tests pass. I kept the change to the files above and left the rest alone.", act.trim_start_matches("Done: ").trim_start_matches("Finished ")), 7, true); }
         Level::Failed => push(FeedKind::Claude, "You've hit your session limit · resets 6:50am".into(), 6, true),
     }
+    // `CATZ_DEMO_SAY=<markdown>`: one more reply with that text, to look at how a reply is drawn.
+    if let Ok(t) = std::env::var("CATZ_DEMO_SAY") { push(FeedKind::Claude, t, 8, true); }
     let mut stats = crate::transcript::Stats::default();
     for f in &items { match f.kind { FeedKind::User => stats.prompts += 1, FeedKind::Claude => stats.replies += 1, FeedKind::Tool => match tool_cat(&f.text) { ToolCat::Command => stats.commands += 1, ToolCat::Read => { stats.reads += 1; stats.files_read += 1 } ToolCat::Edit => { stats.edits += 1; stats.files_changed += 1 } ToolCat::Search => stats.searches += 1, _ => stats.other += 1 } } }
     stats.first_ts = t0;
