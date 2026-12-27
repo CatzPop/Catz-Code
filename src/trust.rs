@@ -1,7 +1,7 @@
 //! "Do you trust this folder?": the app runs git in a folder only after the user said so once, with the button in the Git pane, or on its board where there is no git or where it is a repo in a step's worktree (`Backend::trust_folder`).
 //! A repo's `.git/config` names programs that git starts, and a folder from an archive can bring its own.
 //! `check` (with `git::far` in `git::may_run`) stands in front of every git the app starts (`git::git`, `worktree::git_within`, `changes::git_out` and `diff`, `board_ops::git_read`), so no
-//! caller can forget it. A board's `Check:` command waits for the same yes, in a folder without git too (`holds_checks`, `AutoMem::untrusted`). A repo inside a trusted one is asked for by itself (`granted`, `git::links`). The list is `trusted-folders.json` in the data folder, by real path (`named`). Nothing else writes it: no phone route, no chat, no file in a project.
+//! caller can forget it. A board's `Check:` command waits for the same yes, in a folder without git too (`holds_checks`, `AutoMem::untrusted`). A repo inside a trusted one is asked for by itself (`granted`, `git::links`). The list is `trusted-folders.json` in the data folder, by real path, and `trusted-by-name.json` beside it for the folders that have none (`named`). Nothing else writes them: no phone route, no chat, no file in a project.
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -15,6 +15,9 @@ pub(crate) const ASK_HERE: &str = "Its command comes from this folder's BOARD.md
 /// nothing is trusted, and the next look tries again. `saved` = the file has them (or is there already).
 struct List { dirs: Option<Vec<PathBuf>>, saved: bool }
 static LIST: Mutex<List> = Mutex::new(List { dirs: None, saved: false });
+/// The folders without a real path to know them by (`named`), whose board's checks may run. Kept apart, so that no git ever goes by them.
+static BY_NAME: Mutex<List> = Mutex::new(List { dirs: None, saved: false });
+fn by_name_file() -> PathBuf { crate::util::data_dir().join("trusted-by-name.json") }
 fn file() -> PathBuf { crate::util::data_dir().join("trusted-folders.json") }
 
 /// What the file says. Ok(None) = there is none yet, Ok(Some(None)) = it is damaged, Err = it can't be read now: neither must pass for "none yet".
@@ -46,20 +49,28 @@ fn settle_in(l: &mut List, file: &Path, projects: &Path, tries: u32, save: bool)
     Ok(())
 }
 
-/// `dir` as the list has it, and whether that is its real path. Windows can't tell the real path of every folder (some RAM disks, a drive without a letter): one that is there all the same goes by the path it was given with.
-/// Such a yes only lets the board's checks run (`holds_checks`). Git stays off: which repo it would use, past a link say, can't be told there.
+/// `dir` as a list has it, and whether that is its real path. Windows can't tell the real path of every folder (some RAM disks, a drive without a letter): one that is there all the same goes by the path it was given with.
+/// Such a yes only lets the board's checks run (`holds_checks`, `BY_NAME`). Git stays off: which repo it would use, past a link say, can't be told there.
 fn named(dir: &Path) -> std::io::Result<(PathBuf, bool)> {
-    match real(dir) { Ok(d) => Ok((d, true)), Err(e) => if dir.is_dir() { Ok((std::path::absolute(dir)?, false)) } else { Err(e) } }
+    // (Looked at twice: the folder can have come back in between.)
+    match real(dir) { Err(e) if !passing(&e) && dir.is_dir() => real(dir).map(|d| (d, true)).or_else(|_| Ok((std::path::absolute(dir)?, false))), r => r.map(|d| (d, true)) }
 }
+/// No access, in use, not ready, or the network: that says nothing about the drive, and a yes by name wouldn't count any more a moment later.
+fn passing(e: &std::io::Error) -> bool { matches!(e.raw_os_error(), Some(5 | 21 | 32 | 33 | 51 | 53 | 54 | 55 | 59 | 64 | 65 | 67 | 121 | 1231 | 1232)) }
 fn real(dir: &Path) -> std::io::Result<PathBuf> {
     #[cfg(test)] if tests::NO_REAL.lock().unwrap().iter().any(|d| dir.starts_with(d)) { return Err(std::io::ErrorKind::NotFound.into()); }
     std::fs::canonicalize(dir)
 }
 
-/// The user's click: git may run in `dir` from now on.
-pub(crate) fn grant(dir: &str) -> Result<(), String> { grant_in(&file(), &mut LIST.lock().unwrap_or_else(|e| e.into_inner()), dir) }
-fn grant_in(file: &Path, known: &mut List, dir: &str) -> Result<(), String> {
-    let real = named(Path::new(dir)).map_err(|e| format!("{dir} can't be opened: {e}"))?.0;
+/// The user's click: git may run in `dir` from now on, or only its board's checks (`named`).
+pub(crate) fn grant(dir: &str) -> Result<(), String> {
+    let (at, sure) = as_named(dir)?;
+    let (file, list) = if sure { (file(), &LIST) } else { (by_name_file(), &BY_NAME) };
+    grant_at(&file, &mut list.lock().unwrap_or_else(|e| e.into_inner()), dir, at)
+}
+fn as_named(dir: &str) -> Result<(PathBuf, bool), String> { named(Path::new(dir)).map_err(|e| format!("{dir} can't be opened: {e}")) }
+#[cfg(test)] fn grant_in(file: &Path, known: &mut List, dir: &str) -> Result<(), String> { grant_at(file, known, dir, as_named(dir)?.0) }
+fn grant_at(file: &Path, known: &mut List, dir: &str, real: PathBuf) -> Result<(), String> {
     if real.to_str().is_none() { return Err(format!("{dir} has a name that can't be saved")); }
     // (The file first: another copy of the app can have added to it.)
     let mut list = match saved(file, crate::util::LOAD_TRIES)? {
@@ -100,8 +111,10 @@ pub(crate) fn asks(dir: &Path) -> bool { check(dir).is_err() && real(dir).is_ok_
 /// Do the checks of the board in the project folder `dir` wait for the user's yes? With git or without: a project from a zip often has no `.git`, and its BOARD.md names commands all the same.
 /// Without git, or where it stays off (`named`), the yes has to be to this very folder: one unpacked in a trusted folder is somebody else's all the same, as a repo in there is (`allowed`).
 pub(crate) fn holds_checks(dir: &Path) -> bool {
-    let Ok((real, sure)) = named(dir) else { return false }; // (not there: nothing runs)
-    if sure && repo_of(&real).is_some() { check(dir).is_err() } else { list().is_some_and(|l| !l.contains(&real)) }
+    let Some(list) = list() else { return false };
+    // (Not there, or no telling now: held. The board stays for a moment when its folder is away, `board::GONE_AFTER`, and the folder can be back when the check starts.)
+    let Ok((at, sure)) = named(dir) else { return true };
+    if !sure { !by_name().contains(&at) } else if repo_of(&at).is_some() { check(dir).is_err() } else { !list.contains(&at) }
 }
 /// No git in `dir` or above it, or none that can be told (`named`): its Git pane can't ask, so the board does (`ASK_HERE`).
 pub(crate) fn no_repo(dir: &Path) -> bool { named(dir).is_ok_and(|(d, sure)| !sure || repo_of(&d).is_none()) }
@@ -116,6 +129,13 @@ fn list() -> Option<Vec<PathBuf>> {
         if l.dirs.is_none() || !l.saved { let _ = settle_in(&mut l, &file(), &crate::util::data_dir().join("projects.json"), 1, !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed)); }
         Some(l.dirs.clone().unwrap_or_default())
     }
+}
+fn by_name() -> Vec<PathBuf> {
+    #[cfg(test)] if std::env::var_os("CATZ_GATE_HOME").is_none() { return tests::NAMED.with_borrow(|t| t.clone()); }
+    let mut l = BY_NAME.lock().unwrap_or_else(|e| e.into_inner());
+    // (None yet = an empty one. One that can't be read now or is damaged trusts nothing.)
+    if l.dirs.is_none() { *l = match saved(&by_name_file(), 1) { Ok(dirs) => List { dirs: dirs.unwrap_or(Some(vec![])), saved: true }, Err(_) => List { dirs: None, saved: true } }; }
+    l.dirs.clone().unwrap_or_default()
 }
 /// The trusted folders that lie on another PC's share: a link of the user's own can lead there.
 fn on_shares() -> Vec<PathBuf> { list().unwrap_or_default().into_iter().filter(|d| plain(d).to_string_lossy().starts_with(r"\\")).collect() }
@@ -172,6 +192,10 @@ pub(crate) mod tests {
     thread_local! {
         /// The trusted folders of this test's thread. None = it is about something else: git runs everywhere.
         pub(crate) static TRUSTED: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+    }
+    thread_local! {
+        /// The same for `BY_NAME`.
+        pub(super) static NAMED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(vec![]) };
     }
     /// Folders whose real path Windows can't tell, as on some RAM disks (for every thread: each test adds its own).
     pub(crate) static NO_REAL: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
@@ -355,7 +379,7 @@ pub(crate) mod tests {
         assert!(!holds_checks(&d.join("sub")), "a part of a trusted repo");
         std::fs::remove_dir(d.join(".git")).unwrap();
         only(&[]);
-        assert!(!holds_checks(&d.join("missing")), "nothing runs there");
+        assert!(holds_checks(&d.join("missing")), "it can be back when the check starts");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -366,16 +390,19 @@ pub(crate) mod tests {
         NO_REAL.lock().unwrap().push(p.clone());
         for git in [false, true] {
             if git { std::fs::create_dir(p.join(".git")).unwrap(); }
-            only(&[]);
+            only(&[]); NAMED.take();
             assert!(holds_checks(&p) && no_repo(&p) && !asks(&p), "git: {git}");
             let (file, mut known) = (d.join(format!("trusted-{git}.json")), List { dirs: Some(vec![]), saved: true });
             grant_in(&file, &mut known, &p.to_string_lossy()).unwrap();
             assert!(saved(&file, 1) == Ok(Some(known.dirs.clone())));
-            TRUSTED.set(known.dirs.clone());
+            assert_eq!(as_named(&p.to_string_lossy()), Ok((p.clone(), false)), "kept apart from the folders git goes by");
+            NAMED.set(known.dirs.clone().unwrap());
             assert!(!holds_checks(&p) && holds_checks(&p.join("sub")), "a yes to this very folder");
             assert!(check(&p).is_err() && !granted(&p), "no git there");
-            assert!(grant_in(&file, &mut known, &p.join("missing").to_string_lossy()).is_err() && !holds_checks(&p.join("missing")), "nothing runs there");
+            assert!(grant_in(&file, &mut known, &p.join("missing").to_string_lossy()).is_err());
         }
+        // Nor does a passing error make a yes that wouldn't count later.
+        assert!([5, 32, 53].iter().all(|c| passing(&std::io::Error::from_raw_os_error(*c))) && ![1, 3, 1005].iter().any(|c| passing(&std::io::Error::from_raw_os_error(*c))));
         let _ = std::fs::remove_dir_all(&d);
     }
 

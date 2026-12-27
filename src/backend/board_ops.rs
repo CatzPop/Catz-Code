@@ -2645,6 +2645,7 @@ mod tests {
         if t.elapsed() < crate::board::GONE_AFTER { assert!(kept, "forgotten"); } else { b.board_check_rerun(&ram, 1); }
         b.trust_folder(&ram, &ram);
         until("it runs there after the click", &|| ran(&ram) && ticked(&ram, 1));
+        assert!(crate::trust::check(std::path::Path::new(&ram)).is_err() && !fs::read_to_string(crate::util::data_dir().join("trusted-folders.json")).unwrap().contains("ram"), "git goes by another list");
         until("nothing waits there", &|| b.snapshot.read().unwrap().board_auto.trust_waits.is_empty());
 
         // A file in a trusted project leads to another PC: its checks wait too, and run when it is gone. (`one` ran all the while.)
