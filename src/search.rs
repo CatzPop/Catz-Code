@@ -22,7 +22,10 @@ const MAX_HITS: usize = 200;
 const CTX: usize = 60;
 /// Saved index file name (in the data folder) and its format tag; bump the tag when `parse_line` or the layout changes.
 const INDEX_FILE: &str = "search-index.bin";
-const MAGIC: &[u8; 8] = b"CZSRCH01";
+const MAGIC: &[u8; 8] = b"CZSRCH02";
+/// The tag before messages sent mid-turn were indexed, same layout: its texts are kept (some transcripts are gone by now), its offsets aren't,
+/// so every transcript is read anew once.
+const MAGIC_NO_MID_TURN: &[u8; 8] = b"CZSRCH01";
 /// Least time between saves of the index (about 40 MB) while it keeps changing. A start reads again what was appended since the last one.
 const SAVE_EVERY: Duration = Duration::from_secs(12 * 60);
 /// Longest the app's end waits for the last save (see `quit`), and how much earlier the thread gives up, so its temp file is gone by then.
@@ -53,13 +56,12 @@ struct Chat { project: String, text: String, time: f64 }
 #[derive(Default)]
 struct Index { chats: HashMap<String, Chat>, files: HashMap<PathBuf, u64>, dirty: std::cell::Cell<bool> }
 
-/// The text of one transcript line if it is a user/assistant message: (text, time, cwd).
+/// The text of one transcript line if it is a user/assistant message, or one you sent into a running turn: (text, time, cwd).
 fn parse_line(line: &str) -> Option<(String, f64, Option<String>)> {
-    if !line.contains("\"user\"") && !line.contains("\"assistant\"") { return None; }
+    if !["\"user\"", "\"assistant\"", "\"queued_command\""].iter().any(|k| line.contains(k)) { return None; }
     let e: Value = serde_json::from_str(line).ok()?;
     let t = vstr(&e, "type")?;
-    if t != "user" && t != "assistant" { return None; }
-    let c = &e["message"]["content"];
+    let c = if t == "user" || t == "assistant" { &e["message"]["content"] } else { crate::transcript::mid_turn(&e)?.0 };
     let mut text = String::new();
     if let Some(s) = c.as_str() { text.push_str(s); }
     else if let Some(a) = c.as_array() {
@@ -93,8 +95,8 @@ impl Index {
             // A chat already holding `CAP` bytes takes no more text: skip what was appended (its time comes from the file).
             if off > 0 { if let Some(c) = self.chats.get_mut(&id).filter(|c| c.text.len() >= CAP) { c.time = c.time.max(*mtime); self.files.insert(path.clone(), *size); self.dirty.set(true); continue; } }
             let dir = path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            if off == 0 { self.chats.remove(&id); }
-            let chat = self.chats.entry(id).or_default();
+            let old = if off == 0 { self.chats.remove(&id) } else { None };
+            let chat = self.chats.entry(id.clone()).or_default();
             if chat.project.is_empty() { chat.project = dir; }
             let read = read_lines_from(path, off, *size, |text| {
                 for line in text.split('\n') {
@@ -112,7 +114,8 @@ impl Index {
                 }
                 chat.text.len() < CAP && quit_by.get().is_none()
             });
-            let Some(new_off) = read else { continue };
+            // Not readable now (or deleted since it was listed): the chat keeps the text it had.
+            let Some(new_off) = read else { if let Some(c) = old { self.chats.insert(id, c); } continue };
             grew(path, *mtime);
             // Full: the rest of the file is never read (see above).
             let new_off = if chat.text.len() >= CAP { chat.time = chat.time.max(*mtime); *size } else { new_off };
@@ -202,7 +205,7 @@ fn get_str(r: &mut impl Read) -> Option<String> {
 fn read_index(r: &mut impl Read) -> Option<Index> {
     let mut m = [0u8; 8];
     r.read_exact(&mut m).ok()?;
-    if &m != MAGIC { return None; }
+    if &m != MAGIC && &m != MAGIC_NO_MID_TURN { return None; }
     let mut idx = Index::default();
     for _ in 0..get_u32(r)? { let p = get_str(r)?; let off = get_u64(r)?; idx.files.insert(PathBuf::from(p), off); }
     for _ in 0..get_u32(r)? {
@@ -214,6 +217,7 @@ fn read_index(r: &mut impl Read) -> Option<Index> {
     }
     let mut extra = [0u8; 1];
     if r.read(&mut extra).ok()? != 0 { return None; } // trailing bytes: not our file
+    if &m == MAGIC_NO_MID_TURN { idx.files.clear(); }
     Some(idx)
 }
 
@@ -492,6 +496,53 @@ mod tests {
         assert!(j.scan(&d.join("p"), |_| false));
         assert_eq!((j.search("wombat").len(), j.search("quokka").len()), (1, 1));
         assert_eq!(j.chats["s"].text.matches("wombat").count(), 1, "old text is not read twice");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A line Claude Code logs for something put into a running turn.
+    fn queued(prompt: Value, mode: &str) -> String { format!("{}\n", serde_json::json!({ "type": "attachment", "timestamp": "2026-01-03T00:00:00Z", "cwd": "C:\\x\\proj", "attachment": { "type": "queued_command", "prompt": prompt, "commandMode": mode } })) }
+
+    /// What you sent into a running turn is found, a text and a list of blocks; notes and notices that come the same way are not.
+    #[test]
+    fn finds_what_was_sent_mid_turn() {
+        let d = tmp("m");
+        let block = |t: &str| serde_json::json!({ "type": "text", "text": t });
+        fs::write(d.join("a.jsonl"), user("start", "2026-01-01T00:00:00Z") + &queued("also the Walrus".into(), "prompt")
+            + &queued(serde_json::json!([block("<system-reminder>\nchanged marmot.rs\n</system-reminder>"), { "type": "image" }, block("and the Puffin")]), "prompt")
+            + &queued("<task-notification>marmot</task-notification>".into(), "task-notification")
+            + &queued(format!("{}marmot", crate::transcript::DASH_NOTE).into(), "prompt")).unwrap();
+        let mut i = Index::default();
+        i.scan(&d, |_| false);
+        assert_eq!((i.search("walrus").len(), i.search("puffin").len(), i.search("marmot").len()), (1, 1, 0));
+        assert_eq!(i.search("walrus")[0].time, parse_iso("2026-01-03T00:00:00Z").unwrap());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// An index saved before mid-turn messages counted: every transcript is read anew once, chats whose transcript is gone keep their text.
+    #[test]
+    fn an_older_saved_index_is_read_anew_once() {
+        let d = tmp("o");
+        fs::create_dir_all(d.join("p")).unwrap();
+        let (f, store) = (d.join("p/a.jsonl"), d.join("search-index.bin"));
+        let text = user("first Ibex", "2026-01-01T00:00:00Z") + &queued("then the Walrus".into(), "prompt");
+        fs::write(&f, &text).unwrap();
+        let mut old = Index::default();
+        for (id, t) in [("a", "first ibex\n"), ("gone", "deleted ibex\n"), ("locked", "locked ibex\n")] { old.chats.insert(id.into(), Chat { text: t.into(), ..Default::default() }); }
+        old.files.insert(f.clone(), text.len() as u64);
+        assert!(old.save(&store));
+        let mut bytes = fs::read(&store).unwrap();
+        bytes[..8].copy_from_slice(b"CZSRCH01");
+        fs::write(&store, bytes).unwrap();
+        let mut i = Index::load(&store, 1).unwrap();
+        assert_eq!(i.search("ibex").len(), 3, "searchable while the transcripts are read");
+        // A transcript that is listed but can't be read (deleted meanwhile) doesn't take its chat's text along.
+        i.apply(&[(d.join("p/locked.jsonl"), 9, 0.0)], false, &OnceLock::new(), |_| false, |_, _| {});
+        assert!(i.scan(&d.join("p"), |_| false));
+        assert_eq!((i.search("walrus").len(), i.search("ibex").len(), i.chats["a"].text.matches("ibex").count()), (1, 3, 1));
+        assert!(i.save(&store));
+        let mut j = Index::load(&store, 1).unwrap();
+        assert!(!j.scan(&d.join("p"), |_| false), "only once");
+        assert_eq!((j.search("walrus").len(), j.search("ibex").len()), (1, 3));
         let _ = fs::remove_dir_all(&d);
     }
 

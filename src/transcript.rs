@@ -373,7 +373,7 @@ fn is_noise(t: &str) -> bool {
 /// A message you sent into a running turn: Claude Code logs it as a queued command where the turn took it in, never as a `user` line too. Its content
 /// (a text, or blocks) and the id it went out with. None = another line, or a queued command that isn't yours: a task's notice, another chat's
 /// message (`isMeta`), the board's note.
-fn mid_turn(e: &Value) -> Option<(&Value, Option<&str>)> {
+pub fn mid_turn(e: &Value) -> Option<(&Value, Option<&str>)> {
     let a = &e["attachment"];
     if vstr(e, "type") != Some("attachment") || vstr(a, "type") != Some("queued_command") || vstr(a, "commandMode") != Some("prompt") || [e, a].iter().any(|x| x["isMeta"].as_bool() == Some(true)) { return None; }
     let c = &a["prompt"];
