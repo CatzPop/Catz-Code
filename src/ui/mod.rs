@@ -126,6 +126,8 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     pub water_scale: f64,
     /// A chat's row, header and working line show its cost at API prices (`showCost`, default) or its tokens: `util::SHOW_COST`.
     pub show_cost: bool,
+    /// End the Claude of chats that have been idle for an hour (`closeIdle`, default on): `Backend::rest_tick`.
+    pub close_idle: bool,
     /// Home sidebar grouping, ••• › Group by (`homeMode`: "tree" or "status").
     pub home_mode: crate::home_layout::Mode,
     /// Set when `ui-prefs.json` couldn't be read at the start: this run shows the defaults.
@@ -193,6 +195,7 @@ impl Prefs {
             water: match std::env::var("CATZ_WATER").ok().as_deref() { Some("0") => false, Some(_) => true, None => v["waterMode"].as_bool().unwrap_or(false) }, // env var: Water Mode on (or "0" off) for one run (shots)
             water_scale: v["waterScale"].as_f64().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(*water::EXAGGERATION.start(), *water::EXAGGERATION.end()),
             show_cost: match std::env::var("CATZ_SHOW").ok().as_deref() { Some("tokens") => false, Some(_) => true, None => v["showCost"].as_bool().unwrap_or(true) }, // env var: "tokens" or "cost" for one run (shots)
+            close_idle: v["closeIdle"].as_bool().unwrap_or(true),
             home_mode: if vstr(&v, "homeMode") == Some("status") { crate::home_layout::Mode::Status } else { crate::home_layout::Mode::Tree },
         }
     }
@@ -201,7 +204,7 @@ impl Prefs {
         match &self.late { None => write_later(Self::file(), self.to_json()), Some(l) => l.save(self.to_json(), |v| write_later(Self::file(), v)) }
     }
     fn to_json(&self) -> Value {
-        json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
+        json!({ "sound": self.sound, "closeIdle": self.close_idle, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
             "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "boardMap": self.board_map, "boardPlans": self.board_plans,"theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost, "homeMode": if self.home_mode == crate::home_layout::Mode::Status { "status" } else { "tree" } })
     }
@@ -692,6 +695,20 @@ impl Ui {
         for (old, id) in &new { if let Some(n) = all.get(old).filter(|_| snap.sessions.iter().any(|s| s.session_id == *id)) { self.followed.insert(old.clone(), n.clone()); } }
     }
 
+    /// What closing idle chats needs to know from here (`Backend::rest_tick`). The settings couldn't be read = off.
+    fn says(&mut self) -> crate::backend::UiSays {
+        let st = self.home.state();
+        let mut unsent: HashSet<String> = self.drafts.iter().filter(|d| !d.1.is_empty()).map(|d| d.0.clone()).collect();
+        unsent.extend(st.drafts.iter().filter(|d| !d.1.is_empty()).map(|(k, _)| k.split_once(':').map_or(k.as_str(), |x| x.1).to_string()));
+        unsent.extend(self.attach.iter().filter(|a| !a.1.is_empty()).map(|a| a.0.clone()));
+        unsent.extend(self.att_paths.iter().filter(|a| !a.1.is_empty()).map(|a| a.0.clone()));
+        let mut on_screen: HashSet<String> = self.panes.views.iter().filter_map(|v| if let Sel::Session(id) | Sel::Tab(id, _) = v { Some(id.clone()) } else { None }).collect();
+        on_screen.extend(st.sel_chat.clone());
+        // Started in the tray and never shown yet: the panes that will open again.
+        if !self.sel_restored { on_screen.extend(self.prefs.panes.views.iter().filter_map(|v| if let Sel::Session(id) | Sel::Tab(id, _) = v { Some(id.clone()) } else { None })); }
+        crate::backend::UiSays { close_idle: self.prefs.close_idle && self.prefs.late.is_none(), unsent: (self.att_busy.load(SeqCst) == 0).then_some(unsent), on_screen }
+    }
+
     /// Runs every repaint, even while the window is hidden (from App::logic): picks up what the backend handed back.
     pub fn poll(&mut self) {
         let snap = self.latest(); self.follow_ids(&snap);
@@ -726,6 +743,7 @@ impl Ui {
             };
             self.b.add_chat_dirs(&id, picked, &sv.cwd);
         }
+        let says = self.says(); *self.b.ui_says.lock().unwrap() = Some(says);
         // Free thumbnails of images that were sent or removed.
         if !self.thumbs.is_empty() {
             let live: HashSet<u64> = self.attach.values().flatten().map(|i| i.uid).collect();

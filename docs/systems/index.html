@@ -493,6 +493,7 @@ Ten board steps can each start a full release build at the same minute. No one o
 <h2>When a host ends</h2>
 <ul>
 <li>When <code>claude</code> ends, the host waits 3 seconds for the last output, notes the exit code, and ends.</li>
+<li>A chat that is truly idle for <b>60 minutes</b> is closed, to give back its memory (about 200 MB each). Truly idle: its last turn ended with "done", no command, subagent, wakeup or program of it is left, its step's check and merge are over, there is nothing in its message box, and it isn't open in a pane. Any doubt keeps it open. Its row stays, and the next message resumes it. An hour, because Claude's prompt cache for these chats lasts that long: after it, a resume costs no more tokens than staying open. <b>Settings &gt; General &gt; Chats</b> turns it off.</li>
 <li>If no dashboard has connected for <b>24 hours</b> it closes the chat.</li>
 <li><b>Quit</b> in the tray leaves all hosts running. <b>Quit and stop all chats</b> ends them.</li>
 </ul>

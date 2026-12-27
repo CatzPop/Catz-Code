@@ -360,13 +360,18 @@ pub enum StayOpen {
     /// This can't be told now.
     Unknown(&'static str),
     Turn, Asks, Queued, NotDone, Doubt, Task, Monitor, Wakeup, Allowed, Mode, Step, Unsent, OnScreen,
+    /// Quiet for less than `REST_AFTER_MS`.
+    Early,
     /// A program the chat started still runs (its exe).
     Program(String),
 }
 
+/// How long an idle chat keeps its process (the user's choice, 2026-12-25). Claude's prompt cache of these chats lasts an hour, so after that a
+/// resume reads no more tokens anew than the open process would.
+pub const REST_AFTER_MS: f64 = 60.0 * 60e3;
+
 /// The reason to keep a chat's process, None = it is idle: ending it loses nothing, its next message resumes it. Any doubt is a reason.
 /// It doesn't look at how long the chat has been quiet (`Signs::quiet_since`).
-#[allow(dead_code)] // nothing closes chats yet
 pub fn stay_open(i: &IdleIn) -> Option<StayOpen> {
     use StayOpen::*;
     let (s, a) = (&i.signs, &i.around);
@@ -483,6 +488,10 @@ pub struct Chat {
     replayed: bool,
     stderr: String,
     stopping: bool,
+    /// Its process was ended because the chat is idle (`rest`): it still counts as open, and the next message resumes it.
+    pub rested: bool,
+    /// A message is on its way to it (`want`).
+    wanted: bool,
     /// To the outbox thread (`run_outbox`). Sending never does IO, so it is fine under the chat lock. None = ended.
     /// The only sender: the outbox ends when this one goes, so never clone it.
     out: Option<Sender<Out>>,
@@ -761,7 +770,7 @@ impl Chat {
         let window = model.as_deref().and_then(documented_window);
         let window_of = model.clone().unwrap_or_default();
         Chat { window, window_of, window_next: None, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, file_calls: vec![], msg_calls: vec![], tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
-            error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), signs: Signs::default(), unnoted: HashSet::new(), untaken: HashSet::new(), allowed: false, replayed: true, stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0, aside_images: vec![], pics: Default::default() }
+            error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), signs: Signs::default(), unnoted: HashSet::new(), untaken: HashSet::new(), allowed: false, replayed: true, stderr: String::new(), stopping: false, rested: false, wanted: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0, aside_images: vec![], pics: Default::default() }
     }
 
     /// Send a message you typed. Mid-turn it goes to Claude at once (not queued): the running turn picks it up at its next tool
@@ -770,6 +779,7 @@ impl Chat {
     pub fn inject(&mut self, content: Value, text: &str) -> Result<bool, String> {
         // A credit chat past the month's cap adds nothing to a turn on the key: it waits in the queue like before.
         if !self.busy || (self.credit && self.cap_hit) { return self.send(content).map(|_| false); }
+        self.wanted = false;
         let images: Vec<Value> = image_blocks(&content).cloned().collect();
         let Some(uuid) = self.write_message(content) else { return Err("Claude for this chat has stopped. Send again to restart it.".into()) };
         self.aside_seq += 1;
@@ -801,11 +811,35 @@ impl Chat {
     }
 
     /// What `stay_open` needs to know. No IO: the host was asked before (`chathost::ask_procs`), without the chat's lock.
-    #[allow(dead_code)] // nothing closes chats yet
     pub fn idle_in(&self, around: Around, procs: Option<Procs>) -> IdleIn {
         IdleIn { alive: self.alive && !self.stopping, replayed: self.replayed, turn: self.busy || self.turn_tokens.open || self.signs.turn_from.is_some() || self.signs.stirred, asks: !self.pending.is_empty(),
-            queued: !self.queue.is_empty() || !self.sending.is_empty() || !self.leftover.is_empty() || self.queue_unread || !self.model_reqs.is_empty() || !self.untaken.is_empty() || !self.signs.commands.is_empty(),
+            queued: self.wanted || !self.queue.is_empty() || !self.sending.is_empty() || !self.leftover.is_empty() || self.queue_unread || !self.model_reqs.is_empty() || !self.untaken.is_empty() || !self.signs.commands.is_empty(),
             allowed: self.allowed || !self.unnoted.is_empty(), signs: self.signs.clone(), around, procs }
+    }
+
+    /// End the process of an idle chat (`stay_open`) that has been quiet for `REST_AFTER_MS`; the chat itself stays (`rested`). Looked at and done
+    /// under one lock, so no message comes in between. Returned: why it stays open.
+    pub fn rest(&mut self, now: f64, around: Around, procs: Option<Procs>) -> Option<StayOpen> {
+        let why = stay_open(&self.idle_in(around, procs)).or_else(|| self.signs.quiet_since.is_none_or(|q| now - q < REST_AFTER_MS).then_some(StayOpen::Early));
+        if why.is_none() { self.rested = true; self.kill(); }
+        why
+    }
+    pub fn host_id(&self) -> &str { &self.host_id }
+    /// Its last turn ended at `quiet` with "done", and Claude is through with every message.
+    #[cfg(test)]
+    pub fn settled_for_test(&mut self, quiet: f64) { (self.signs.done, self.signs.quiet_since) = (true, Some(quiet)); self.untaken.clear(); }
+    /// A message is about to be sent: from here on the process isn't ended for being idle. false = it was, and the message needs a new one.
+    pub fn want(&mut self) -> bool { self.wanted = !self.rested; self.wanted }
+    /// A chat that was `rested` when the dashboard closed: no process, its next message resumes it.
+    pub fn resting(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>) -> ChatRef {
+        let mut c = Chat::new(session_id, cwd, name, permission_mode, model, add_dirs, 0.0, None, String::new(), 0);
+        (c.alive, c.rested) = (false, true);
+        Arc::new(Mutex::new(c))
+    }
+    /// What the feed shows of the process before this one and no transcript has.
+    fn carry_on(&mut self, was: &Chat) {
+        (self.asides, self.aside_seq, self.tool_times) = (was.asides.clone(), was.aside_seq, was.tool_times.clone());
+        (self.turn_tokens, self.window, self.window_of) = (TurnTokens { open: false, ..was.turn_tokens }, was.window, was.window_of.clone());
     }
 
     /// No result comes any more for the file calls that have none.
@@ -924,6 +958,7 @@ impl Chat {
     /// Send (or queue, if Claude is mid-turn) a user message.
     /// `content` is a plain string or a list of content blocks (text + images).
     pub fn send(&mut self, content: Value) -> Result<(), String> {
+        self.wanted = false;
         if self.busy { self.queue.push_back(content); self.save_queue(); return Ok(()); }
         self.busy = true;
         self.error = None;
@@ -1189,7 +1224,10 @@ impl Chats {
         let exe = std::env::current_exe().map_err(|e| format!("Couldn't start Claude: {e}"))?;
         // A credit chat's tally baseline is written before its host starts: a new session has cost nothing yet, a resumed one carries earlier cost.
         if o.credit { write_tallied(&dir, &host_id, if o.resume { None } else { Some(0.0) }); }
+        #[cfg(not(test))]
         let host_pid = chathost::spawn_detached(&exe, &host_id, &o.cwd, &args, o.credit).map_err(|e| format!("Couldn't start Claude: {e}"))?;
+        #[cfg(test)]
+        let host_pid = { let _ = (exe, args); tests::start_fake(&dir, &host_id, &o.session_id) };
         chathost::wait_ready(&dir, &host_id, host_pid, Duration::from_secs(20))?;
         // Which chat this host runs, for a dashboard that restarts while it lives.
         let hc = HostChat { session_id: o.session_id.clone(), cwd: o.cwd.clone(), started_at: now_ms(), permission_mode: Some(o.permission_mode.clone()), model: o.model.clone(), credit: o.credit };
@@ -1198,6 +1236,7 @@ impl Chats {
         let mut chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, hc.started_at, Some(tx), host_id, host_pid);
         chat.credit = o.credit;
         chat.pics = o.pics;
+        if let Some(was) = self.get(&chat.session_id) { chat.carry_on(&was.lock().unwrap()); }
         Ok(self.attach(chat, rx, dir, hc, 0, o.on_remap, o.on_unsent, on_change).0)
     }
 
@@ -1577,6 +1616,21 @@ mod tests {
         }
     }
 
+    /// Ended an hour after its last turn, not before, and only without a message on its way; then a message needs a new process.
+    #[test]
+    fn an_idle_chat_rests_after_an_hour() {
+        let chat = || { let mut c = blank(); for l in a_done_turn() { c.on_message(&l, false); } c };
+        let mut c = chat();
+        assert_eq!(c.rest(ms(68), nothing_around(), Some(its_own())), Some(StayOpen::Early));
+        assert!(!c.rested && !c.stopping && c.want());
+        assert_eq!(c.rest(ms(69), nothing_around(), Some(its_own())), Some(StayOpen::Queued), "a message is about to be sent");
+        let mut c = chat();
+        assert_eq!(c.rest(ms(69), Around { unsent: Some(true), ..nothing_around() }, Some(its_own())), Some(StayOpen::Unsent));
+        assert_eq!(c.rest(ms(69), nothing_around(), Some(its_own())), None);
+        assert!(c.rested && c.stopping && !c.want());
+        assert_eq!(c.rest(ms(70), nothing_around(), Some(its_own())), Some(StayOpen::Ended));
+    }
+
     /// Each reason in the stream, live and from a replay: the same.
     #[test]
     fn each_sign_in_the_stream_keeps_a_chat_open_also_after_a_replay() {
@@ -1735,6 +1789,12 @@ mod tests {
     fn turn_end() -> Value { json!({ "type": "result", "is_error": false }) }
     /// How often the fake claude got a message with this text (it echoes what it gets into the log).
     fn got(dir: &Path, id: &str, text: &str) -> usize { std::fs::read_to_string(chathost::log_path(dir, id)).unwrap_or_default().matches(&format!("\"content\":\"{text}\"")).count() }
+    /// What `Chats::start` runs in a test: a chat that said it is done long ago. Only in a home of its own.
+    pub(super) fn start_fake(dir: &Path, id: &str, sid: &str) -> u32 {
+        assert!(std::env::var_os("CATZ_SHELL_HOME").is_some(), "a test started a chat in the real home");
+        fake_host(dir, id, &[init_line(sid), json!({ "type": "result", "is_error": false, "result": "Built.\n<state>done</state>", "written_at": "2026-01-05T10:00:00.000Z" })]);
+        std::process::id()
+    }
     fn found_host(dir: &Path) -> FoundHost { let mut f = scan_hosts(dir, &pid_alive, &ping_host); assert_eq!(f.len(), 1); f.remove(0) }
     fn stop_fake(c: &ChatRef, host: std::thread::JoinHandle<i32>) { c.lock().unwrap().kill(); wait_for("the kill", || !c.lock().unwrap().alive); host.join().unwrap(); }
 

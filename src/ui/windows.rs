@@ -430,6 +430,7 @@ impl Ui {
         let tips = ["What the whole chat would cost on API credit (every model, cache and advisor call at list price)", "Every token the whole chat used: input, output and cache"];
         if let Some(i) = set_row(ui, "Number beside each chat", "What the sidebar shows at the end of a chat's row", |ui| set_seg(ui, ["Cost", "Tokens"], tips, usize::from(!self.prefs.show_cost), true)) { self.prefs.show_cost = i == 0; self.prefs.save(); }
         if set_switch(ui, self.prefs.hide_done, "Hide closed chats", "Only show chats that are still open") { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
+        if set_switch(ui, self.prefs.close_idle, "Close idle chats", "Ends the Claude of a chat that said it is done and has been quiet for an hour, with nothing of it still running. The chat stays in the list, and your next message picks it up where it was.") { self.prefs.close_idle = !self.prefs.close_idle; self.prefs.save(); }
         if set_switch(ui, self.condensed, "Condense chats", "Fold every area's chats into one line") { self.set_condensed = Some(!self.condensed); }
         set_row(ui, "Show", "Which projects the sidebar lists", |ui| {
             let cur = self.prefs.project.as_ref().and_then(|p| snap.projects.iter().find(|x| &x.path == p)).map(|p| p.name.clone());

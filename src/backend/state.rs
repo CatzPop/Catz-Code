@@ -18,7 +18,7 @@ fn board_level(shown: Level, live: bool, died: bool, sum: Option<&Summary>) -> (
 }
 
 /// Background jobs a chat still has running. The lock is let go between pieces (the first look reads the whole transcript).
-fn jobs_running(t: &Mutex<Transcripts>, id: &str) -> usize {
+pub(super) fn jobs_running(t: &Mutex<Transcripts>, id: &str) -> usize {
     loop { let (n, more) = t.lock().unwrap().jobs_step(id, crate::transcript::STATS_PIECE); if !more { return n; } }
 }
 
@@ -235,9 +235,9 @@ fn new_notices(last: &mut HashMap<String, Level>, out: &[SessionView], hold: boo
 }
 
 #[cfg(test)]
-mod notice_tests {
+pub(super) mod notice_tests {
     use super::*;
-    pub(super) fn chat(id: &str, level: Level) -> SessionView {
+    pub(in crate::backend) fn chat(id: &str, level: Level) -> SessionView {
         SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: String::new(), live: true, level, label: String::new(), wait: Wait::None,
             last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, cost_usd: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
             saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: None, board_gone: false, recap: None }
@@ -963,11 +963,14 @@ impl Backend {
         }
         for c in if hold { vec![] } else { self.chats.all() } {
             let g = c.lock().unwrap();
-            let status = if !g.pending.is_empty() { "needs permission" } else if g.busy { "busy" } else if g.alive { "idle" } else { "closed" };
+            // Closed for being idle (`Chat::rest`): its row stays as it was. Taken up in a terminal since: that one is shown.
+            if g.rested && !g.alive && by_id.contains_key(&g.session_id) { continue; }
+            let open = g.alive || g.rested;
+            let status = if !g.pending.is_empty() { "needs permission" } else if g.busy { "busy" } else if open { "idle" } else { "closed" };
             let prev = by_id.remove(&g.session_id);
             let s = Sess {
                 session_id: g.session_id.clone(), pid: prev.as_ref().map_or(0, |p| p.pid), cwd: g.cwd.clone(), kind: "dashboard".into(), bg_id: None,
-                live: g.alive, status: status.into(), name: g.name.clone().or(prev.as_ref().and_then(|p| p.name.clone())),
+                live: open, status: status.into(), name: g.name.clone().or(prev.as_ref().and_then(|p| p.name.clone())),
                 started_at: g.started_at, bridge: None, chat: Some(c.clone()),
             };
             drop(g);
@@ -1394,6 +1397,7 @@ impl Backend {
         for (project, list) in starts { self.board_start_job(&project, list, false); }
         for (project, id) in continues { self.board_retry(&project, id, None, None); }
         for w in gate_work { self.board_gate_run(w); }
+        self.rest_tick();
     }
 
     /// Feeds of the chats open in the panes (rebuilt when their change key moved); feeds of chats no longer open are dropped.
@@ -1447,7 +1451,7 @@ impl Backend {
         let live = match &chat { Some(c) => c.lock().unwrap().alive, None => self.live_ids.lock().unwrap().contains(&id) };
         let subagents = self.transcripts.lock().unwrap().subagents(&id, live, true);
         let cv = chat.as_ref().map(|c| { let g = c.lock().unwrap(); ChatView {
-            alive: g.alive, busy: g.busy, draft: crate::transcript::hide_state(&g.draft).to_string(),
+            alive: g.alive || g.rested, busy: g.busy, draft: crate::transcript::hide_state(&g.draft).to_string(),
             tool_secs: g.tool_times.iter().filter(|t| t.2 > 0.0).map(|t| (t.0.clone(), (t.2 - t.1) / 1000.0)).collect(),
             turn_tokens: Some(g.turn_tokens).filter(|t| t.open && g.busy).map(|t| (t.output(), t.context)), context: g.turn_tokens.context, window: g.window, pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone(), credit: g.credit } });
         let asides = chat.as_ref().map(|c| c.lock().unwrap().asides.clone()).unwrap_or_default();

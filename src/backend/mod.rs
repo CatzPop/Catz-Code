@@ -579,6 +579,9 @@ pub struct Backend {
     last_levels: Mutex<HashMap<String, Level>>,
     live_ids: Mutex<HashSet<String>>,
     pub quitting: AtomicBool,
+    /// What the window last said of the chats (`UiSays`; None = nothing yet), and when idle chats were last looked for (`rest_tick`).
+    pub ui_says: Mutex<Option<UiSays>>,
+    rest_looked: Mutex<Option<Instant>>,
     /// The optional helpers on the API key are in use (`chats::extras_on`), as of the last state pass: for the UI, which must not read files.
     pub extras_flag: AtomicBool,
     /// Set by the UI; when hidden in the tray we poll less often.
@@ -665,6 +668,16 @@ pub struct Backend {
 
 /// Set by `--shot`: a read-only instance that must not spend tokens (no AI titles, no Fable checks).
 pub static PASSIVE: AtomicBool = AtomicBool::new(false);
+/// What only the window knows and closing idle chats goes by (`Backend::rest_tick`), told at each `Ui::poll`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiSays {
+    /// The setting is on.
+    pub close_idle: bool,
+    /// Chats with text, pictures or files in a message box. None = not known now (a picture is still being read).
+    pub unsent: Option<HashSet<String>>,
+    /// Chats open in a pane, tab or window, and the one picked in the sidebar.
+    pub on_screen: HashSet<String>,
+}
 /// Set only by `--phone-selftest live`: lets `phone_send` through while PASSIVE.
 pub static PHONE_LIVE: AtomicBool = AtomicBool::new(false);
 /// Set by `main` for the one real dashboard (single instance, not `--shot`/selftests/`--bench`): on start it finds the
@@ -725,6 +738,8 @@ impl Backend {
             last_levels: Mutex::new(HashMap::new()),
             live_ids: Mutex::new(HashSet::new()),
             quitting: AtomicBool::new(false),
+            ui_says: Mutex::new(None),
+            rest_looked: Mutex::new(None),
             extras_flag: AtomicBool::new(false),
             visible: AtomicBool::new(true),
             phone_seen: AtomicU64::new(0),

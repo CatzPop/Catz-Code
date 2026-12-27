@@ -21,7 +21,9 @@ answer Claude from your phone.
   what the chat says, not a guess.
 - **Chats:** start and continue chats from the app. It runs your own `claude` CLI (`claude -p`, stream-json),
   with model (plus your own model names), effort, permission mode and extra folders per chat. Each chat runs in
-  its own small host process, so restarting or updating Catz Code never stops a running chat. Attach files,
+  its own small host process, so restarting or updating Catz Code never stops a running chat. A chat that said
+  it is done and has been idle for an hour is closed to free its memory (Settings > General > Chats turns that off);
+  it stays in the list and your next message picks it up where it was. Attach files,
   folders and images by dropping them on the window. A message sent to a working chat goes into the turn at once
   and gets a quick side reply. Past 250k context a Compact button shows up.
 - **Chat tabs:** **Chat**, **Code** (every file the chat wrote or edited, with a diff; the code streams in live

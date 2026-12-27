@@ -713,7 +713,7 @@ impl Backend {
         let model = model.or(vstr(&meta, "model").map(Into::into)).filter(|m| !m.is_empty());
         let effort = vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from);
         let add_dirs: Vec<String> = add_dirs.unwrap_or_else(|| meta_dirs(&meta)).into_iter().filter(|d| is_dir(d) && !same_path(d, cwd)).collect();
-        let mut save = json!({ "permissionMode": mode, "name": name, "cwd": cwd, "model": model.clone().unwrap_or_default(), "addDirs": add_dirs });
+        let mut save = json!({ "rested": false, "permissionMode": mode, "name": name, "cwd": cwd, "model": model.clone().unwrap_or_default(), "addDirs": add_dirs });
         // The chat's saved settings couldn't be read: the defaults used instead (a resumed chat's name is the one shown, its folder
         // the last one in its transcript) must not replace them.
         if let (false, Some(m)) = (known, save.as_object_mut()) { for (k, _) in given.iter().filter(|g| !g.1) { m.remove(*k); } }
@@ -871,6 +871,14 @@ impl Backend {
             let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), terminal: meta_terminal(&meta), credit: hc.credit, deny_mcp: vec![], pics: self.pics_of(&hc.session_id), on_remap: Some(on_remap), on_unsent: Some(on_unsent) };
             self.chats.reattach(&dir, &h, hc, opts, on_change);
         }
+        // Chats closed for being idle are open for the user: they are back too, without a process.
+        for (id, m) in chat_meta_all().as_object().into_iter().flatten().filter(|(_, m)| m["rested"] == true) {
+            let Some(cwd) = vstr(m, "cwd").filter(|c| is_dir(c)) else { continue };
+            if self.kept.lock().unwrap().deleted.contains_key(id) { continue; }
+            let text = |k: &str| vstr(m, k).filter(|x| !x.is_empty()).map(String::from);
+            let c = crate::chat::Chat::resting(id.clone(), cwd.into(), text("name"), text("permissionMode").unwrap_or_else(|| "auto".into()), text("model"), meta_dirs(m));
+            self.chats.map.lock().unwrap().entry(id.clone()).or_insert(c);
+        }
     }
 
     /// Claude reported a different session id than the one we started the chat with: follow it.
@@ -934,7 +942,7 @@ impl Backend {
           if sid.is_some() { b.wait_my_edits(); }
           let Some((key, orig, images)) = b.outbox.take(n) else { return }; // (kept for the next start: the app is quitting)
           // Quitting: no Claude is started any more (it can take longer than the app waits, and "stop chats" would end it at once).
-          let ready = || sid.as_deref().and_then(|i| Some((i, b.chats.get(i)?))).is_some_and(|(i, c)| { let alive = c.lock().unwrap().alive; alive && !b.restart_first(i, &c) });
+          let ready = || sid.as_deref().and_then(|i| Some((i, b.chats.get(i)?))).is_some_and(|(i, c)| { let open = { let g = c.lock().unwrap(); g.alive && !g.rested }; open && !b.restart_first(i, &c) });
           let r = if b.quitting.load(Ordering::Relaxed) && !ready() { Err("Catz Code is quitting".to_string()) }
               else { b.chat_send_now_x(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, terminal, true, aside) };
           match r {
@@ -983,6 +991,8 @@ impl Backend {
         let text = text.trim();
         if text.is_empty() && images.is_empty() { return Err("Type a message first".into()); }
         let existing = session_id.and_then(|id| self.chats.get(id));
+        // Closed for being idle: a new process takes the message, once the old one has ended (never two on one session).
+        if let Some(c) = &existing { let open = c.lock().unwrap().want(); if !open && !crate::chat::Chats::wait_ended(c, Duration::from_secs(10)) { return Err("Claude for this chat is still closing. Send again in a moment.".into()); } }
         let chat = match (session_id, existing) {
             (Some(id), Some(c)) if c.lock().unwrap().alive => {
                 if self.restart_first(id, &c) { self.switch_billing(id, &c)? } else { c }
@@ -1211,7 +1221,41 @@ impl Backend {
         // Put it straight into the cached closed list instead of forcing a full transcript rescan per close:
         // closing many chats in a row used to rescan every project folder each time and the rows flickered.
         if let Some(e) = entry { self.closed.lock().unwrap().add(e); }
+        if removed.as_ref().is_some_and(|c| c.lock().unwrap().rested) { let id = id.to_string(); self.job(move |_| chat_meta_set(&id, json!({ "rested": false }))); }
         removed
+    }
+
+    /// Once a minute, after a state pass: end the `claude` of chats that have been idle for an hour (`Chat::rest`), on a thread (it reads files and
+    /// asks the hosts).
+    pub(super) fn rest_tick(&self) {
+        if PASSIVE.load(Ordering::Relaxed) || !self.ui_says.lock().unwrap().as_ref().is_some_and(|u| u.close_idle) { return; }
+        { let mut at = self.rest_looked.lock().unwrap(); if at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; } *at = Some(Instant::now()); }
+        let me = self.me.clone();
+        std::thread::spawn(move || if let Some(b) = me.upgrade() { b.rest_idle(); });
+    }
+
+    pub(super) fn rest_idle(&self) {
+        use crate::chat::StayOpen;
+        for c in self.chats.all() {
+            let (id, host) = { let g = c.lock().unwrap(); if !g.alive || g.busy || g.signs.quiet_since.is_none_or(|q| now_ms() - q < crate::chat::REST_AFTER_MS) { continue; } (g.session_id.clone(), g.host_id().to_string()) };
+            // The host is asked only when nothing else keeps the chat open.
+            let around = self.around(&id);
+            if crate::chat::stay_open(&c.lock().unwrap().idle_in(around, None)) != Some(StayOpen::Unknown("its programs")) { continue; }
+            let Some(info) = crate::chathost::read_info(&crate::chathost::hosts_dir(), &host).filter(crate::chathost::host_alive) else { continue };
+            let procs = crate::chathost::ask_procs(&info, Duration::from_secs(2));
+            let around = self.around(&id); // (again: asking takes a moment)
+            if self.quitting.load(Ordering::Relaxed) || !self.ui_says.lock().unwrap().as_ref().is_some_and(|u| u.close_idle) { return; }
+            if c.lock().unwrap().rest(now_ms(), around, procs).is_some() { continue; }
+            eprintln!("chat {id}: idle for an hour, its Claude is closed until the next message");
+            // For the next start of the dashboard (`reattach_hosts`), unless the chat runs again or was closed by now.
+            if self.chats.get(&id).is_some_and(|n| Arc::ptr_eq(&n, &c)) { chat_meta_set(&id, json!({ "rested": true })); }
+            self.poke();
+        }
+    }
+    fn around(&self, id: &str) -> crate::chat::Around {
+        let (snap, ui) = (self.snapshot.read().unwrap().clone(), self.ui_says.lock().unwrap().clone());
+        let asking = self.extras.lock().unwrap().queue.iter().any(|q| q.0 == ExtraKind::Ending && q.1 == id);
+        around_of(&snap, id, ui.as_ref(), asking, super::state::jobs_running(&self.transcripts, id))
     }
 
     fn chat_close_quiet(&self, id: &str) -> Option<ChatRef> {
@@ -1324,6 +1368,122 @@ impl Backend {
         self.start_chat(id, true, &cwd, name, Some(mode), None, None)
     }
 
+}
+
+/// What the app knows of chat `id` that keeps its process open (`chat::stay_open`). `asking`: the second look at its "done" isn't through.
+fn around_of(snap: &Snapshot, id: &str, ui: Option<&UiSays>, asking: bool, jobs: usize) -> crate::chat::Around {
+    use crate::board::{CheckPhase, TaskState};
+    let s = snap.sessions.iter().find(|s| s.session_id == id);
+    // A step's check, review and merge are over when the step is done and nothing is left of them, or only that they passed.
+    let step_waits = s.and_then(|s| {
+        if s.board_step.is_none() || s.board_gone { return Some(false); }
+        let board = project_key(&snap.projects, &s.cwd).filter(|p| snap.boards.get(p).is_some_and(|b| b.errors.is_empty()))?;
+        let Some((n, t)) = snap.board_tasks.get(&board)?.iter().find(|(_, t)| t.session.as_deref() == Some(id)) else { return Some(false) }; // (the step has a newer chat)
+        let check = snap.board_auto.checks.get(&board).and_then(|c| c.get(n));
+        Some(t.state != TaskState::Done || check.is_some_and(|c| !matches!(c.phase, CheckPhase::Passed)))
+    });
+    crate::chat::Around { doubt: s.map(|s| asking || s.level != Level::Ready || s.wait != Wait::None), jobs: Some(jobs), step_waits,
+        unsent: ui.and_then(|u| u.unsent.as_ref()).map(|u| u.contains(id)), on_screen: ui.map(|u| u.on_screen.contains(id)) }
+}
+
+#[cfg(test)]
+mod rest_tests {
+    use super::*;
+
+    /// Each reason from the app around an idle chat, and what isn't known.
+    #[test]
+    fn what_the_app_knows_keeps_a_chat_open() {
+        use crate::board::{parse, CheckPhase as P, StepCheck, Task, TaskState as T};
+        let ui = UiSays { close_idle: true, unsent: Some(HashSet::from(["typed".to_string()])), on_screen: HashSet::from(["shown".to_string()]) };
+        let snap = |id: &str| Snapshot { sessions: vec![super::super::state::notice_tests::chat(id, Level::Ready)], ..Default::default() };
+        let of = |s: &Snapshot, ui: Option<&UiSays>, asking: bool| { let a = around_of(s, &s.sessions[0].session_id, ui, asking, 0); (a.doubt, a.step_waits, a.unsent, a.on_screen) };
+        let (no, yes) = (Some(false), Some(true));
+        assert_eq!(of(&snap("a"), Some(&ui), false), (no, no, no, no));
+        assert_eq!(of(&snap("a"), None, false), (no, no, None, None), "nothing from the window yet");
+        assert_eq!(of(&snap("a"), Some(&UiSays { unsent: None, ..ui.clone() }), false).2, None, "a picture is still being read");
+        assert_eq!(of(&snap("typed"), Some(&ui), false).2, yes);
+        assert_eq!(of(&snap("shown"), Some(&ui), false).3, yes);
+        assert_eq!(of(&snap("a"), Some(&ui), true).0, yes, "the second look");
+        let gone = around_of(&snap("a"), "b", Some(&ui), false, 2);
+        assert_eq!((gone.doubt, gone.step_waits, gone.jobs), (None, None, Some(2)), "not in the list");
+        for (level, wait) in [(Level::You, Wait::Reply("x".into())), (Level::Ready, Wait::On("x".into())), (Level::Busy, Wait::None)] { let mut s = snap("a"); (s.sessions[0].level, s.sessions[0].wait) = (level, wait); assert_eq!(of(&s, Some(&ui), false).0, yes); }
+        // A step's chat.
+        let step = |state: T, session: &str, phase: Option<P>| {
+            let mut s = snap("a");
+            (s.sessions[0].board_step, s.sessions[0].cwd) = (Some(1), r"C:\made\up".into());
+            s.projects = vec![Project { name: "up".into(), path: r"C:\made\up".into() }];
+            s.boards = HashMap::from([(r"C:\made\up".to_string(), Arc::new(parse("# Board: t\n\n## [ ] 1. one\nFiles: a.rs\n")))]);
+            s.board_tasks = HashMap::from([(r"C:\made\up".to_string(), HashMap::from([(1, Task { state, session: Some(session.into()) })]))]);
+            if let Some(phase) = phase { s.board_auto.checks = HashMap::from([(r"C:\made\up".to_string(), HashMap::from([(1, StepCheck { phase, attempt: crate::gate::Attempt { restarts: 0, effort: None, model: None, fixes: 0, reruns: 0, asks: 0, resumes: 0 }, retries: 0, command: String::new(), result: None, at: 0.0 })]))]); }
+            s
+        };
+        let waits = |s: Snapshot| of(&s, Some(&ui), false).1;
+        assert_eq!((waits(step(T::Done, "a", None)), waits(step(T::Done, "a", Some(P::Passed)))), (no, no));
+        for p in [P::Queued, P::Running, P::Reviewing, P::Fixing, P::Paused("stopped".into())] { assert_eq!(waits(step(T::Done, "a", Some(p))), yes); }
+        assert_eq!(waits(step(T::Check, "a", None)), yes, "its check is about to start");
+        assert_eq!(waits(step(T::Check, "newer", None)), no);
+        let mut s = step(T::Done, "a", None); s.boards.clear();
+        assert_eq!(waits(s), None, "the board can't be read");
+    }
+
+    #[test]
+    fn an_idle_chat_is_closed_and_the_next_message_resumes_it() {
+        use std::os::windows::process::CommandExt;
+        let home = std::env::temp_dir().join(format!("catz-rest-{}", new_uuid()));
+        fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "backend::chats::rest_tests::rest_in_a_home_of_its_own", "--ignored", "--nocapture"])
+            .env("USERPROFILE", &home).env("CATZ_SHELL_HOME", &home).env("CLAUDE_BIN", home.join("no-claude.exe")).creation_flags(crate::util::CREATE_NO_WINDOW).output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    #[ignore = "started by an_idle_chat_is_closed_and_the_next_message_resumes_it, with a home of its own"]
+    fn rest_in_a_home_of_its_own() {
+        let Some(home) = std::env::var_os("CATZ_SHELL_HOME").map(PathBuf::from) else { return };
+        assert_eq!(crate::util::home(), home);
+        let cwd = home.join("game").to_string_lossy().into_owned();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(projects_file(), projects_to_json(&[Project { name: "game".into(), path: cwd.clone() }]).to_string()).unwrap();
+        let (b, id) = (Backend::new(Arc::new(|| {})), "11111111-2222-4333-8444-666666666666");
+        let row = || { b.build_state(false); b.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| (s.live, s.is_our_chat, s.level, s.label.clone())) };
+        let open = Some((true, true, Level::Ready, "Done".to_string()));
+        let c = b.start_chat(id, false, &cwd, Some("Walls".into()), None, None, Some(vec![])).unwrap();
+        let t = Instant::now(); while !c.lock().unwrap().signs.done { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+        let aside = crate::chat::Aside { id: 1, uuid: "u".into(), text: "how far?".into(), ts: 1.0, state: crate::chat::AsideState::Done, reply: Some(("Half.".into(), 2.0)) };
+        c.lock().unwrap().asides.push(aside.clone());
+        assert_eq!(row(), open);
+        // Kept open: nothing heard from the window, the setting off, text in its box, on screen.
+        let says = UiSays { close_idle: true, unsent: Some(HashSet::new()), on_screen: HashSet::new() };
+        let (one, rested) = (HashSet::from([id.to_string()]), |c: &ChatRef| c.lock().unwrap().rested);
+        for u in [None, Some(UiSays { close_idle: false, ..says.clone() }), Some(UiSays { unsent: Some(one.clone()), ..says.clone() }), Some(UiSays { on_screen: one, ..says.clone() })] {
+            *b.ui_says.lock().unwrap() = u.clone(); b.rest_idle(); assert!(!rested(&c), "{u:?}");
+        }
+        *b.ui_says.lock().unwrap() = Some(says); b.rest_idle();
+        assert!(rested(&c), "{:?}", crate::chat::stay_open(&c.lock().unwrap().idle_in(b.around(id), None)));
+        // Sent while the process ends: a new one gets it, with the feed's side replies.
+        assert_eq!(b.chat_send_now(Some(id), "and the roof", &[], None, None, None, vec![], None, false), Ok(id.to_string()));
+        let n = b.chats.get(id).unwrap();
+        assert!(!c.lock().unwrap().alive && !Arc::ptr_eq(&n, &c));
+        { let g = n.lock().unwrap(); assert!(g.alive && !g.rested && g.asides == [aside.clone()] && g.name.as_deref() == Some("Walls")); }
+        let log = crate::chathost::log_path(&crate::chathost::hosts_dir(), n.lock().unwrap().host_id());
+        let t = Instant::now(); while !fs::read_to_string(&log).unwrap_or_default().contains("and the roof") { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+        // Closed again (its last turn made to say "done" an hour ago): the row stays, also after a restart of the dashboard, until the user closes it.
+        let t = Instant::now(); while n.lock().unwrap().busy { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+        { let mut g = n.lock().unwrap(); g.settled_for_test(now_ms() - 61.0 * 60e3); }
+        assert_eq!(row(), open);
+        b.rest_idle();
+        assert!(rested(&n) && crate::chat::Chats::wait_ended(&n, Duration::from_secs(20)));
+        assert_eq!(row(), open);
+        b.chats.map.lock().unwrap().clear();
+        b.reattach_hosts();
+        assert_eq!(row(), open);
+        assert_eq!(b.chats.get(id).unwrap().lock().unwrap().name.as_deref(), Some("Walls"));
+        b.chat_close(id);
+        let t = Instant::now(); while chat_meta(id)["rested"] == true { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+        assert!(b.chats.get(id).is_none());
+    }
 }
 
 #[cfg(test)]
