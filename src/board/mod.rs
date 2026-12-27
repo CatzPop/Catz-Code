@@ -270,9 +270,11 @@ pub fn date_text(d: u32, today: u32) -> String {
 }
 
 pub fn path_for(project: &str) -> PathBuf { Path::new(project).join(REL_PATH) }
+/// Is there a board that can be read?
+pub(crate) fn is_there(project: &Path) -> bool { let p = project.join(REL_PATH); near(&p).is_ok() && p.is_file() }
 /// The text of a board file. Boards are read before the user said that they trust the folder, so not through a link to another PC.
 pub(crate) fn read_file(p: &Path) -> std::io::Result<String> { near(p)?; std::fs::read_to_string(p) }
-fn near(p: &Path) -> std::io::Result<()> { crate::git::link_away(p, p.parent().unwrap_or(p)).map_or(Ok(()), |to| Err(std::io::Error::other(format!("a link leads to {to}, on another PC")))) }
+fn near(p: &Path) -> std::io::Result<()> { crate::trust::link_out(p, p.parent().unwrap_or(p)).map_or(Ok(()), |to| Err(std::io::Error::other(format!("a link leads to {to}, on another PC")))) }
 
 /// The format, as told to Claude when it plans a board or is asked about one.
 pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project folder. Format:\n\

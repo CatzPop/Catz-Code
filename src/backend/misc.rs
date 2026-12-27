@@ -120,9 +120,16 @@ impl Backend {
         c
     }
 
-    /// `claude` in a console window of its own, where there is no Windows Terminal. The folder is on no command line: with `cmd /c start /D <folder>` one
-    /// named `a&x` ran `x`.
-    fn console(cwd: &str, bin: &str, args: &[String], flags: u32) -> std::process::Command { let mut c = Self::users_program(bin, flags); c.args(args).current_dir(cwd); c }
+    /// `claude` in a console window of its own, where there is no Windows Terminal. By `start`: a child of this app would get its output handles (crash.log).
+    /// The folder and the program stand in variables, in quotes, which cmd reads as they are: written into the line, a folder named `a&x` ran `x`.
+    /// `how` = more switches for `start`.
+    fn console(cwd: &str, bin: &str, args: &[String], how: &str) -> std::process::Command {
+        let args: String = args.iter().map(|a| format!(" \"{}\"", a.replace(['"', '%'], ""))).collect();
+        let mut c = Self::users_program("cmd.exe", CREATE_NO_WINDOW);
+        c.env("CATZ_TERM_DIR", cwd).env("CATZ_TERM_BIN", bin);
+        #[cfg(windows)] { use std::os::windows::process::CommandExt; c.raw_arg(format!("/d /v:off /c start \"Claude\" {how} /D \"%CATZ_TERM_DIR%\" \"%CATZ_TERM_BIN%\"{args}")); }
+        c
+    }
 
     pub fn open_terminal(&self, cwd: &str, args: &[String], title: &str) {
         let title: String = title.replace([';', '"'], " ");
@@ -132,8 +139,7 @@ impl Backend {
         wt.args(["-w", "claude-dash", "nt", "--title", if title.trim().is_empty() { "Claude" } else { &title }, "-d", cwd, &bin]).args(&args);
         // (It splits its command line at each `;`, quoted or not: a folder's name could start a command.)
         if [cwd, bin.as_str()].iter().any(|p| p.contains(';')) || wt.spawn().is_err() {
-            const CREATE_NEW_CONSOLE: u32 = 0x10;
-            if let Err(e) = Self::console(cwd, &bin, &args, CREATE_NEW_CONSOLE).spawn() { self.toast(format!("Couldn't open a terminal: {e}"), true); }
+            if let Err(e) = Self::console(cwd, &bin, &args, "").spawn() { self.toast(format!("Couldn't open a terminal: {e}"), true); }
         }
     }
 
@@ -328,11 +334,14 @@ mod tests {
     fn a_terminal_runs_nothing_from_a_folders_name() {
         let base = std::env::temp_dir().join(format!("catz-term-name-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let d = base.join("a&md,ran;md,ran"); fs::create_dir_all(&d).unwrap();
-        let mut c = Backend::console(&d.to_string_lossy(), "cmd.exe", &["/c".into(), "echo x>here".into()], CREATE_NO_WINDOW);
-        assert!(c.status().unwrap().success());
-        let names = |p: &std::path::Path| fs::read_dir(p).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert_eq!((names(&d), names(&base).len()), (vec!["here".to_string()], 1));
+        for (i, name) in ["a&md,ran;md,ran", "%OS%&md,ran", "a b^&md ran"].iter().enumerate() {
+            let d = base.join(i.to_string()).join(name); fs::create_dir_all(&d).unwrap();
+            // (`git init` shows which folder it was started in.)
+            let _ = Backend::console(&d.to_string_lossy(), "git.exe", &["init".into(), "-q".into()], "/B /WAIT").status().unwrap();
+            let names = |p: &std::path::Path| fs::read_dir(p).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+            assert_eq!((names(&d), names(d.parent().unwrap())), (vec![".git".to_string()], vec![name.to_string()]));
+        }
+        assert!(!std::path::Path::new("ran").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

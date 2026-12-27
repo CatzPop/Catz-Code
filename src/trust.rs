@@ -108,7 +108,9 @@ fn list() -> Option<Vec<PathBuf>> {
     }
 }
 /// The trusted folders that lie on another PC's share: a link of the user's own can lead there.
-pub(crate) fn on_shares() -> Vec<PathBuf> { list().unwrap_or_default().into_iter().filter(|d| plain(d).to_string_lossy().starts_with(r"\\")).collect() }
+fn on_shares() -> Vec<PathBuf> { list().unwrap_or_default().into_iter().filter(|d| plain(d).to_string_lossy().starts_with(r"\\")).collect() }
+/// `git::link_away`, but a link to a share the user has a trusted folder on is their own.
+pub(crate) fn link_out(p: &Path, home: &Path) -> Option<String> { crate::git::link_away(p, home).filter(|_| !on_shares().iter().any(|h| crate::git::link_away(p, h).is_none())) }
 fn allowed(dir: &Path, list: &[PathBuf]) -> bool {
     let Ok(real) = std::fs::canonicalize(dir) else { return false };
     for d in real.ancestors() {

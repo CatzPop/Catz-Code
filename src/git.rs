@@ -1793,7 +1793,9 @@ pub(crate) mod tests {
     pub(crate) fn behind_far_link(base: &Path) -> (PathBuf, PathBuf) {
         let l = base.join("links"); let real = l.join("0/a"); std::fs::create_dir_all(&real).unwrap();
         let win = |p: PathBuf| p.to_string_lossy().replace('/', "\\");
-        for i in 1..=61 { std::fs::create_dir(l.join(i.to_string())).unwrap(); assert!(Command::new("cmd").args(["/c", "mklink", "/J", &win(l.join(format!("{i}/a"))), &win(l.join(format!("{}/a", i - 1)))]).output().unwrap().status.success()); }
+        // (One cmd for all: it is slow to start.)
+        let make: String = (1..=61).map(|i| { std::fs::create_dir(l.join(i.to_string())).unwrap(); format!("@mklink /J \"{}\" \"{}\" || exit /b 1\r\n", win(l.join(format!("{i}/a"))), win(l.join(format!("{}/a", i - 1)))) }).collect();
+        std::fs::write(base.join("make.cmd"), make).unwrap(); assert!(Command::new("cmd").arg("/c").arg(win(base.join("make.cmd"))).output().unwrap().status.success());
         (l.join("61/a"), real)
     }
     /// What the app reads before the user said that they trust a folder, or by itself, isn't read through a link to another PC.
@@ -1815,6 +1817,7 @@ pub(crate) mod tests {
         assert_eq!((load(&real), load(&far)), ((1, 0), (0, 1)), "there, but not read");
         assert!(board::set_status(&s(&far), 1, board::Status::Done).unwrap_err().contains("another PC") && std::fs::read_to_string(real.join("BOARD.md")).unwrap().contains("[ ] 1."));
         let agent = |p: &Path| board::agents(&s(p)).contains(&"catz-test-agent".to_string()); assert!(agent(&real) && !agent(&far));
+        assert!(board::is_there(&real) && !board::is_there(&far));
         // The Code tab: no look, no read, no save.
         let files::Read::Text(t) = files::read(&real.join("a.rs")) else { panic!() };
         assert!(matches!(files::read(&far.join("a.rs")), files::Read::No(e) if e.contains("another PC")));

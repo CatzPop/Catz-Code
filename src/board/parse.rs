@@ -310,8 +310,9 @@ pub(super) fn area_line(line: &str) -> Option<String> {
 /// (the `name:` in the file's front matter, else the file name). Sorted, no duplicates. Small directory reads: backend threads only.
 pub fn agents(project: &str) -> Vec<String> {
     let mut dirs = vec![Path::new(project).join(".claude").join("agents")];
-    // (Read before the user said that they trust the folder: not through a link to another PC.)
-    let away = |p: &Path| crate::git::link_away(p, Path::new(project)).is_some();
+    // (The project's own are read before the user said that they trust the folder: not through a link to another PC.)
+    let own = dirs[0].clone();
+    let away = |p: &Path| p.starts_with(&own) && crate::trust::link_out(p, Path::new(project)).is_some();
     if away(&dirs[0]) { dirs.clear(); }
     if let Some(h) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) { dirs.push(PathBuf::from(h).join(".claude").join("agents")); }
     let mut out: Vec<String> = dirs.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()).filter_map(|e| {

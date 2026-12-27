@@ -1228,7 +1228,7 @@ impl Chats {
         } else { None };
         // A file we can't write only costs memory (every server starts as before), so it doesn't stop the chat.
         let settings = crate::mcp::write_settings(&o.session_id, &o.deny_mcp).unwrap_or_else(|e| { eprintln!("mcp settings for {}: {e}", o.session_id); None });
-        let args = claude_args(&o, crate::board::note_file(std::path::Path::new(&o.cwd).join("BOARD.md").is_file()).as_deref(), mcp_cfg.as_deref(), settings.as_deref());
+        let args = claude_args(&o, crate::board::note_file(crate::board::is_there(std::path::Path::new(&o.cwd))).as_deref(), mcp_cfg.as_deref(), settings.as_deref());
         // The host runs `claude` (this exe with `--chat-host`); a fresh host id per start, so a restart never meets the old host's files.
         let dir = chathost::hosts_dir();
         let host_id = new_uuid();

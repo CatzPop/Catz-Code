@@ -1856,7 +1856,7 @@ impl Backend {
     pub fn board_plan(&self, project: &str, goal: &str, mode: Option<String>, model: Option<String>) { self.board_plan_sel(project, goal, mode, model, true) }
     pub fn board_plan_sel(&self, project: &str, goal: &str, mode: Option<String>, model: Option<String>, select: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let text = plan_text(goal, crate::board::path_for(project).exists());
+        let text = plan_text(goal, fs::symlink_metadata(crate::board::path_for(project)).is_ok());
         let project = project.to_string();
         self.job(move |b| {
             let agents = crate::board::agents(&project);

@@ -68,12 +68,16 @@ fn encode(raw: &str, enc: Enc) -> Result<Vec<u8>, String> {
 }
 
 fn read_of(b: &[u8]) -> Read { match decode(b) { Ok((raw, enc)) => Read::Text(Arc::new(Disk { hash: hash(b), raw, enc })), Err(e) => Read::No(e) } }
-/// Where a link on the way to a file leads, when that is another PC the user has no trusted folder on: such a file is neither looked at nor read nor saved,
+/// Where a link on the way to a file leads, when that is another PC (not the share of a trusted folder, or of the listed project the file is in): such a file is neither looked at nor read nor saved,
 /// also not after a click, which only sees the name in the project. (Files of a running call open without one.) A link that stays on this PC is
 /// followed, by a save too: what is on screen, and what is replaced, is the text of the file it leads to.
 fn far_link(p: &Path) -> Option<String> {
-    let to = crate::git::link_away(p, p.ancestors().last().unwrap_or(p))?;
-    if crate::trust::on_shares().iter().any(|home| crate::git::link_away(p, home).is_none()) { None } else { Some(format!("A link leads to {to}, on another PC, so it isn't opened here")) }
+    let to = crate::trust::link_out(p, p.ancestors().last().unwrap_or(p))?;
+    // (The user's own link can lead to the project.)
+    let name = crate::util::norm_path(&p.to_string_lossy());
+    let own = |home: &str| name.strip_prefix(&crate::util::norm_path(home)).is_some_and(|r| r.starts_with('\\')) && crate::git::link_away(p, Path::new(home)).is_none();
+    if super::load_projects().iter().any(|x| own(&x.path)) { return None; }
+    Some(format!("A link leads to {to}, on another PC, so it isn't opened here"))
 }
 /// The bytes, or what the file is instead.
 fn bytes(path: &Path) -> Result<Vec<u8>, Read> {
@@ -90,6 +94,7 @@ pub fn read(path: &Path) -> Read { match bytes(path) { Ok(b) => read_of(&b), Err
 fn mark(path: &Path) -> Option<u64> {
     struct To(std::collections::hash_map::DefaultHasher);
     impl Write for To { fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { std::hash::Hasher::write(&mut self.0, b); Ok(b.len()) } fn flush(&mut self) -> std::io::Result<()> { Ok(()) } }
+    if far_link(path).is_some() { return None; }
     match bytes(path) {
         Ok(b) => Some(hash(&b)),
         Err(Read::No(_)) => { let mut h = To(Default::default()); std::io::copy(&mut std::fs::File::open(path).ok()?, &mut h).ok()?; Some(std::hash::Hasher::finish(&h.0)) }
@@ -136,6 +141,7 @@ fn change_left(rec: &Path, f: impl FnOnce(&mut Left)) -> std::io::Result<Left> {
 }
 /// Delete an old version if it is what was opened; one that somebody changed stays for good. None = it is still held, false = its folder isn't there.
 fn tidy_one(aside: &Path, base: u64) -> Option<bool> {
+    if far_link(aside).is_some() { return Some(true); } // (somebody put a link there: not what was opened)
     match mark(aside) {
         Some(m) if m == base => std::fs::remove_file(aside).ok().map(|_| true),
         Some(_) => Some(true),
