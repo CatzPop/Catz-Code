@@ -121,12 +121,12 @@ pub(super) fn is_command(text: &str) -> bool {
 }
 
 /// A shell command that may have written files.
-struct Cmd { text: String, cwd: String, ps: bool }
+struct Cmd { text: String, cwd: String, ps: bool, /** when it began (0 = not said) */ at: f64 }
 enum Call { /** `norm_path` */ File(String), Shell(Cmd) }
-/// The files the edit tools wrote, by one log (`norm_path`), each with when it was first (0 = not said), of a subagent's (`sub`) also its shell commands with
-/// when each was over, and the calls without a result yet, by id.
+/// The files the edit tools wrote, by one log (`norm_path`), each with when it was first (0 = not said), of a subagent's (`sub`) also its shell commands,
+/// and the calls without a result yet, by id.
 #[derive(Default)]
-struct Log { wrote: HashMap<String, f64>, ran: Vec<(Cmd, f64)>, open: HashMap<String, Call> }
+struct Log { wrote: HashMap<String, f64>, ran: Vec<Cmd>, open: HashMap<String, Call> }
 impl Log {
     fn feed(&mut self, text: &str, sub: bool) {
         for l in text.lines() {
@@ -136,20 +136,20 @@ impl Log {
             let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
             // (A subagent's log has its calls once more in `api-request-blob` lines, without time and folder.)
             if !matches!(vstr(&e, "type"), Some("assistant" | "user")) { continue; }
-            let cwd = vstr(&e, "cwd").unwrap_or("");
+            let (cwd, at) = (vstr(&e, "cwd").unwrap_or(""), vstr(&e, "timestamp").and_then(parse_iso).unwrap_or(0.0));
             for c in e["message"]["content"].as_array().into_iter().flatten() {
                 match vstr(c, "type") {
                     Some("tool_use") => if let (Some(id), Some(name)) = (vstr(c, "id"), vstr(c, "name")) {
                         let (inp, ps) = (&c["input"], name == "PowerShell");
                         if crate::code::is_edit_tool(name) { if let Some(p) = vstr(inp, "file_path").or(vstr(inp, "notebook_path")) { self.open.insert(id.into(), Call::File(norm_path(&std::path::Path::new(cwd).join(p).to_string_lossy()))); } }
-                        else if sub && crate::changes::is_shell(name) { if let Some(t) = vstr(inp, "command").filter(|t| crate::changes::may_write(t, cwd, ps)) { self.open.insert(id.into(), Call::Shell(Cmd { text: t.into(), cwd: cwd.into(), ps })); } }
+                        else if sub && crate::changes::is_shell(name) { if let Some(t) = vstr(inp, "command").filter(|t| crate::changes::may_write(t, cwd, ps)) { self.open.insert(id.into(), Call::Shell(Cmd { text: t.into(), cwd: cwd.into(), ps, at })); } }
                     },
                     Some("tool_result") => if let Some(call) = vstr(c, "tool_use_id").and_then(|id| self.open.remove(id)) {
-                        let (at, bad) = (vstr(&e, "timestamp").and_then(parse_iso).unwrap_or(0.0), c["is_error"].as_bool() == Some(true));
+                        let bad = c["is_error"].as_bool() == Some(true);
                         match call {
                             Call::File(p) => if !bad { self.wrote.entry(p).or_insert(at); },
                             // One that ended with an error did run (`sed -i ... && cargo test`), one the user said no to didn't.
-                            Call::Shell(r) => if !bad || vstr(c, "content").or(vstr(&c["content"][0], "text")).is_some_and(|t| t.starts_with("Exit code")) { self.ran.push((r, at)); },
+                            Call::Shell(r) => if !bad || vstr(c, "content").or(vstr(&c["content"][0], "text")).is_some_and(|t| t.starts_with("Exit code")) { self.ran.push(r); },
                         }
                     },
                     _ => {}
@@ -157,9 +157,10 @@ impl Log {
             }
         }
     }
-    /// Did it write `path` before `at`? (Who wrote it only since knows the user's version.)
+    /// Did it write `path` before `at`? (Who wrote it only since knows the user's version.) A command counts from its start, also one that still runs or was
+    /// stopped: the `sed -i` in front of a long test is done at once.
     fn wrote(&self, path: &str, at: f64) -> bool {
-        self.wrote.get(&norm_path(path)).is_some_and(|t| *t <= at) || self.ran.iter().any(|(r, t)| *t <= at && crate::changes::wrote_by_text(&r.text, &r.cwd, r.ps, path))
+        self.wrote.get(&norm_path(path)).is_some_and(|t| *t <= at) || self.ran.iter().chain(self.open.values().filter_map(|c| match c { Call::Shell(r) => Some(r), Call::File(_) => None })).any(|r| r.at <= at && crate::changes::wrote_by_text(&r.text, &r.cwd, r.ps, path))
     }
 }
 type Logs = HashMap<PathBuf, TailState<Log>>;
@@ -187,6 +188,8 @@ impl Late {
     fn to_json(&self) -> Value {
         json!({ "saves": self.saves.iter().enumerate().map(|(i, s)| json!({ "path": s.path, "at": s.at, "told": s.told.iter().chain(self.done.iter().filter(|_| i == 0)).collect::<HashSet<_>>(), "old": [s.old.hash, s.old.raw], "new": [s.new.hash, s.new.raw] })).collect::<Vec<_>>() })
     }
+    /// Those of the last run, read late. (At the end: `done` is of the first one.)
+    pub fn take_in(&mut self, last: Late) { self.saves.extend(last.saves); }
     pub fn from_json(v: &Value) -> Late {
         let disk = |v: &Value| Some(Arc::new(Disk { hash: v[0].as_u64()?, raw: v[1].as_str()?.into(), enc: files::Enc::Utf8 }));
         Late { saves: v["saves"].as_array().into_iter().flatten().filter_map(|s| Some(Arc::new(Save { path: vstr(s, "path")?.into(), old: disk(&s["old"])?, new: disk(&s["new"])?, told: s["told"].as_array()?.iter().filter_map(|t| t.as_str().map(String::from)).collect(), at: s["at"].as_f64()? }))).collect(), ..Default::default() }
@@ -226,8 +229,10 @@ impl Backend {
         self.my_late.lock().unwrap().saves.push_back(Arc::new(Save { path: path.into(), old: old.clone(), new: new.clone(), told: chats, at }));
         self.start_late();
     }
-    /// Look the waiting saves up, on a thread of its own: messages go out by the queue `user_saved_now` runs in.
+    /// Look the waiting saves up, on a thread of its own: messages go out by the queue `user_saved_now` runs in. Not before the app knows its chats: they wait
+    /// for the next save or message then.
     fn start_late(&self) {
+        if !self.snapshot.read().unwrap().ready { return; }
         { let mut l = self.my_late.lock().unwrap(); if l.saves.is_empty() || std::mem::replace(&mut l.busy, true) { return; } }
         let me = self.me.clone();
         named("my-edits", move || {
@@ -243,15 +248,18 @@ impl Backend {
     /// The chats `code_tick` reads that edited the file by their whole log (`code_out` has the newest edits only) or by a subagent's. The first time that is
     /// a few hundred MB, then only what the logs gained. False = the app quits: `s` stays in the list (`keep_late`).
     fn late_look(&self, s: &Save, logs: &mut Logs) -> bool {
-        let (now, snap) = (now_ms(), self.snapshot.read().unwrap().clone());
+        // (The day before the save: it can be of the last run.)
+        let (now, snap) = (s.at.min(now_ms()), self.snapshot.read().unwrap().clone());
         let mut ids: Vec<(&String, f64)> = snap.sessions.iter().map(|s| (&s.session_id, s.last_ts.max(s.started_at), s.live)).filter(|x| x.2 || x.1 > now - 24.0 * 3600e3).map(|x| (x.0, x.1)).collect();
         ids.sort_by(|a, b| b.1.total_cmp(&a.1));
         ids.truncate(40);
         let mut ids: VecDeque<String> = ids.into_iter().map(|x| x.0.clone()).collect();
         let mut seen = HashSet::new();
         loop {
-            let first = { let l = self.my_late.lock().unwrap(); l.first.clone().filter(|f| !l.done.contains(f)) };
+            let first = { let l = self.my_late.lock().unwrap(); l.first.as_ref().map(|f| self.id_now(f)).filter(|f| !l.done.contains(f)) };
             let id = match first { Some(f) => { ids.retain(|i| self.id_now(i) != f); f } None => match ids.pop_front() { Some(i) => i, None => break } };
+            // (One that got a new id can be in the list by both.)
+            if self.my_late.lock().unwrap().done.contains(&self.id_now(&id)) { continue; }
             let main = self.transcripts.lock().unwrap().find(&id);
             let (all, mut hit) = (main.map(logs_of).unwrap_or_default(), false);
             let subs = all.len().saturating_sub(1);
@@ -283,8 +291,8 @@ impl Backend {
     pub(super) fn wait_my_edits(&self, chat: &str) {
         let (t, id) = (Instant::now(), self.id_now(chat));
         self.my_late.lock().unwrap().first = Some(id.clone());
-        self.start_late(); // (those of the last run)
-        let waits = || { let l = self.my_late.lock().unwrap(); l.busy && !(l.saves.is_empty() || l.saves.len() == 1 && l.done.contains(&id)) };
+        // (Started here: those of the last run.)
+        let waits = || { self.start_late(); let l = self.my_late.lock().unwrap(); !(l.saves.is_empty() || l.saves.len() == 1 && l.done.contains(&id)) };
         while waits() && t.elapsed() < Duration::from_secs(2) && !self.quitting.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(15)); }
     }
 
@@ -422,7 +430,25 @@ mod tests {
         let took = |id: &str| { let t = Instant::now(); b.wait_my_edits(id); t.elapsed() };
         assert!(took("one") >= Duration::from_secs(2));
         assert!((0..10).any(|_| took("two") < Duration::from_secs(1)));
-        *b.my_late.lock().unwrap() = Late::default();
+        // Those of the last run wait until the app knows its chats. (Its own passes fill the list too.)
+        assert!((0..50).any(|_| {
+            { let mut l = b.my_late.lock().unwrap(); (l.busy, l.done) = (false, HashSet::new()); }
+            *b.snapshot.write().unwrap() = Arc::new(Snapshot::default()); b.start_late();
+            let waits = !b.my_late.lock().unwrap().busy;
+            { let mut s = b.snapshot.write().unwrap(); let mut x = (**s).clone(); x.ready = true; *s = Arc::new(x); }
+            waits
+        }));
+        let idle = || while { b.wait_my_edits("two"); let l = b.my_late.lock().unwrap(); l.busy || !l.saves.is_empty() } { std::thread::sleep(Duration::from_millis(5)); };
+        idle();
+
+        // A chat with a new id, in the list by both, is told once.
+        fs::create_dir_all(dir.join("two-new/subagents")).unwrap(); fs::copy(dir.join("two.jsonl"), dir.join("two-new.jsonl")).unwrap(); fs::copy(deep.join("agent-2.jsonl"), dir.join("two-new/subagents/agent-2.jsonl")).unwrap();
+        assert!(by_logs("C:\\p\\sed.rs", 1)); b.with_my_edits(|m| m.take(&["two"]));
+        { let mut s = b.snapshot.write().unwrap(); let mut x = (**s).clone(); if let Some(mut v) = x.sessions.iter().find(|s| s.session_id == "two").cloned() { v.session_id = "two-new".into(); x.sessions.push(v); } *s = Arc::new(x); }
+        b.phone_remap.lock().unwrap().insert("two".into(), "two-new".into());
+        save("C:\\p\\sed.rs", "1\n", "2\n"); idle();
+        assert_eq!(b.with_my_edits(|m| m.take(&["two", "two-new"])).len(), 1);
+        b.phone_remap.lock().unwrap().clear();
 
         // The app quits before the logs are read: the next run looks, for a chat it may not have in its list yet, and once.
         { let hold = b.transcripts.lock().unwrap(); save("C:\\p\\sed.rs", "1\n", "2\n"); b.quitting.store(true, Ordering::Relaxed); drop(hold); }
@@ -519,15 +545,16 @@ mod tests {
 
     #[test]
     fn a_subagents_log_says_what_its_shell_wrote() {
-        let at = |s: String, t: &str| s.replace("\"type\":\"user\"", &format!("\"type\":\"user\",\"timestamp\":\"2026-12-01T10:00:{t}.000Z\""));
+        let at = |s: String, t: &str| s.replace("\"type\":\"assistant\"", &format!("\"type\":\"assistant\",\"timestamp\":\"2026-12-01T10:00:{t}.000Z\""));
         let no = |id: &str| result(id, true).replace("\"x\"", "\"The user doesn't want to proceed with this tool use.\"");
-        let text = shell("s1", "sed -i s/a/b/ src/a.rs") + &at(result("s1", false), "10") + &shell("s2", "sed -i s/a/b/ src/no.rs") + &at(no("s2"), "11") + &shell("s3", "cat src/read.rs") + &at(result("s3", false), "12") + &shell("s4", "sed -i s/a/b/ src/open.rs");
+        let text = at(shell("s1", "sed -i s/a/b/ src/a.rs"), "10") + &result("s1", false) + &at(shell("s2", "sed -i s/a/b/ src/no.rs"), "11") + &no("s2") + &at(shell("s3", "cat src/read.rs"), "12") + &result("s3", false) + &at(shell("s4", "sed -i s/a/b/ src/open.rs && cargo test"), "13");
         // (The same calls again, without their time.)
         let blob = shell("s1", "sed -i s/a/b/ src/a.rs").replace("\"assistant\"", "\"api-request-blob\"") + &result("s1", false).replace("\"type\":\"user\"", "\"type\":\"api-request-blob\"");
         let mut l = Log::default(); l.feed(&(text.clone() + &blob), true);
         let t = |s: &str| parse_iso(&format!("2026-12-01T10:00:{s}.000Z")).unwrap();
         assert!(l.wrote("C:\\p\\src\\a.rs", t("10")) && !l.wrote("C:\\p\\src\\a.rs", t("09")), "only since");
-        assert!(["no", "read", "open"].iter().all(|f| !l.wrote(&format!("C:\\p\\src\\{f}.rs"), t("59"))));
+        assert!(l.wrote("C:\\p\\src\\open.rs", t("13")) && !l.wrote("C:\\p\\src\\open.rs", t("12")), "it still runs");
+        assert!(["no", "read"].iter().all(|f| !l.wrote(&format!("C:\\p\\src\\{f}.rs"), t("59"))));
         // The chat's own log: `Parser` has its shell's files.
         let mut l = Log::default(); l.feed(&text, false); assert!(l.ran.is_empty() && l.open.is_empty());
     }
