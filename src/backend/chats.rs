@@ -1427,7 +1427,7 @@ fn around_of(snap: &Snapshot, id: &str, ui: Option<&UiSays>, asking: bool, jobs:
     // A step's check, review and merge are over when the step is done and nothing is left of them, or only that they passed.
     let step_waits = s.and_then(|s| {
         if s.board_step.is_none() || s.board_gone { return Some(false); }
-        let board = project_key(&snap.projects, &s.cwd).filter(|p| snap.boards.get(p).is_some_and(|b| b.errors.is_empty()))?;
+        let board = project_key(&snap.projects, &s.cwd).filter(|p| snap.boards.get(p).is_some_and(|b| b.errors.iter().all(|e| snap.board_why.get(p) == Some(e))))?; // (a file that is only behind a link now: its old steps still tell)
         let Some((n, t)) = snap.board_tasks.get(&board)?.iter().find(|(_, t)| t.session.as_deref() == Some(id)) else { return Some(false) }; // (the step has a newer chat)
         let check = snap.board_auto.checks.get(&board).and_then(|c| c.get(n));
         Some(t.state != TaskState::Done || check.is_some_and(|c| !matches!(c.phase, CheckPhase::Passed)))
@@ -1474,6 +1474,8 @@ mod rest_tests {
         assert_eq!(waits(step(T::Check, "newer", None)), no);
         let mut s = step(T::Done, "a", None); s.boards.clear();
         assert_eq!(waits(s), None, "the board can't be read");
+        let bad = |errors: &[&str]| { let mut s = step(T::Done, "a", None); let k = r"C:\made\up".to_string(); let mut b = (*s.boards[&k]).clone(); b.errors = errors.iter().map(|e| e.to_string()).collect(); s.boards.insert(k.clone(), Arc::new(b)); s.board_why.insert(k, "a link".into()); waits(s) };
+        assert_eq!((bad(&["a link"]), bad(&["a link", "Step 1 appears twice"])), (no, None), "behind a link the steps from before tell, a broken file doesn't");
     }
 
     #[test]
