@@ -1,16 +1,23 @@
 //! What the user changed by hand (Ctrl+S in the Code tab) in files a chat edited: that chat's next message takes it along (`with_note`), as a text
 //! block of its own that starts with `<system-reminder>`, so no feed shows it as the user's words. A message that never goes out gives it back (`given_back`).
 //! Which chats edited a file: first by what the app has at hand (`user_saved_now`), then by the whole logs of the same chats and of their subagents
-//! (`late_look`, a moment later). Left as it is: a chat that isn't live and was quiet for a day isn't told (two weeks of logs are gigabytes), nor one whose
-//! subagent changed the file by a shell command. A save is lost for the note when its answer comes while the app quits, or the app quits within the moment
-//! `late_look` takes: the file itself is safe, and quitting shouldn't wait for logs. A message that may not have reached Claude gives its note back, so Claude
-//! can hear it twice: better than never.
+//! (`late_look`, a moment later). A subagent's log has only the text of its shell commands, not what they changed (`toolUseResult`), and once the user saved,
+//! the file's time is the user's: so the text decides (`changes::wrote_by_text`), and a chat whose subagent's script only read the file is told too.
+//! Left as it is: a chat that isn't live and was quiet for a day isn't told (two weeks of logs are gigabytes); nor one whose subagent changed the file by a
+//! command that doesn't name it (`python fix.py`, `git checkout`), or that changed it by the shell itself longer ago than `code_tick` reads back (8 MB). A save is
+//! lost for the note when its answer comes while the app quits: the file itself is safe. One `late_look` isn't through with then waits for the next start
+//! (`keep_late`). A message waits 2 s at most, for the logs of its own chat only, and those are read first; when they take longer, the next message has the note.
+//! A message that may not have reached Claude gives its note back, so Claude can hear it twice: better than never.
 use super::*;
 use crate::ui::editor::line_hunks;
 use files::Disk;
 use std::collections::VecDeque;
 
 pub(super) fn my_edits_file() -> PathBuf { data_dir().join("my-edits.json") }
+/// The saves `late_look` wasn't through with when the app quit.
+pub(super) fn my_late_file() -> PathBuf { data_dir().join("my-edits-late.json") }
+/// They are in memory now. (Left there, a crash would tell them twice.)
+pub(super) fn late_taken() { if !is_unread(&my_late_file()) { let _ = fs::remove_file(my_late_file()); } }
 
 const HEAD: &str = "<system-reminder>\nThe user changed these files by hand in the app's editor since their last message to you. The changes are the user's own and they stay: don't undo them, and read a file again before you change it.\n";
 const TAIL: &str = "\n</system-reminder>";
@@ -113,25 +120,46 @@ pub(super) fn is_command(text: &str) -> bool {
     text.strip_prefix('/').is_some_and(|t| { let w = t.split_whitespace().next().unwrap_or(""); !w.contains('/') || w.split_once(':').is_some_and(|(_, n)| n.starts_with(char::is_alphabetic) && !n.contains(['.', '/', '\\'])) })
 }
 
-/// The files the edit tools wrote, by one log (`norm_path`), each with when it was first (0 = not said), and the calls without a result yet, by id.
+/// A shell command that may have written files.
+struct Cmd { text: String, cwd: String, ps: bool }
+enum Call { /** `norm_path` */ File(String), Shell(Cmd) }
+/// The files the edit tools wrote, by one log (`norm_path`), each with when it was first (0 = not said), of a subagent's (`sub`) also its shell commands with
+/// when each was over, and the calls without a result yet, by id.
 #[derive(Default)]
-struct Log { wrote: HashMap<String, f64>, open: HashMap<String, String> }
+struct Log { wrote: HashMap<String, f64>, ran: Vec<(Cmd, f64)>, open: HashMap<String, Call> }
 impl Log {
-    fn feed(&mut self, text: &str) {
+    fn feed(&mut self, text: &str, sub: bool) {
         for l in text.lines() {
-            let call = l.contains("\"tool_use\"") && ["\"name\":\"Write\"", "\"name\":\"Edit\"", "\"name\":\"MultiEdit\"", "\"name\":\"NotebookEdit\""].iter().any(|n| l.contains(n));
+            let has = |n: &str| l.contains(n);
+            let call = has("\"tool_use\"") && (["\"name\":\"Write\"", "\"name\":\"Edit\"", "\"name\":\"MultiEdit\"", "\"name\":\"NotebookEdit\""].into_iter().any(has) || sub && ["\"name\":\"Bash\"", "\"name\":\"PowerShell\""].into_iter().any(has));
             if !call && !self.open.keys().any(|id| l.contains(id.as_str())) { continue; }
             let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
+            // (A subagent's log has its calls once more in `api-request-blob` lines, without time and folder.)
+            if !matches!(vstr(&e, "type"), Some("assistant" | "user")) { continue; }
+            let cwd = vstr(&e, "cwd").unwrap_or("");
             for c in e["message"]["content"].as_array().into_iter().flatten() {
                 match vstr(c, "type") {
-                    Some("tool_use") if vstr(c, "name").is_some_and(crate::code::is_edit_tool) => if let (Some(id), Some(p)) = (vstr(c, "id"), vstr(&c["input"], "file_path").or(vstr(&c["input"], "notebook_path"))) {
-                        self.open.insert(id.into(), norm_path(&std::path::Path::new(vstr(&e, "cwd").unwrap_or("")).join(p).to_string_lossy()));
+                    Some("tool_use") => if let (Some(id), Some(name)) = (vstr(c, "id"), vstr(c, "name")) {
+                        let (inp, ps) = (&c["input"], name == "PowerShell");
+                        if crate::code::is_edit_tool(name) { if let Some(p) = vstr(inp, "file_path").or(vstr(inp, "notebook_path")) { self.open.insert(id.into(), Call::File(norm_path(&std::path::Path::new(cwd).join(p).to_string_lossy()))); } }
+                        else if sub && crate::changes::is_shell(name) { if let Some(t) = vstr(inp, "command").filter(|t| crate::changes::may_write(t, cwd, ps)) { self.open.insert(id.into(), Call::Shell(Cmd { text: t.into(), cwd: cwd.into(), ps })); } }
                     },
-                    Some("tool_result") => if let Some(p) = vstr(c, "tool_use_id").and_then(|id| self.open.remove(id)) { if c["is_error"].as_bool() != Some(true) { self.wrote.entry(p).or_insert_with(|| vstr(&e, "timestamp").and_then(parse_iso).unwrap_or(0.0)); } },
+                    Some("tool_result") => if let Some(call) = vstr(c, "tool_use_id").and_then(|id| self.open.remove(id)) {
+                        let (at, bad) = (vstr(&e, "timestamp").and_then(parse_iso).unwrap_or(0.0), c["is_error"].as_bool() == Some(true));
+                        match call {
+                            Call::File(p) => if !bad { self.wrote.entry(p).or_insert(at); },
+                            // One that ended with an error did run (`sed -i ... && cargo test`), one the user said no to didn't.
+                            Call::Shell(r) => if !bad || vstr(c, "content").or(vstr(&c["content"][0], "text")).is_some_and(|t| t.starts_with("Exit code")) { self.ran.push((r, at)); },
+                        }
+                    },
                     _ => {}
                 }
             }
         }
+    }
+    /// Did it write `path` before `at`? (Who wrote it only since knows the user's version.)
+    fn wrote(&self, path: &str, at: f64) -> bool {
+        self.wrote.get(&norm_path(path)).is_some_and(|t| *t <= at) || self.ran.iter().any(|(r, t)| *t <= at && crate::changes::wrote_by_text(&r.text, &r.cwd, r.ps, path))
     }
 }
 type Logs = HashMap<PathBuf, TailState<Log>>;
@@ -150,9 +178,20 @@ fn logs_of(main: PathBuf) -> Vec<PathBuf> {
 
 /// A save for `late_look`, made `at`; `told` = the chats that have it already.
 struct Save { path: String, old: Arc<Disk>, new: Arc<Disk>, told: HashSet<String>, at: f64 }
-/// The saves that wait for it, whether its thread runs, and what it has read so far.
+/// The saves that wait for it (the first one until it is through with that), whether its thread runs, the chats it has looked at for the first one, the chat a
+/// message waits for (looked at before the others), and what it has read so far.
 #[derive(Default)]
-pub(super) struct Late { saves: VecDeque<Save>, busy: bool, logs: Logs }
+pub(super) struct Late { saves: VecDeque<Arc<Save>>, busy: bool, done: HashSet<String>, first: Option<String>, logs: Logs }
+impl Late {
+    /// The saves, each with the chats that need no look for it any more.
+    fn to_json(&self) -> Value {
+        json!({ "saves": self.saves.iter().enumerate().map(|(i, s)| json!({ "path": s.path, "at": s.at, "told": s.told.iter().chain(self.done.iter().filter(|_| i == 0)).collect::<HashSet<_>>(), "old": [s.old.hash, s.old.raw], "new": [s.new.hash, s.new.raw] })).collect::<Vec<_>>() })
+    }
+    pub fn from_json(v: &Value) -> Late {
+        let disk = |v: &Value| Some(Arc::new(Disk { hash: v[0].as_u64()?, raw: v[1].as_str()?.into(), enc: files::Enc::Utf8 }));
+        Late { saves: v["saves"].as_array().into_iter().flatten().filter_map(|s| Some(Arc::new(Save { path: vstr(s, "path")?.into(), old: disk(&s["old"])?, new: disk(&s["new"])?, told: s["told"].as_array()?.iter().filter_map(|t| t.as_str().map(String::from)).collect(), at: s["at"].as_f64()? }))).collect(), ..Default::default() }
+    }
+}
 
 impl Backend {
     /// Change the list, and have it written.
@@ -184,44 +223,69 @@ impl Backend {
             if g.file_calls.iter().any(|f| f.state != crate::chat::CallState::Failed && f.view.as_ref().and_then(|v| v.path.as_deref()).is_some_and(|p| is(p, &g.cwd))) { chats.insert(g.session_id.clone()); }
         }
         if !chats.is_empty() { self.with_my_edits(|m| for id in chats.iter().map(|c| self.id_now(c)).collect::<HashSet<_>>() { m.saved(&id, path, old, new, at); }); }
-        // (A thread of its own: messages go out by the queue this runs in.)
-        { let mut l = self.my_late.lock().unwrap(); l.saves.push_back(Save { path: path.into(), old: old.clone(), new: new.clone(), told: chats, at }); if std::mem::replace(&mut l.busy, true) { return; } }
+        self.my_late.lock().unwrap().saves.push_back(Arc::new(Save { path: path.into(), old: old.clone(), new: new.clone(), told: chats, at }));
+        self.start_late();
+    }
+    /// Look the waiting saves up, on a thread of its own: messages go out by the queue `user_saved_now` runs in.
+    fn start_late(&self) {
+        { let mut l = self.my_late.lock().unwrap(); if l.saves.is_empty() || std::mem::replace(&mut l.busy, true) { return; } }
         let me = self.me.clone();
         named("my-edits", move || {
             let mut logs = me.upgrade().map(|b| std::mem::take(&mut b.my_late.lock().unwrap().logs)).unwrap_or_default();
             while let Some(b) = me.upgrade() {
-                let s = { let mut l = b.my_late.lock().unwrap(); match l.saves.pop_front() { Some(s) => s, None => { (l.busy, l.logs) = (false, logs); return; } } };
-                b.late_look(s, &mut logs);
+                let s = { let mut l = b.my_late.lock().unwrap(); match l.saves.front() { Some(s) => s.clone(), None => { (l.busy, l.logs) = (false, logs); return; } } };
+                if !b.late_look(&s, &mut logs) { return; }
+                let mut l = b.my_late.lock().unwrap();
+                l.saves.pop_front(); l.done.clear();
             }
         });
     }
     /// The chats `code_tick` reads that edited the file by their whole log (`code_out` has the newest edits only) or by a subagent's. The first time that is
-    /// a few hundred MB, then only what the logs gained.
-    fn late_look(&self, s: Save, logs: &mut Logs) {
-        let (key, now, snap) = (norm_path(&s.path), now_ms(), self.snapshot.read().unwrap().clone());
+    /// a few hundred MB, then only what the logs gained. False = the app quits: `s` stays in the list (`keep_late`).
+    fn late_look(&self, s: &Save, logs: &mut Logs) -> bool {
+        let (now, snap) = (now_ms(), self.snapshot.read().unwrap().clone());
         let mut ids: Vec<(&String, f64)> = snap.sessions.iter().map(|s| (&s.session_id, s.last_ts.max(s.started_at), s.live)).filter(|x| x.2 || x.1 > now - 24.0 * 3600e3).map(|x| (x.0, x.1)).collect();
         ids.sort_by(|a, b| b.1.total_cmp(&a.1));
         ids.truncate(40);
+        let mut ids: VecDeque<String> = ids.into_iter().map(|x| x.0.clone()).collect();
         let mut seen = HashSet::new();
-        for (id, _) in ids {
-            let Some(main) = self.transcripts.lock().unwrap().find(id) else { continue };
-            let mut hit = false;
-            for f in logs_of(main) {
-                if self.quitting.load(Ordering::Relaxed) { return; }
+        loop {
+            let first = { let l = self.my_late.lock().unwrap(); l.first.clone().filter(|f| !l.done.contains(f)) };
+            let id = match first { Some(f) => { ids.retain(|i| self.id_now(i) != f); f } None => match ids.pop_front() { Some(i) => i, None => break } };
+            let main = self.transcripts.lock().unwrap().find(&id);
+            let (all, mut hit) = (main.map(logs_of).unwrap_or_default(), false);
+            let subs = all.len().saturating_sub(1);
+            for (i, f) in all.into_iter().enumerate() {
+                if self.quitting.load(Ordering::Relaxed) { return false; }
+                let sub = i < subs; // (the chat's own is the last)
                 let st = logs.entry(f.clone()).or_default();
-                st.update(&f, "", u64::MAX, |l: &mut Log, text| l.feed(text));
-                hit |= st.p.wrote.get(&key).is_some_and(|t| *t <= s.at); // (who wrote it only since knows the user's version)
+                st.update(&f, "", u64::MAX, |l: &mut Log, text| l.feed(text, sub));
+                hit = hit || st.p.wrote(&s.path, s.at);
                 seen.insert(f);
             }
-            if hit { self.with_my_edits(|m| { let id = self.id_now(id); if !s.told.iter().any(|t| self.id_now(t) == id) { m.saved(&id, &s.path, &s.old, &s.new, s.at); } }); }
+            // (Told and noted as looked at in one go: `keep_late` takes the list by the same lock.)
+            let mut l = self.my_late.lock().unwrap();
+            if self.quitting.load(Ordering::Relaxed) { return false; }
+            if hit { self.with_my_edits(|m| { let id = self.id_now(&id); if !s.told.iter().any(|t| self.id_now(t) == id) { m.saved(&id, &s.path, &s.old, &s.new, s.at); } }); }
+            l.done.extend([self.id_now(&id), id]);
         }
         logs.retain(|f, _| seen.contains(f));
+        true
+    }
+    /// The app quits: the saves `late_look` isn't through with go into a file, and are looked up with the first save or typed message of the next run.
+    pub(super) fn keep_late(&self) {
+        let l = self.my_late.lock().unwrap();
+        if !l.saves.is_empty() && !PASSIVE.load(Ordering::Relaxed) { write_later(my_late_file(), l.to_json()); }
     }
 
-    /// Before a message the user typed goes out: a save of just now may still be looked up (`late_look`; the first one takes about a second). No lock held here.
-    pub(super) fn wait_my_edits(&self) {
-        let t = Instant::now();
-        while self.my_late.lock().unwrap().busy && t.elapsed() < Duration::from_secs(2) && !self.quitting.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(15)); }
+    /// Before a message the user typed goes out to `chat`: a save of just now may still be looked up (`late_look`; all chats take about a second the first time,
+    /// so this one's turn comes first). No lock held here.
+    pub(super) fn wait_my_edits(&self, chat: &str) {
+        let (t, id) = (Instant::now(), self.id_now(chat));
+        self.my_late.lock().unwrap().first = Some(id.clone());
+        self.start_late(); // (those of the last run)
+        let waits = || { let l = self.my_late.lock().unwrap(); l.busy && !(l.saves.is_empty() || l.saves.len() == 1 && l.done.contains(&id)) };
+        while waits() && t.elapsed() < Duration::from_secs(2) && !self.quitting.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(15)); }
     }
 
     /// Stop the turn. The messages that waited behind it are dropped with it; what they told of the user's changes waits for the next one.
@@ -317,14 +381,60 @@ mod tests {
         // Written only after the user's save.
         use std::io::Write;
         fs::OpenOptions::new().append(true).open(dir.join("two.jsonl")).unwrap().write_all((call("t9", "Write", "C:\\p\\later.rs") + &result("t9", false).replace("\"type\":\"user\"", "\"type\":\"user\",\"timestamp\":\"2999-01-01T00:00:00.000Z\"")).as_bytes()).unwrap();
-        save("C:\\p\\later.rs", "1\n", "2\n"); b.wait_my_edits();
-        assert!(!b.my_late.lock().unwrap().busy && told(2), "a file nobody wrote, or not yet");
+        save("C:\\p\\later.rs", "1\n", "2\n"); while b.my_late.lock().unwrap().busy { std::thread::sleep(Duration::from_millis(10)); }
+        assert!(told(2), "a file nobody wrote, or not yet");
         send("two", "/c/p/sub.rs is wrong").unwrap();
         assert!(note(&last(&b.chats.get("two").unwrap())).unwrap().starts_with("C:\\p\\sub.rs\nline 1:"));
 
         // Its process is gone: not sent, so it stays.
         assert!(b.my_edits.lock().unwrap().0.contains_key("idle"));
         assert!(send("idle", "hi").is_err() && b.my_edits.lock().unwrap().0["idle"].len() == 1);
+
+        // A file a subagent's shell command wrote.
+        fs::write(deep.join("agent-2.jsonl"), shell("t3", "sed -i s/1/2/ sed.rs && cargo test") + &result("t3", true).replace("\"x\"", "\"Exit code 1\"")).unwrap();
+        assert!(by_logs("C:\\p\\sed.rs", 1)); b.with_my_edits(|m| m.take(&["two"]));
+
+        // A message typed right after the save waits until its chat's logs are read, from the PC and from the phone. (A PC under load may use up the 2 s: again then.)
+        let two = b.chats.get("two").unwrap();
+        { let mut g = two.lock().unwrap(); (g.credit, g.cap_hit) = (true, true); } // (what the phone sends waits in the queue too)
+        let quick = || { b.wait_my_edits("two"); while b.my_late.lock().unwrap().busy { std::thread::sleep(Duration::from_millis(5)); } b.with_my_edits(|m| m.take(&["two"])); };
+        for phone in [false, true] {
+            let noted = (0..10).any(|i| {
+                let text = format!("look {phone} {i}");
+                quick();
+                let hold = b.transcripts.lock().unwrap();
+                save("C:\\p\\sub.rs", "1\n", "2\n");
+                let there = || two.lock().unwrap().queue.iter().find(|v| v.to_string().contains(&text)).cloned();
+                let sent = if phone { let (b, text) = (b.clone(), text.clone()); Some(std::thread::spawn(move || b.phone_send(Some("two"), &text, vec![], None, None, None))) } else { b.chat_queue("two", &text, vec![], None, "two"); None };
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(there().is_none(), "it didn't wait");
+                drop(hold);
+                if let Some(t) = sent { t.join().unwrap().unwrap(); }
+                let from = Instant::now();
+                let v = loop { if let Some(v) = there() { break v; } assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(5)); };
+                note(&v).is_some_and(|n| n.starts_with("C:\\p\\sub.rs\nline 1:"))
+            });
+            assert!(noted, "phone: {phone}");
+        }
+        // For its own chat only, not for all of them.
+        quick();
+        { let mut l = b.my_late.lock().unwrap(); l.saves.push_back(Arc::new(Save { path: "x".into(), old: disk("1"), new: disk("2"), told: HashSet::new(), at: 1.0 })); l.busy = true; l.done.insert("two".into()); }
+        let took = |id: &str| { let t = Instant::now(); b.wait_my_edits(id); t.elapsed() };
+        assert!(took("one") >= Duration::from_secs(2));
+        assert!((0..10).any(|_| took("two") < Duration::from_secs(1)));
+        *b.my_late.lock().unwrap() = Late::default();
+
+        // The app quits before the logs are read: the next run looks, for a chat it may not have in its list yet, and once.
+        { let hold = b.transcripts.lock().unwrap(); save("C:\\p\\sed.rs", "1\n", "2\n"); b.quitting.store(true, Ordering::Relaxed); drop(hold); }
+        b.shutdown(false); assert!(write_later_flush(SETTINGS_WAIT));
+        assert!(told(0) || !b.my_edits.lock().unwrap().0.contains_key("two"));
+        let b = Backend::new(Arc::new(|| {}));
+        assert!(!my_late_file().exists() && b.my_late.lock().unwrap().saves.len() == 1);
+        let two = crate::chat::Chat::for_test("two", true); b.chats.map.lock().unwrap().insert("two".into(), two.clone());
+        b.wait_my_edits("two"); while b.my_late.lock().unwrap().busy { std::thread::sleep(Duration::from_millis(5)); }
+        b.chat_queue("two", "after", vec![], None, "two"); assert!(super::super::flush_jobs(&b.jobs, Duration::from_secs(20)));
+        assert_eq!(note(&last(&two)).unwrap(), "C:\\p\\sed.rs\nline 1:\n- 1\n+ 2");
+        b.shutdown(false); assert!(write_later_flush(SETTINGS_WAIT) && !my_late_file().exists());
     }
 
     #[test]
@@ -395,14 +505,30 @@ mod tests {
     }
 
     fn call(id: &str, tool: &str, path: &str) -> String { json!({ "type": "assistant", "cwd": "C:\\p", "message": { "content": [{ "type": "tool_use", "id": id, "name": tool, "input": { "file_path": path } }] } }).to_string() + "\n" }
+    fn shell(id: &str, cmd: &str) -> String { json!({ "type": "assistant", "cwd": "C:\\p", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": { "command": cmd } }] } }).to_string() + "\n" }
     fn result(id: &str, bad: bool) -> String { json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "is_error": bad, "content": "x" }] } }).to_string() + "\n" }
 
     #[test]
     fn a_log_says_what_was_written() {
         let mut l = Log::default();
-        l.feed(&(call("t1", "Edit", "C:/p/A.rs") + &call("t2", "Write", "b.rs") + &call("t3", "Edit", "C:\\p\\no.rs") + &call("t4", "Read", "C:\\p\\read.rs") + &result("t1", false) + &result("t3", true) + &result("t4", false)));
+        l.feed(&(call("t1", "Edit", "C:/p/A.rs") + &call("t2", "Write", "b.rs") + &call("t3", "Edit", "C:\\p\\no.rs") + &call("t4", "Read", "C:\\p\\read.rs") + &result("t1", false) + &result("t3", true) + &result("t4", false)), false);
         assert_eq!(l.wrote, HashMap::from([("c:\\p\\a.rs".to_string(), 0.0)]));
-        l.feed(&result("t2", false)); // (it comes with a later read)
+        l.feed(&result("t2", false), false); // (it comes with a later read)
         assert!(l.wrote.contains_key("c:\\p\\b.rs") && l.wrote.len() == 2 && l.open.is_empty());
+    }
+
+    #[test]
+    fn a_subagents_log_says_what_its_shell_wrote() {
+        let at = |s: String, t: &str| s.replace("\"type\":\"user\"", &format!("\"type\":\"user\",\"timestamp\":\"2026-12-01T10:00:{t}.000Z\""));
+        let no = |id: &str| result(id, true).replace("\"x\"", "\"The user doesn't want to proceed with this tool use.\"");
+        let text = shell("s1", "sed -i s/a/b/ src/a.rs") + &at(result("s1", false), "10") + &shell("s2", "sed -i s/a/b/ src/no.rs") + &at(no("s2"), "11") + &shell("s3", "cat src/read.rs") + &at(result("s3", false), "12") + &shell("s4", "sed -i s/a/b/ src/open.rs");
+        // (The same calls again, without their time.)
+        let blob = shell("s1", "sed -i s/a/b/ src/a.rs").replace("\"assistant\"", "\"api-request-blob\"") + &result("s1", false).replace("\"type\":\"user\"", "\"type\":\"api-request-blob\"");
+        let mut l = Log::default(); l.feed(&(text.clone() + &blob), true);
+        let t = |s: &str| parse_iso(&format!("2026-12-01T10:00:{s}.000Z")).unwrap();
+        assert!(l.wrote("C:\\p\\src\\a.rs", t("10")) && !l.wrote("C:\\p\\src\\a.rs", t("09")), "only since");
+        assert!(["no", "read", "open"].iter().all(|f| !l.wrote(&format!("C:\\p\\src\\{f}.rs"), t("59"))));
+        // The chat's own log: `Parser` has its shell's files.
+        let mut l = Log::default(); l.feed(&text, false); assert!(l.ran.is_empty() && l.open.is_empty());
     }
 }

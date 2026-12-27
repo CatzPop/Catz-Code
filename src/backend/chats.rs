@@ -947,7 +947,7 @@ impl Backend {
         let (sid, cwd) = (session_id.map(String::from), cwd.map(String::from));
         let n = self.outbox.put((draft_key.to_string(), text.to_string(), images));
         self.job(move |b| {
-          if sid.is_some() { b.wait_my_edits(); }
+          if let Some(id) = &sid { b.wait_my_edits(id); }
           let Some((key, orig, images)) = b.outbox.take(n) else { return }; // (kept for the next start: the app is quitting)
           // Quitting: no Claude is started any more (it can take longer than the app waits, and "stop chats" would end it at once).
           let ready = || sid.as_deref().and_then(|i| Some((i, b.chats.get(i)?))).is_some_and(|(i, c)| { let open = { let g = c.lock().unwrap(); g.alive && !g.rested }; open && !b.restart_first(i, &c) });

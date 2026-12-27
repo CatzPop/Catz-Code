@@ -331,6 +331,16 @@ pub fn add_shell_paths(out: &mut Vec<String>, paths: &[String], project: &str) {
 /// Can this command have written the file `path` (full), as far as its text tells: does it name it, or run a script, which can write any file?
 pub fn may_have_written(cmd: &str, cwd: &str, ps: bool, path: &str) -> bool { let n = Named::new(cmd, cwd, ps); n.walk.script || n.has(path) }
 
+/// Did this command write the file `path` (full), as far as its text alone tells: by itself (`sed -i`, `mv`, a `>`), or as a script that names it? Of a script
+/// a path that isn't whole counts only in the repos (or folders) the command works in: `src/a.rs` is in many. For a log without the result's details, as a subagent's
+/// is; looks for the repos on the disk.
+pub fn wrote_by_text(cmd: &str, cwd: &str, ps: bool, path: &str) -> bool {
+    let (n, full) = (Named::new(cmd, cwd, ps), plain(path));
+    let whole = || n.text.contains(&full) || full.split_once(":/").is_some_and(|(d, p)| n.text.contains(&format!("/{d}/{p}")));
+    let near = || n.dirs.iter().any(|d| { let r = repo_root(d).map_or_else(|| d.clone(), |r| plain(&r)); full.strip_prefix(r.trim_end_matches('/')).is_some_and(|x| x.starts_with('/')) });
+    n.writes(path) || n.walk.script && n.has(path) && (whole() || !n.lost.is_empty() || near())
+}
+
 /// Can this command have changed files at all, or committed? By the obvious forms: a script, a `>`, `rm` and its like, the git commands that do.
 pub fn may_write(cmd: &str, cwd: &str, ps: bool) -> bool {
     let w = command_walk(cmd, cwd, ps);
@@ -1262,6 +1272,16 @@ mod tests {
         assert!(!names("cargo build", "F:\\My Game\\build") && names("x out/build", "F:\\My Game\\out\\build"));
         assert!(names("open('build', 'w')", "F:\\My Game\\build") && names("echo x >> build", "F:\\My Game\\build") && names("fix Makefile", "F:\\My Game\\Makefile"));
         for t in ["x 'docs/my notes+[1].md'", "x docs/my\\ notes+\\[1\\].md", "x 'docs\\my notes+[1].md'"] { assert!(names(t, "F:\\My Game\\docs\\My Notes+[1].md"), "{t}"); }
+    }
+
+    #[test]
+    fn a_command_wrote_a_file_by_its_text() {
+        let by = |cmd: &str, cwd: &str| wrote_by_text(cmd, cwd, false, "C:\\made-up\\src\\a.rs");
+        for c in ["sed -i 's/x/y/' src/a.rs && cargo test", "sed -i s/x/y/ src/*.rs", "cd src; echo x > a.rs", "mv b.rs /c/made-up/src/a.rs", "python - <<'E'\np='src/a.rs'\nopen(p,'w').write('x')\nE", "cd $X && python fix.py src/a.rs"] { assert!(by(c, "C:\\made-up"), "{c}"); }
+        for c in ["cat src/a.rs", "grep x src/a.rs > out.txt", "python fix.py", "sed -i s/x/y/ src/b.rs", "python fix.py other/a.rs"] { assert!(!by(c, "C:\\made-up"), "{c}"); }
+        // Another repo has a file of that name too.
+        assert!(!by("python fix.py src/a.rs", "C:\\made-up-too") && !by("sed -i s/x/y/ src/a.rs", "C:\\made-up-too"));
+        assert!(by("python fix.py C:/made-up/src/a.rs", "C:\\made-up-too") && by("python fix.py /c/made-up/src/a.rs", "C:\\made-up-too"));
     }
 
     #[test]

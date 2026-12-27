@@ -732,7 +732,7 @@ impl Backend {
             files: Arc::new(files::Files::start(repaint.clone())),
             unsaved_code: Mutex::new((!passive).then(|| saved(files::unsaved_file())).filter(|_| !is_unread(&files::unsaved_file()))),
             my_edits: Mutex::new(my_edits::MyEdits::from_json(&saved(my_edits::my_edits_file()))),
-            my_late: Mutex::default(),
+            my_late: Mutex::new(my_edits::Late::from_json(&saved(my_edits::my_late_file()))),
             at_quit: Mutex::new(None),
             repaint,
             last_levels: Mutex::new(HashMap::new()),
@@ -775,7 +775,7 @@ impl Backend {
         });
         b.clone().spawn_threads(rx, lrx, jrx);
         b.load_unread_files();
-        if !passive { files::tidy_left(); }
+        if !passive { files::tidy_left(); my_edits::late_taken(); }
         // (Until the tab has taken it in, nothing is written over it.)
         if !passive && is_unread(&files::unsaved_file()) { let me = b.me.clone(); named("unsaved-code", move || { let v = load_when_readable(&files::unsaved_file(), false, Some); if let Some(b) = me.upgrade() { *b.unsaved_code.lock().unwrap() = Some(v.unwrap_or_else(|| json!({}))); (b.repaint)(); } }); }
         b
@@ -1025,7 +1025,7 @@ impl Backend {
         let (sid, text, cwd) = (session_id.map(String::from), text.to_string(), cwd.map(String::from));
         let work = move |b: &Backend| {
             if b.quitting.load(Ordering::Relaxed) { return Err("Catz Code is quitting, so this was not sent".to_string()); } // the answer may not get out any more
-            if sid.is_some() { b.wait_my_edits(); }
+            if let Some(id) = &sid { b.wait_my_edits(id); }
             // Typed by you, like the composer: mid-turn it goes in at once with a quick side reply (`chat_send_now_x`).
             let r = b.chat_send_now_x(sid.as_deref(), &text, &images, cwd.as_deref(), mode, model, vec![], None, None, false, false, true);
             if let Ok(id) = &r { b.user_spoke(id); }
@@ -1148,6 +1148,7 @@ impl Backend {
             eprintln!("quit: the action worker was still busy after {JOBS_WAIT:?}; {} messages waited behind it, the next start puts them back in their boxes", left.len());
             if !PASSIVE.load(Ordering::Relaxed) { chats::keep_unsent(&crate::chathost::hosts_dir(), &left); }
         }
+        self.keep_late();
         chat_meta_flush();
         // Before `stop_all`: a chat that ends has no outbox to ask any more.
         if !self.chats.flush(Duration::from_secs(1)) { eprintln!("quit: a chat's queue was still being saved after 1 s"); }
