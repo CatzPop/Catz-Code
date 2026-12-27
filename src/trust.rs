@@ -130,8 +130,8 @@ pub(crate) fn holds_checks(dir: &Path) -> bool {
 /// No git in `dir` or above it, or none that can be told (`named`): its Git pane can't ask, so the board does (`ASK_HERE`).
 pub(crate) fn no_repo(dir: &Path) -> bool {
     let at = named(dir);
-    let mut never = NO_GIT.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(at, Ok((_, false))) { never.insert(dir.into()); } else { never.remove(dir); }
+    // (Not held while `repo_of` looks at the disk: the UI thread takes this lock.)
+    { let mut never = NO_GIT.lock().unwrap_or_else(|e| e.into_inner()); if matches!(at, Ok((_, false))) { never.insert(dir.into()); } else { never.remove(dir); } }
     at.is_ok_and(|(d, sure)| !sure || repo_of(&d).is_none())
 }
 /// The folders where the last `no_repo` found that git can never run (`NEVER`): the board's button says so, and the UI thread may not look at the disk.
