@@ -867,7 +867,7 @@ impl Backend {
             let meta = chat_meta(&hc.session_id);
             if meta["rested"] == true {
                 // Its Claude has ended, the host only lingers: a chat closed for being idle, below.
-                if crate::chathost::read_exit(&dir, &h.host_id).is_some() { continue; }
+                if claude_ended(&dir, &h.host_id) { continue; }
                 chat_meta_set(&hc.session_id, json!({ "rested": false })); // the kill never got there: it is a running chat again
             }
             let cwd = vstr(&meta, "cwd").filter(|c| !c.is_empty()).map(String::from).unwrap_or_else(|| hc.cwd.clone());
@@ -1030,7 +1030,11 @@ impl Backend {
                 let name = prev_name.or(vstr(&chat_meta(id), "name").map(Into::into)).or(known.map(|k| k.name.clone()));
                 let c = self.start_chat(id, true, &cwd, name, mode.or(prev_mode), None, None)?;
                 // Closed by the user while it started: it stays closed.
-                if rested.is_some_and(|r| !r.lock().unwrap().rested) { self.chat_close_quiet(id); return Err(CLOSED_MEANWHILE.into()); }
+                if rested.is_some_and(|r| !r.lock().unwrap().rested) {
+                    // Gone before the next job: "Reopen" knows only the process before this one, and must not meet this one.
+                    if let Some(n) = self.chat_close_quiet(id) { crate::chat::Chats::wait_ended(&n, Duration::from_secs(10)); }
+                    return Err(CLOSED_MEANWHILE.into());
+                }
                 c
             }
             (None, _) => {
@@ -1401,6 +1405,18 @@ impl Backend {
 
 }
 
+/// Has the `claude` of this host, which was to be ended, ended? Its host answers for its programs only while it runs; after that it can take some
+/// seconds to say so in its exit file, waited for here.
+fn claude_ended(dir: &std::path::Path, host: &str) -> bool {
+    let t = Instant::now();
+    loop {
+        if crate::chathost::read_exit(dir, host).is_some() { return true; }
+        let Some(info) = crate::chathost::read_info(dir, host).filter(crate::chathost::host_alive) else { return true };
+        if t.elapsed() > Duration::from_secs(6) || crate::chathost::ask_procs(&info, Duration::from_secs(2)).is_some() { return false; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 const CLOSED_MEANWHILE: &str = "The chat was closed, so your message wasn't sent. Send it again to open the chat.";
 
 /// What the app knows of chat `id` that keeps its process open (`chat::stay_open`). `asking`: the second look at its "done" isn't through.
@@ -1535,7 +1551,8 @@ mod rest_tests {
         assert_eq!(b.chat_busy(id), Some(true));
         b.set_chat_effort(id, "low"); assert!(super::super::flush_jobs(&b.jobs, Duration::from_secs(20)));
         assert!(Arc::ptr_eq(&b.chats.get(id).unwrap(), &c) && rested(&c));
-        let send = || { let b = b.clone(); let t = std::thread::spawn(move || b.chat_send_now(Some(id), "wait", &[], None, None, None, vec![], None, false)); std::thread::sleep(Duration::from_millis(200)); assert!(!t.is_finished()); t };
+        // (Held here and in the list; a send that waits holds it twice more.)
+        let send = || { let b = b.clone(); let t = std::thread::spawn(move || b.chat_send_now(Some(id), "wait", &[], None, None, None, vec![], None, false)); let from = Instant::now(); while Arc::strong_count(&c) < 4 { assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(5)); } std::thread::sleep(Duration::from_millis(200)); assert!(!t.is_finished()); t };
         let t = send(); b.quitting.store(true, Ordering::Relaxed);
         assert_eq!(t.join().unwrap(), Err("Catz Code is quitting".into())); b.quitting.store(false, Ordering::Relaxed);
         let t = send(); b.chat_close(id);
@@ -1550,6 +1567,16 @@ mod rest_tests {
         b.reattach_hosts();
         { let c = b.chats.get(id).unwrap(); let g = c.lock().unwrap(); assert!(g.alive && !g.rested); }
         assert_eq!(chat_meta(id)["rested"], false);
+        // Told, and the host only lingers: closed for being idle, so still open for the user.
+        let c = b.chats.get(id).unwrap();
+        let (dir, host) = (crate::chathost::hosts_dir(), c.lock().unwrap().host_id().to_string());
+        assert!(!claude_ended(&dir, &host));
+        chat_meta_set(id, json!({ "rested": true }));
+        c.lock().unwrap().kill();
+        let t = Instant::now(); while !claude_ended(&dir, &host) { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+        b.chats.map.lock().unwrap().clear();
+        b.reattach_hosts();
+        assert!(rested(&b.chats.get(id).unwrap()) && chat_meta(id)["rested"] == true);
     }
 }
 
