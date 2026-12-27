@@ -129,6 +129,8 @@ pub struct Snapshot {
     pub fable_error: Option<String>,
     /// Task boards (`<project>/BOARD.md`) by project path; projects without one are absent.
     pub boards: HashMap<String, Arc<crate::board::Board>>,
+    /// Why a board file that is there isn't read (`board::Cache::why`), by project path.
+    pub board_why: HashMap<String, String>,
     /// What each board step is doing (its status + the chat started for it): project path -> step id.
     pub board_tasks: HashMap<String, HashMap<u32, crate::board::Task>>,
     /// What the reviewer said was not verified in a step it called done (its chat's meta): project path -> step id.

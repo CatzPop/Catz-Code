@@ -24,7 +24,8 @@ impl Ui {
         let mode = Some(self.prefs.mode.clone());
         // Tabs go in project order (the maps have none).
         let with: Vec<(usize, &Project, &Arc<crate::board::Board>)> = snap.projects.iter().enumerate().filter(|(_, p)| !self.prefs.closed_boards.contains(&p.path)).filter_map(|(i, p)| snap.boards.get(&p.path).map(|b| (i, p, b))).collect();
-        let cur: String = if !project.is_empty() { project.to_string() } else { with.iter().find(|x| x.2.done() < x.2.steps.len()).or(with.first()).map(|x| x.1.path.clone()).unwrap_or_default() };
+        let cur: String = if !project.is_empty() { project.to_string() } else { with.iter().find(|x| x.2.done() < x.2.steps.len()).or(with.first()).map(|x| x.1.path.clone())
+            .or_else(|| snap.projects.iter().map(|p| &p.path).find(|p| snap.board_why.contains_key(*p) && !self.prefs.closed_boards.contains(*p)).cloned()).unwrap_or_default() };
         let pname = snap.projects.iter().find(|p| p.path == cur).map(|p| p.name.clone()).unwrap_or_else(|| basename(&cur));
         if with.iter().any(|x| x.1.path == cur) { self.board_plan_proj_last = cur.clone(); }
         self.pane_head(ui, "Dev board", |_, _| {});
@@ -33,12 +34,22 @@ impl Ui {
         let view_h = ui.available_height();
         egui::ScrollArea::vertical().id_salt(("board", &cur, plan)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+                let why = snap.board_why.get(&cur);
                 if let Some((_, p, b)) = with.iter().find(|x| x.1.path == cur) {
-                    self.pipeline(ui, snap, p, b, view_h - 16.0, &mode, &model);
+                    let top = ui.cursor().top();
+                    if let Some(w) = why {
+                        notice(ui, BAD, |ui| { ui.label(RichText::new("BOARD.md isn't read any more. These are its steps from before.").font(semibold(12.5)).color(BAD)); ui.add(egui::Label::new(RichText::new(sentence(w)).size(12.5).color(TEXT)).wrap()); });
+                        ui.add_space(8.0);
+                    }
+                    self.pipeline(ui, snap, p, b, view_h - 16.0 - (ui.cursor().top() - top), &mode, &model);
                 } else if snap.boards.contains_key(&cur) {
                     ui.label(RichText::new(format!("The board of {pname} is closed")).font(bold(21.0)).color(TEXT));
                     ui.add_space(8.0);
                     if button(ui, "Open it again", Btn::Primary, true).clicked() { self.prefs.closed_boards.remove(&cur); self.prefs.save(); }
+                } else if let Some(w) = why {
+                    ui.label(RichText::new(format!("The board of {pname} can't be read")).font(bold(21.0)).color(TEXT));
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(format!("There is a BOARD.md in {pname}. {}", sentence(w))).size(13.0).color(DIM)).wrap());
                 } else if cur.is_empty() {
                     ui.label(RichText::new("Dev board").font(bold(21.0)).color(TEXT));
                     ui.add_space(6.0);
@@ -48,8 +59,8 @@ impl Ui {
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("No board in {pname} yet. Describe what you want to build below and Claude writes the steps into {pname}\\BOARD.md.")).size(13.0).color(DIM));
                 }
-                // No board yet: the plan box is the screen. A board has it behind "+ Plan steps".
-                if !with.iter().any(|x| x.1.path == cur) {
+                // No board yet: the plan box is the screen. A board has it behind "+ Plan steps". (Not over one that can't be read: nobody sees what it holds.)
+                if why.is_none() && !with.iter().any(|x| x.1.path == cur) {
                     ui.add_space(18.0);
                     self.plan_box(ui, snap, &cur, &mode, &model);
                 }
@@ -842,6 +853,9 @@ const TRUST_WAIT: &str = "Checks don't run here while git is off in this folder.
 pub fn wait_says(f: &crate::git::Far) -> String { if f.repo.is_empty() { f.why.clone() } else { format!("{}. If you know it, say yes on the PC: the button is at the top of the board there.", f.why) } }
 /// The same in a folder without git (`trust::ASK_HERE`), beside the button.
 const TRUST_ASK: &str = "Do you trust this folder? Each check is a command written in its BOARD.md. Yes, if you made it. If it came from somebody else, look first at the Check: lines in there.";
+
+/// An error's words as a sentence of their own.
+fn sentence(s: &str) -> String { let mut c = s.chars(); let s = c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect()); if s.ends_with('.') { s } else { s + "." } }
 
 fn notice(ui: &mut egui::Ui, col: Color32, add: impl FnOnce(&mut egui::Ui)) {
     let r = egui::Frame::new().fill(alpha(col, 0.07)).corner_radius(CornerRadius::same(6)).inner_margin(Margin { left: 14, right: 10, top: 5, bottom: 5 }).show(ui, |ui| { ui.set_width(ui.available_width()); add(ui) }).response.rect;

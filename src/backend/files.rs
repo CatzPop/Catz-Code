@@ -74,10 +74,14 @@ fn read_of(b: &[u8]) -> Read { match decode(b) { Ok((raw, enc)) => Read::Text(Ar
 fn far_link(p: &Path) -> Option<String> {
     let to = crate::trust::link_out(p, p.ancestors().last().unwrap_or(p))?;
     // (The user's own link can lead to the project.)
-    let name = crate::util::norm_path(&p.to_string_lossy());
-    let own = |home: &str| name.strip_prefix(&crate::util::norm_path(home)).is_some_and(|r| r.starts_with('\\')) && crate::git::link_away(p, Path::new(home)).is_none();
-    if super::load_projects().iter().any(|x| own(&x.path)) { return None; }
-    Some(format!("A link leads to {to}, on another PC, so it isn't opened here"))
+    if super::load_projects().iter().any(|x| opens_as_project(p, &x.path)) { return None; }
+    Some(format!("A link leads to {to}, {ELSEWHERE}"))
+}
+/// How `far_link`'s words end: the Code tab says then what helps (`Ask::Ours`).
+pub const ELSEWHERE: &str = "on another PC, so it isn't opened here";
+/// Is `p` in the folder `home`, with no link in there that leads to yet another PC? Then `p` opens once `home` is a listed project.
+fn opens_as_project(p: &Path, home: &str) -> bool {
+    crate::util::norm_path(&p.to_string_lossy()).strip_prefix(&crate::util::norm_path(home)).is_some_and(|r| r.starts_with('\\')) && crate::git::link_away(p, Path::new(home)).is_none()
 }
 /// The bytes, or what the file is instead.
 fn bytes(path: &Path) -> Result<Vec<u8>, Read> {
@@ -278,9 +282,11 @@ pub enum Ask {
     Tree(String),
     /// A chat's folder: its real path, None = it can't be looked at now. (One on a network drive with a letter names its share only there.)
     Real(String),
+    /// Would this file, behind a link to another PC, open if this folder (its chat's) were a project?
+    Ours(String, String),
 }
 #[derive(Debug)]
-pub enum Got { Read(String, Read), Anew(String, Vec<String>), Saved(String, Saved), Tree(String, Arc<Tree>), Real(String, Option<PathBuf>) }
+pub enum Got { Read(String, Read), Anew(String, Vec<String>), Saved(String, Saved), Tree(String, Arc<Tree>), Real(String, Option<PathBuf>), Ours(String, String, bool) }
 
 const LEASE: Duration = Duration::from_secs(4);
 const LOOK: Duration = Duration::from_millis(400);
@@ -332,6 +338,7 @@ fn run(rx: Receiver<Ask>, got: Arc<Mutex<Vec<Got>>>, wake: Wake) {
                 super::named("file-tree", move || { let t = tree(&dir); l.lock().unwrap().remove(&dir); g.lock().unwrap().push(Got::Tree(dir, Arc::new(t))); w(); });
             }
             // (A drive that is away can take long to say so.)
+            Ok(Ask::Ours(p, dir)) => { let (g, w) = (got.clone(), wake.clone()); super::named("file-ours", move || { let yes = opens_as_project(Path::new(&p), &dir); g.lock().unwrap().push(Got::Ours(p, dir, yes)); w(); }); }
             Ok(Ask::Real(dir)) => { let (g, w) = (got.clone(), wake.clone()); super::named("file-real", move || { let p = std::fs::canonicalize(&dir).ok(); g.lock().unwrap().push(Got::Real(dir, p)); w(); }); }
         }
         // By the clock, not by the quiet between two asks: a UI that asks all the time would hold it off for good.
@@ -453,6 +460,16 @@ mod tests {
         tidy(list(), &rec);
         assert_eq!(names(&t.0), ["a.rs", "a.rs.tmp1-2"]); assert_eq!(list(), [(at("no folder").join("b.tmp1-4"), base)]);
         std::fs::remove_file(&rec).unwrap();
+    }
+
+    #[test]
+    fn adding_a_folder_opens_only_what_no_link_in_it_leads_away() {
+        let t = Tmp::new("ours"); let (far, real) = crate::git::tests::behind_far_link(&t.0);
+        let yes = |p: &Path, home: &Path| opens_as_project(&p.join("a.rs"), &home.to_string_lossy());
+        assert!(yes(&real, &t.0) && yes(&real, &real) && !yes(&real, &t.0.join("lin")), "in the folder, not beside it");
+        assert!(!yes(&far, &t.0), "a link in the folder leads away");
+        std::fs::write(real.join("a.rs"), "x").unwrap();
+        assert!(matches!(read(&far.join("a.rs")), Read::No(e) if e.ends_with(ELSEWHERE)));
     }
 
     #[test]

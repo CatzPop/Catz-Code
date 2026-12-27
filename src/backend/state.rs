@@ -1241,7 +1241,7 @@ impl Backend {
         let f = self.fable.lock().unwrap().clone();
         let projects_known = projects_known();
         let projects = load_projects();
-        let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
+        let (boards, board_why) = { let mut c = self.boards.lock().unwrap(); (c.load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>()), c.why()) };
         prof.mark("boards-load");
         // A step's chat = the newest session the board started for it in that project.
         let board_chats: HashMap<String, HashMap<u32, (String, crate::board::ChatState)>> = boards.iter().map(|(path, b)| (path.clone(), b.steps.iter().filter_map(|st| out.iter().filter(|s| s.board_step == Some(st.id) && !s.board_gone && (same_path(&s.cwd, path) || (st.worktree && same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(path), st.id).to_string_lossy()))))
@@ -1348,7 +1348,7 @@ impl Backend {
                 eprintln!("startup: {} {:.1} s after start ({} chats, this pass {:.1} s)", if quick { "list shown" } else { "titles filled" }, START.elapsed().as_secs_f64(), out.len(), prof.t0.elapsed().as_secs_f64());
             }
         }
-        let snap = Snapshot { project_used, mcp_servers, mcp_set, mcp_used, ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_unverified, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
+        let snap = Snapshot { project_used, mcp_servers, mcp_set, mcp_used, ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_why, board_tasks, board_unverified, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
@@ -1364,6 +1364,7 @@ impl Backend {
             for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); } snap.limits.outlook.map(|o| o.map(|o| o.rounded())).hash(&mut h); cut!("limits");
             (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h); cut!("usage");
             let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h);
+            let mut why: Vec<_> = snap.board_why.iter().collect(); why.sort(); why.hash(&mut h);
             let mut un: Vec<_> = snap.board_unverified.iter().flat_map(|(k, m)| m.iter().map(move |(id, w)| (k, *id, w))).collect(); un.sort(); un.hash(&mut h); cut!("boards");
             let a = &snap.board_auto;
             let mut on: Vec<_> = a.on.iter().collect(); on.sort(); on.hash(&mut h);

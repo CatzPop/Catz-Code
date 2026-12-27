@@ -73,14 +73,18 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
 /// board with every problem state; `board-plain` = one without stages (folds), `board-bad` = a file that doesn't parse,
 /// `board-none` = no boards at all, `board-memory` = the first one while Windows is low on memory instead of the limit pause, `board-trust` = its checks wait until the folder is trusted, `board-trust-zip` = the same in a folder without git,
 /// `board-merge` = steps 1.2 (its chat ended; the map opens on it) and 2.1 (no chat) passed in their worktrees, and their merge waits for git,
+/// `board-link` = its BOARD.md is a link to another PC and was never read, `board-link-old` = the same with the steps from before,
 /// `board-stuck` / `board-stuck-git` = the first one with the note that nothing moves (`Backend::demo_stuck`).
 pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     use crate::board::{parse, Task, TaskState as T};
     snap.boards.clear();
     snap.board_tasks.clear();
     snap.board_unverified.clear();
+    snap.board_why.clear();
     if which == "board-none" { return; }
     let Some(p) = snap.projects.first().map(|p| p.path.clone()) else { return };
+    if which.starts_with("board-link") { snap.board_why.insert(p.clone(), r"a link leads to \\files\share\BOARD.md, on another PC. To use the board here, put the file itself in the project folder.".into()); }
+    if which == "board-link" { return; }
     let (full, memory) = (matches!(which, "board" | "board-memory" | "board-trust" | "board-trust-zip" | "board-merge" | "board-stuck" | "board-stuck-git"), which == "board-memory");
     let raw = match which {
         "board-plain" => "# Board: Website relaunch\nMove the site to the new design.\n\n## [x] 1. Audit the old pages\nList every page and what links to it.\n\n## [x] 2. New layout and navigation\nHeader, footer, mobile menu.\n\n## [x] 3. Port the blog\nMarkdown posts with the old URLs kept.\n\n## [~] 4. Contact form that sends mail and survives a spam wave\nServer-side checks and a rate limit.\n\n## [ ] 5. Image pipeline\nResize on build, lazy-load.\n\n## [ ] 6. Redirects from the old URLs\nEvery old link keeps working.\n\n## [ ] 7. Launch checklist\nDNS, analytics, a rollback plan.\n",

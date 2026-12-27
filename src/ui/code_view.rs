@@ -2,7 +2,7 @@
 //! open files (one text per file, whichever chat shows it) and what happens when a file changes on disk under unsaved text: both stay, side by
 //! side, until the user picks one. No IO here: `backend/files.rs` reads, watches and saves. Also `live_box`, the chat feed's small live view.
 use super::*;
-use crate::backend::files::{tree_of, unsaved_file, Ask, Disk, Enc, Files, Got, Read, Saved, Tree};
+use crate::backend::files::{tree_of, unsaved_file, Ask, Disk, Enc, Files, Got, Read, Saved, Tree, ELSEWHERE};
 use crate::chat::{CallState, FileCall};
 use crate::code::FileSum;
 use editor::{Editor, Fresh, Snap, Text};
@@ -42,7 +42,9 @@ struct Doc { path: String, /** The disk may be asked for it: it isn't on another
     /// The text on its way to the disk, and whether Ctrl+S came again meanwhile.
     saving: Option<Arc<Disk>>, /** What the file held when that was sent off. */ wrote_over: Option<Arc<Disk>>, again: bool, err: Option<String>, /** Like `err`, but it stays until it is clicked away. */ told: Option<String>, seen: Option<Instant>,
     /// What is still to be done with the file, in order. The first one waits while a thread is `working` on what it needs; `ready` = what came back.
-    todo: VecDeque<Todo>, working: bool, ready: Vec<Ready>, /** How often a thread was started for the first one. */ tries: u8 }
+    todo: VecDeque<Todo>, working: bool, ready: Vec<Ready>, /** How often a thread was started for the first one. */ tries: u8,
+    /// By the folder of a chat that shows it: when `Ask::Ours` was sent, and the last answer (`add_hint`).
+    ours: HashMap<String, (Instant, bool)> }
 /// A call that isn't in the file yet, but in the text: `new` takes the place of `old` (a Write: of the whole file), as far as `put` bytes of it.
 #[derive(Debug)]
 struct Live { id: String, /** Its place in the text (`Text::mark`). */ key: u32, whole: bool, /** The line end `old` closes with stays below Claude's line, or the next line would hang on it. */ end: bool, old: String, new: String, put: usize,
@@ -304,6 +306,15 @@ impl Doc {
         let ask = snap.sessions.iter().filter(|s| s.wait == Wait::Ok).any(|s| (s.session_id == chat && call.is_some_and(ours)) || snap.code.get(&s.session_id).is_some_and(|e| e.iter().any(|e| ours(&e.tool_id))));
         Some(if ask { ("Waits for your OK", "Not saved yet: Claude's change to this file waits for your OK in the chat. Your text is saved right after that.", true) } else { ("Saves after Claude", "Not saved yet: Claude is writing in this file. Your text is saved right after that.", false) })
     }
+    /// Behind a link to another PC, and it would open if the chat's folder were a project: how to do that. An answer is asked for again now and then
+    /// (the drive may have been away), and the old one counts until the new one is there.
+    fn add_hint(&mut self, cwd: &str, io: Option<&Files>) -> Option<String> {
+        if cwd.is_empty() || !self.say.iter().chain(self.clash.as_ref().map(|c| &c.say)).any(|s| s.ends_with(ELSEWHERE)) { return None; }
+        let (k, now) = (norm_path(cwd), Instant::now());
+        let was = self.ours.get(&k).copied();
+        if let Some(io) = io.filter(|_| was.is_none_or(|w| w.0.elapsed() > REAL_FOR)) { self.ours.insert(k, (now, was.is_some_and(|w| w.1))); io.ask(Ask::Ours(self.path.clone(), cwd.into())); }
+        was.filter(|w| w.1).map(|_| format!("If you made that link yourself, add this chat's folder with “Add a project…”, and its files open here: {cwd}"))
+    }
     fn unsaved(&self) -> bool { self.kept.is_some() || self.ed.as_ref().is_some_and(|e| e.text.dirty()) }
     fn base(&self) -> Option<u64> { self.ed.as_ref().filter(|_| self.there).map(|e| e.text.base().hash) }
 }
@@ -326,6 +337,7 @@ impl Desk {
     fn got(&mut self, g: Got) {
         match g {
             Got::Tree(dir, t) => { self.trees.insert(norm_path(&dir), t); }
+            Got::Ours(p, dir, yes) => if let Some(o) = self.docs.get_mut(&norm_path(&p)).and_then(|d| d.ours.get_mut(&norm_path(&dir))) { o.1 = yes; },
             Got::Real(dir, p) => { self.real.insert(norm_path(&dir), (Instant::now(), Some(p))); }
             Got::Read(p, r) => self.read(&norm_path(&p), r),
             Got::Anew(p, of) => if let Some(d) = self.docs.get_mut(&norm_path(&p)) { for l in &mut d.live { l.sure |= of.contains(&l.id); } },
@@ -848,16 +860,17 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         if far_file(ui, body, &(&wid, &k), d.kept.is_some(), &far_rows(&edits, call.filter(|_| live.as_deref().map(norm_path).as_ref() == Some(&k)), &|p| norm_path(&full(p)) == k)) { d.yes = true; st.pick.entry(chat.into()).or_insert(path); ui.ctx().request_repaint(); }
         return;
     }
+    let hint = d.add_hint(cwd, io.as_deref()).map(|h| format!("\n\n{h}")).unwrap_or_default();
     let Some(e) = &mut d.ed else {
         let say = if live.as_deref().map(norm_path).as_ref() == Some(&k) && d.say.as_deref() == Some(GONE) { "Claude is writing this new file. It shows here as soon as it is on disk." } else { d.say.as_deref().unwrap_or("Opening…") };
-        return words(ui, body, say);
+        return words(ui, body, &format!("{say}{}{hint}", if hint.is_empty() { "" } else { "." }));
     };
     // (Under the lists there is no room for them: nobody picks blind.)
     if tight && !over { return words(ui, body, "This file changed while you had unsaved text. “Both texts” shows them, to pick one."); }
     let (mut mine, mut settle, mut looked) = (body, None, false);
     if let Some(c) = &mut d.clash {
         // The user's text on the left, the file's on the right (in a narrow pane: above and below), each with its button above it.
-        let what = if c.disk.is_none() { format!("{}. Your text is safe here but can't be saved over it.", c.say) } else if c.there { "Claude changed this file while you had unsaved text. Pick one; until then nothing is saved.".to_string() } else { "This file was deleted while you had unsaved text. Pick one; until then nothing is saved.".to_string() };
+        let what = if c.disk.is_none() { format!("{}. Your text is safe here but can't be saved over it.{hint}", c.say) } else if c.there { "Claude changed this file while you had unsaved text. Pick one; until then nothing is saved.".to_string() } else { "This file was deleted while you had unsaved text. Pick one; until then nothing is saved.".to_string() };
         let g = ui.painter().layout(what, egui::FontId::proportional(12.5), YOU, body.width() - 36.0);
         let both = egui::Rect::from_min_max(egui::pos2(body.left(), body.top() + g.size().y + 4.0), body.max);
         let tall = body.width() < HALVES_W && both.height() >= 170.0; // (lower: neither would show two lines)
@@ -2032,6 +2045,25 @@ mod tests {
         for (cwd, p) in [(r"\\nas\work\p", r"\\NAS\Work\p\a.rs"), (r"\\nas\work\p", "src/a.rs"), (r"\\?\UNC\nas\work\p", "//nas/work/p/a.rs"), (r"\\nas\work\p", r"C:\demo\a.rs"), (r"Z:\p", r"Z:\p\a.rs"), (r"Z:\p", "a.rs"), (r"C:\demo", r"\\?\C:\demo\a.rs")] {
             let mut st = CodeUi::default(); frame(&mut st, cwd, None, Some(p), vec![]); assert_eq!(asked(&st).len(), 1, "{p} from {cwd}");
         }
+    }
+    /// A file behind a link to another PC says how it opens, only where adding the chat's folder would open it.
+    #[test]
+    fn a_file_behind_a_link_says_what_opens_it() {
+        let (dir, io) = (std::env::temp_dir().to_string_lossy().into_owned(), Files::start(Arc::new(|| {})));
+        let p = format!("{}\\a.rs", dir.trim_end_matches('\\')); let k = norm_path(&p);
+        let far = || Read::No(format!(r"A link leads to \\nas\work, {ELSEWHERE}"));
+        let mut d = Desk::default(); d.docs.insert(k.clone(), Doc { path: p.clone(), ..Default::default() });
+        d.read(&k, Read::No("Too big".into())); assert!(d.docs.get_mut(&k).unwrap().add_hint(&dir, Some(&io)).is_none() && d.docs[&k].ours.is_empty(), "nothing to ask");
+        d.read(&k, far()); let hint = |d: &mut Desk, cwd: &str| d.docs.get_mut(&k).unwrap().add_hint(cwd, Some(&io));
+        assert!(hint(&mut d, &dir).is_none() && hint(&mut d, "").is_none(), "not known yet");
+        // (The thread looks at the real folder: no link in there.)
+        let from = Instant::now(); let g = loop { assert!(from.elapsed() < Duration::from_secs(20)); if let Some(g) = io.take().pop() { break g; } std::thread::sleep(Duration::from_millis(10)); };
+        assert!(matches!(&g, Got::Ours(f, c, true) if *f == p && *c == dir), "{g:?}"); d.got(g);
+        assert!(hint(&mut d, &dir).unwrap().ends_with(&dir)); assert!(hint(&mut d, r"C:\other").is_none(), "another chat's folder: asked by itself");
+        d.got(Got::Ours(p.clone(), dir.clone(), false)); assert!(hint(&mut d, &dir).is_none(), "a link inside the folder: adding it wouldn't help");
+        // With unsaved text it is said, too.
+        d.got(Got::Ours(p.clone(), dir.clone(), true)); d.read(&k, disk("one\n")); assert!(hint(&mut d, &dir).is_none());
+        d.docs.get_mut(&k).unwrap().ed.as_mut().unwrap().text.type_text("mine "); d.read(&k, far()); assert!(d.docs[&k].clash.is_some() && hint(&mut d, &dir).is_some());
     }
     #[test]
     fn a_file_picked_before_the_folder_was_known() {

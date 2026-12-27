@@ -333,6 +333,7 @@ pub fn note_file(board: bool) -> Option<PathBuf> {
 pub struct Cache {
     boards: std::collections::HashMap<String, (Stamp, std::sync::Arc<Board>)>,
     unread: std::collections::HashSet<String>,
+    why: std::collections::HashMap<String, String>,
     /// The projects without a board file, since the first look that found none.
     missing: std::collections::HashMap<String, std::time::Instant>,
 }
@@ -348,10 +349,14 @@ impl Cache {
     /// The projects whose board is there but couldn't be read even once yet, or whose file may be back in a moment, so `load` leaves them out: what is remembered about them must
     /// be kept.
     pub fn unread(&self) -> std::collections::HashSet<String> { self.unread.clone() }
+    /// Why the last `load` couldn't read a board file that is there, by project: for the board pane. With a copy to go by only when the file is a link that isn't
+    /// followed: anything else passes.
+    pub fn why(&self) -> std::collections::HashMap<String, String> { self.why.clone() }
     fn load_with(&mut self, projects: &[String], stat: &dyn Fn(&Path) -> std::io::Result<Stamp>, read: &dyn Fn(&Path) -> std::io::Result<String>, now: std::time::Instant) -> std::collections::HashMap<String, std::sync::Arc<Board>> {
         self.boards.retain(|k, _| projects.contains(k));
         self.missing.retain(|k, _| projects.contains(k));
         self.unread.clear();
+        self.why.clear();
         let mut out = std::collections::HashMap::new();
         for proj in projects {
             let p = path_for(proj);
@@ -361,12 +366,18 @@ impl Cache {
                 let since = *self.missing.entry(proj.clone()).or_insert(now);
                 if now.duration_since(since) >= GONE_AFTER { self.boards.remove(proj); continue }
             } else { self.missing.remove(proj); }
+            let mut failed = None;
             let new = match found {
                 Ok(stamp) if stamp.is_some() && self.boards.get(proj).is_some_and(|b| b.0 == stamp) => None,
                 // Read errors (mid-write, locked, no access, not there for a moment) keep the last good copy until the next tick.
-                stamp => stamp.ok().and_then(|stamp| read(&p).ok().map(|raw| (stamp, std::sync::Arc::new(parse_in(&raw, proj))))),
+                stamp => stamp.and_then(|stamp| Ok((stamp, std::sync::Arc::new(parse_in(&read(&p)?, proj))))).map_err(|e| failed = Some(e)).ok(),
             };
             if let Some(b) = new { self.boards.insert(proj.clone(), b); }
+            if let Some(e) = failed.filter(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                // (Only `near` makes an error with words of its own.)
+                let link = e.get_ref().is_some();
+                if link || !self.boards.contains_key(proj) { self.why.insert(proj.clone(), if link { format!("{e}. To use the board here, put the file itself in the project folder.") } else { e.to_string() }); }
+            }
             match self.boards.get(proj) { Some((_, b)) => { out.insert(proj.clone(), b.clone()); } None => { self.unread.insert(proj.clone()); } }
         }
         out
@@ -411,14 +422,17 @@ mod tests {
             let mut c = Cache::default();
             let stat = |_: &Path| if stat_fails { Err(Error::from(K::PermissionDenied)) } else { Ok(at(1)) };
             assert_eq!(steps(c.load_with(&p, &stat, &locked, now)), None);
-            assert!(c.unread().contains("P"), "stat fails: {stat_fails}");
+            assert!(c.unread().contains("P") && c.why().contains_key("P"), "stat fails: {stat_fails}");
             assert_eq!(steps(c.load_with(&p, &there(1), &text, now)), Some(1), "read at last");
-            assert!(c.unread().is_empty());
+            assert!(c.unread().is_empty() && c.why().is_empty());
+            // With a copy a passing error says nothing, a link does.
+            c.load_with(&p, &there(2), &locked, now); assert!(c.why().is_empty());
+            assert_eq!(steps(c.load_with(&p, &|_| Err(Error::other("a link leads to X")), &text, now)), Some(1)); assert!(c.why()["P"].starts_with("a link leads to X. ") && c.unread().is_empty());
         }
         let mut c = Cache::default();
         c.load_with(&p, &there(1), &locked, now);
         c.load_with(&p, &gone, &text, now);
-        assert!(c.unread().contains("P"), "gone at the first looks after a start: it may be back in a moment");
+        assert!(c.unread().contains("P") && c.why().is_empty(), "gone at the first looks after a start: it may be back in a moment");
         c.load_with(&p, &gone, &text, later(10));
         assert!(c.unread().is_empty(), "deleted meanwhile");
         c.load_with(&p, &there(1), &locked, now);
