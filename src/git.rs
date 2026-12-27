@@ -43,17 +43,21 @@ pub struct Status {
 const PANE_SAYS: &str = "; this folder's Git pane says more";
 /// Why no git runs in a folder the user trusts (`far`). Only `why` is set: it couldn't be told just now (git was too slow, or didn't start).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Far { /** the file or link that leads away */ pub file: String, /** where to; "" = the file can't be read */ pub to: String, /** the repo it belongs to: a yes to that one lets git run (`trust::granted`). "" = no yes helps */ pub repo: String, /** all of it in words, for errors */ pub why: String }
+pub struct Far { /** the file or link that leads away */ pub file: String, /** where to; "" = the file can't be read */ pub to: String, /** the repo it belongs to: a yes to that one lets git run (`trust::granted`). "" = no yes helps */ pub repo: String, /** the folder that `repo` leads to, when a link is on the way there: a yes counts for that one. "" = there is none */ pub real: String, /** all of it in words, for errors */ pub why: String }
 impl Far {
     /// Only words: no file to name, and no yes helps.
     pub fn say(why: impl Into<String>) -> Far { Far { why: why.into(), ..Default::default() } }
     /// The same for a folder that no Git pane shows (a step's worktree).
     pub fn alone(mut self) -> Far { if let Some(w) = self.why.strip_suffix(PANE_SAYS) { self.why.truncate(w.len()); } self }
-    fn new(file: &Path, to: String, repo: Option<&Path>) -> Far {
+    /// The folder a yes is given for ("" = no yes helps).
+    pub fn yes_to(&self) -> &str { if self.real.is_empty() { &self.repo } else { &self.real } }
+    /// `repo` lies in `root`, by the names on the disk.
+    fn new(file: &Path, to: String, repo: Option<&Path>, root: &Path) -> Far {
         let slash = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.into()).to_string_lossy().replace('/', "\\"); // (`b/c/../next` is `b/next`)
         let file = slash(file);
         let what = if to.is_empty() { format!("{file} can't be read, and it could send git to another PC") } else { format!("{file} leads to another PC or a device ({to}), and git would sign in there with your Windows account") };
-        Far { why: format!("Git is off here: {what}. If you don't know that file, delete the folder it came with{PANE_SAYS}"), file, to, repo: repo.map(slash).unwrap_or_default() }
+        let real = repo.and_then(|r| { let at = std::fs::canonicalize(r).ok()?; (at != std::fs::canonicalize(root).ok()?.join(r.strip_prefix(root).ok()?)).then(|| crate::trust::plain(&at).to_string_lossy().into_owned()) }).unwrap_or_default();
+        Far { why: format!("Git is off here: {what}. If you don't know that file, delete the folder it came with{PANE_SAYS}"), file, to, repo: repo.map(slash).unwrap_or_default(), real }
     }
 }
 /// A repo inside the repo that waits for the user's yes: its name in there, its folder, and the config file with the settings git would go by ("" = not found).
@@ -393,7 +397,7 @@ pub(crate) fn far(dir: &Path) -> Result<(), Far> {
     let r = match root_git_takes(dir, root) {
         // (Slow now isn't fine. Another error git gives again, before it goes anywhere.)
         Err(e) => if no_word(&e) { Err(Far { why: e, ..Default::default() }) } else { Ok(()) },
-        Ok(top) => seen.look(&top).map_or(Ok(()), |((f, to), repo)| Err(if f.as_os_str().is_empty() { Far { why: to, ..Default::default() } } else { Far::new(&f, to, repo.as_deref()) }))
+        Ok(top) => seen.look(&top).map_or(Ok(()), |((f, to), repo)| Err(if f.as_os_str().is_empty() { Far { why: to, ..Default::default() } } else { Far::new(&f, to, repo.as_deref(), &top.root) }))
     };
     seen.last = Some((std::time::Instant::now(), round, r.clone()));
     r

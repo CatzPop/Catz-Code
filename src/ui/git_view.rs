@@ -118,7 +118,7 @@ fn trust_buttons(ui: &mut egui::Ui, project: &str, st: &Status) -> Option<String
     });
     hit
 }
-/// The page where a file keeps git off (`git::Far`): its heading, its lines (the last one says what to do), and the repo a yes is offered for.
+/// The page where a file keeps git off (`git::Far`): its heading, its lines (the last one says what to do), and the repo a yes is offered for (`Far::yes_to`), as the button names it.
 /// `step`: the board says it, about the worktree `project` of that step, whose check waits.
 pub(super) fn far_say(f: &crate::git::Far, project: &str, step: Option<&str>) -> (&'static str, Vec<String>, Option<String>) {
     if f.file.is_empty() { return ("Git can't look here right now", vec![project.into(), format!("{}. It is tried again by itself.", f.why.trim_end_matches('.'))], None); }
@@ -126,14 +126,18 @@ pub(super) fn far_say(f: &crate::git::Far, project: &str, step: Option<&str>) ->
     let mut lines = vec![project.to_string(), format!("File: {}", rel(&f.file))];
     if !f.to.is_empty() { lines.push(format!("Leads to: {}", f.to)); }
     let yes = (!f.repo.is_empty()).then(|| rel(&f.repo));
+    if !f.real.is_empty() { lines.push(format!("Real folder: {}", rel(&f.real))); }
     let why = if f.to.is_empty() { "It could send git to another PC, where Windows signs in with your account." } else { "Git would go there, and Windows would sign in with your account." };
     let (off, back) = match step { None => ("git is off in this whole project".to_string(), "git comes back"), Some(s) => (format!("the check of step {s} waits"), "the check runs") };
     lines.push(format!("{why} So {off}. {}", match &yes {
+        Some(n) if !f.real.is_empty() => { let r = rel(&f.real); format!("A link leads from {n} to {r}, and a yes counts for that folder. If it is yours and you know this place, say yes: git then goes there, and the settings in {r} can start programs on this PC. If not, take that link away, and {back} by itself.") }
         Some(n) => format!("If {n} is yours and you know this place, say yes: git then goes there, and the settings in {n} can start programs on this PC. If not, delete {n}, and {back} by itself."),
         None => format!("Take that link away, and {back} by itself."),
     }));
-    (if f.to.is_empty() { "A file here can't be checked" } else { "A file here leads to another PC" }, lines, yes)
+    (if f.to.is_empty() { "A file here can't be checked" } else { "A file here leads to another PC" }, lines, yes.map(|n| if f.real.is_empty() { n } else { tail(&rel(&f.real)) }))
 }
+/// The end of a path that is too long for a button.
+fn tail(p: &str) -> String { let n = p.chars().count(); if n <= 48 { p.into() } else { format!("…{}", p.chars().skip(n - 47).collect::<String>()) } }
 /// Changes a commit takes out of the way of a merge or a switch. Not where git is kept out of a repo inside this one: that stops both anyway
 /// (`git::stay_out`), and one git can't read stays in the list after every commit.
 fn commit_first(s: &Status) -> bool { s.tracked() > 0 && s.closed.is_empty() }
@@ -995,7 +999,7 @@ impl Ui {
                 ui.label(RichText::new(head).font(semibold(20.0)).color(TEXT));
                 ui.add_space(4.0);
                 for (i, l) in lines.iter().enumerate() { if i == lines.len() - 1 { ui.add_space(6.0); } ui.add(egui::Label::new(RichText::new(l).size(13.0).color(if i == lines.len() - 1 { DIM } else { TEXT })).wrap()); }
-                if let Some(name) = yes { ui.add_space(12.0); if button(ui, &format!("I trust {name}"), Btn::Primary, true).on_hover_text(&f.repo).clicked() { self.trust(project, &f.repo); } }
+                if let Some(name) = yes { ui.add_space(12.0); if button(ui, &format!("I trust {name}"), Btn::Primary, true).on_hover_text(f.yes_to()).clicked() { self.trust(project, f.yes_to()); } }
                 return;
             }
             ui.label(RichText::new("Do you trust this folder?").font(semibold(20.0)).color(TEXT));
@@ -1144,7 +1148,7 @@ mod tests {
 
     #[test]
     fn a_file_that_leads_away_is_named_and_its_repo_can_be_trusted() {
-        let f = crate::git::Far { file: "C:\\P\\got\\.git\\config".into(), to: r"\\nas\git\inc".into(), repo: "C:\\P\\got".into(), why: "w".into() };
+        let f = crate::git::Far { file: "C:\\P\\got\\.git\\config".into(), to: r"\\nas\git\inc".into(), repo: "C:\\P\\got".into(), why: "w".into(), ..Default::default() };
         let (head, lines, yes) = far_say(&f, "C:\\P", None);
         assert!(head.contains("another PC") && lines[1] == "File: got\\.git\\config" && lines[2].ends_with(r"\\nas\git\inc") && yes.as_deref() == Some("got"), "{lines:?}");
         assert!(far_say(&crate::git::Far { repo: String::new(), ..f.clone() }, "C:\\P", None).2.is_none(), "a junction: no yes helps");
@@ -1153,6 +1157,27 @@ mod tests {
         assert!(far_say(&crate::git::Far { to: String::new(), ..f }, "C:\\P", None).0.contains("can't be checked"));
         let (head, lines, yes) = far_say(&crate::git::Far { why: "git took too long".into(), ..Default::default() }, "C:\\P", None);
         assert!(!head.contains("PC") && lines[1].starts_with("git took too long.") && yes.is_none());
+    }
+
+    /// A yes to a repo that a junction leads to is kept for the folder it leads to, so that is the one the page names.
+    #[test]
+    fn a_yes_through_a_link_names_the_real_folder() {
+        let base = std::env::temp_dir().join(format!("catz-far-link-{}", crate::util::new_uuid()));
+        let (dir, other) = (base.join("p"), base.join("elsewhere"));
+        for d in [&dir, &other] { std::fs::create_dir_all(d).unwrap(); crate::git::by_hand(d, &["init", "-q"]); }
+        let c = other.join(".git/config"); std::fs::write(&c, std::fs::read_to_string(&c).unwrap() + "[include]\n\tpath = //./C:/nowhere\n").unwrap();
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(dir.join("got")).arg(&other).output().unwrap().status.success());
+        let f = crate::git::far(&dir).unwrap_err();
+        let (_, lines, yes) = far_say(&f, &dir.to_string_lossy(), None);
+        let real = crate::trust::plain(&std::fs::canonicalize(&other).unwrap()).to_string_lossy().into_owned();
+        assert!(lines.contains(&format!("Real folder: {real}")) && lines.last().unwrap().contains(&format!("from got to {real}, and a yes counts for that folder")) && !lines.last().unwrap().contains("delete"), "{lines:?}");
+        assert!(yes.is_some_and(|y| y.ends_with("elsewhere") && y.chars().count() <= 48) && f.yes_to() == real && f.repo.ends_with("got"));
+        // One that is no link: its own name, also when the project itself is reached through a link.
+        std::fs::remove_dir(dir.join("got")).unwrap(); std::fs::rename(&other, dir.join("got")).unwrap();
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join("way")).arg(&dir).output().unwrap().status.success());
+        for p in [&dir, &base.join("way")] { let f = crate::git::far(p).unwrap_err(); assert!(f.real.is_empty() && far_say(&f, &p.to_string_lossy(), None).2.as_deref() == Some("got"), "{f:?}"); }
+        std::fs::remove_dir(base.join("way")).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

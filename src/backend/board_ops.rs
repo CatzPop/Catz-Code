@@ -1432,8 +1432,10 @@ impl Backend {
                     self.merging.store(true, Ordering::Relaxed);
                     // Git is off in the project folder, which its check didn't have to wait for: the merge does, and nothing starts from a tree without its work.
                     // The same while the Git pane is at work there. One git at a time: a commit made from the pane during the merge would take its staged files.
-                    let off = step.worktree && gitops::git_far_now(project).is_some();
-                    let hold = if off { None } else { self.git_hold(project) };
+                    // (No answer from git yet: as while it is busy. `merges_due` tries again once there is one.)
+                    let far = if step.worktree { gitops::git_far_now(project) } else { Some(None) };
+                    let off = matches!(far, Some(Some(_)));
+                    let hold = if far == Some(None) { self.git_hold(project) } else { None };
                     let Some(hold) = hold else {
                         self.merging.store(false, Ordering::Relaxed);
                         let (new, follow) = self.board_mem.lock().unwrap().get_mut(project).map_or((false, false), |m| (m.merge_wait(id, now_ms()), m.follow_up(id)));
@@ -1556,7 +1558,7 @@ impl Backend {
             // It passed and waits for its merge: that looks by itself whether there is something new to check, and a new wait would take off a [x] the user made.
             if step.worktree && b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.merge_stands(id)) {
                 if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.tries_back(id); }
-                if gitops::git_far_now(&project).is_some() || b.git_busy(&project).is_some() { b.toast(format!("Step {}: {}", step_name(&board, id), crate::board::MERGE_WAITS), false); }
+                if gitops::git_far_now(&project) != Some(None) || b.git_busy(&project).is_some() { b.toast(format!("Step {}: {}", step_name(&board, id), crate::board::MERGE_WAITS), false); }
                 else if !b.board_merge_due(&project, id) { b.toast(format!("Step {} passed; its work goes into the main tree once its chat has stopped", step_name(&board, id)), false); }
                 return;
             }
@@ -1567,12 +1569,12 @@ impl Backend {
             let shared = board.shared_checks && !command.trim().is_empty();
             let untrusted = crate::trust::holds_checks(std::path::Path::new(&project));
             let own = own_run_dir(&project, id).filter(|_| step.worktree);
-            let far = if untrusted { None } else { gitops::git_far_now(own.as_deref().unwrap_or(&project)) };
+            let far = if untrusted { Some(None) } else { gitops::git_far_now(own.as_deref().unwrap_or(&project)) };
             let now_runs = {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
                 m.untrusted = untrusted; m.unlooked.remove(&id); m.far.remove(&id); // (there may have been no look at this board yet)
-                if let Some(why) = far { m.far.insert(id, own.is_some().then_some(why)); }
+                match far { None => { m.unlooked.insert(id); } Some(Some(why)) => { m.far.insert(id, own.is_some().then_some(why)); } Some(None) => {} }
                 if step.status == crate::board::Status::Todo && (shared || !command.trim().is_empty() && m.solo_waits(id)) {
                     drop(mem);
                     b.toast(format!("Step {} is to do: start it first, its check runs when its chat finishes", step_name(&board, id)), false);
@@ -2681,7 +2683,7 @@ mod tests {
         // A worktree whose own `.git` leads somewhere else by now is no worktree of the project's repo.
         let (was, own) = (fs::read(trees[0].join(".git")).unwrap(), trees[0].to_string_lossy().into_owned());
         fs::remove_dir_all(trees[0].join("got")).unwrap(); fs::write(trees[0].join(".git"), "gitdir: //./C:/nowhere\n").unwrap();
-        assert!(gitops::git_far_now(&own).is_some_and(|w| w.why.contains("its .git file") && w.repo.is_empty()));
+        assert!(gitops::git_far_now(&own).flatten().is_some_and(|w| w.why.contains("its .git file") && w.repo.is_empty()));
         // (Nor does a stopped chat of the step go on in there, in a terminal either.)
         let sid = "11111111-2222-4333-8444-777777777777"; chat_meta_set(sid, json!({ "boardStep": 1 }));
         assert!(b.may_resume_in_terminal(sid, &own).unwrap_err().contains("is not the worktree of branch"));
@@ -2736,16 +2738,16 @@ mod tests {
         let other = home.join("elsewhere"); fs::create_dir(&other).unwrap(); crate::git::by_hand(&other, &["init", "-q"]); fs::copy(kept.join(".git/config"), other.join(".git/config")).unwrap();
         assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&got).arg(&other).output().unwrap().status.success());
         fs::rename(&kept, home.join("kept")).unwrap(); crate::git::look_again();
-        assert!(gitops::git_far_now(&trees[1].to_string_lossy()).is_some_and(|f| f.file.ends_with(r"board-2\got\.git\config") && f.repo.is_empty()), "no yes for a place outside the worktree");
+        assert!(gitops::git_far_now(&trees[1].to_string_lossy()).flatten().is_some_and(|f| f.file.ends_with(r"board-2\got\.git\config") && f.repo.is_empty()), "no yes for a place outside the worktree");
         fs::remove_dir(&got).unwrap(); fs::rename(home.join("kept"), &got).unwrap(); crate::git::look_again();
-        assert!(gitops::git_far_now(&trees[1].to_string_lossy()).is_some_and(|f| std::path::Path::new(&f.repo) == got), "its own copy is offered");
+        assert!(gitops::git_far_now(&trees[1].to_string_lossy()).flatten().is_some_and(|f| std::path::Path::new(&f.repo) == got), "its own copy is offered");
         let mut all = load_projects(); all.push(Project { name: "nas".into(), path: nas.clone() }); save_projects(&all).unwrap();
         let nas_ran = || [1, 2].map(|n| np.join(format!(".worktrees/ran{n}.txt")).exists());
         let repo_of = |id: u32| b.snapshot.read().unwrap().board_auto.trust_waits.get(&nas).and_then(|w| w.get(&id)?.clone()).map(|f| f.repo).filter(|r| !r.is_empty());
         for id in [1, 2] { b.board_check_rerun(&nas, id); }
         until("the board offers a yes for each copy", &|| { b.poke(); [1, 2].iter().all(|id| repo_of(*id).is_some_and(|r| std::path::Path::new(&r) == trees[*id as usize - 1].join("got"))) });
         b.trust_folder(&nas, &np.join("got").to_string_lossy());
-        until("git is on in the project", &|| gitops::git_far_now(&nas).is_none());
+        until("git is on in the project", &|| gitops::git_far_now(&nas) == Some(None));
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(nas_ran() == [false; 2] && [1, 2].iter().all(|id| repo_of(*id).is_some()), "a yes to the project's copy is none to a worktree's");
         b.trust_folder(&nas, &repo_of(1).unwrap());

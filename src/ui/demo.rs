@@ -106,7 +106,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
         if which == "board-trust-zip" { snap.board_auto.trust_waits.insert(p.clone(), [(1011, Some(crate::git::Far::say(crate::trust::ASK_HERE)))].into()); }
         if which == "board-trust" {
             let got = format!("{p}\\.worktrees\\board-1011\\got");
-            let far = crate::git::Far { file: format!("{got}\\.git\\config"), to: r"\\files\share\git.inc".into(), why: format!(r"Git is off here: {got}\.git\config leads to another PC or a device (\\files\share\git.inc), and git would sign in there with your Windows account. If you don't know that file, delete the folder it came with"), repo: got };
+            let far = crate::git::Far { file: format!("{got}\\.git\\config"), to: r"\\files\share\git.inc".into(), why: format!(r"Git is off here: {got}\.git\config leads to another PC or a device (\\files\share\git.inc), and git would sign in there with your Windows account. If you don't know that file, delete the folder it came with"), repo: got, real: String::new() };
             snap.board_auto.trust_waits.insert(p.clone(), [(1010, None), (1011, Some(far))].into()); }
         if memory { snap.board_auto.low_mem = Some(crate::board::LowMem { free: 5 << 29, limit: 64 << 30 }); }
         else { snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) }); }
@@ -345,11 +345,11 @@ pub(super) fn demo_chat_terms(project: &str) -> Vec<terminal_view::TermItem> {
 /// `--demo git`: the home demo's data with one big repo (Beyond: 21 changed files from three chats and nobody, a commit to push),
 /// for `--shot --view git`. Never touches git. `gone` (`--demo git-gone`): nothing changed, and the branch was deleted on the remote.
 /// Both have a repo of somebody else in the project, with the button that says yes to it (`gone`: five of them).
-/// `--demo git-ask`: the first project isn't trusted yet. `far` (`--demo git-far`): it is, but a file in it leads to another PC.
+/// `--demo git-ask`: the first project isn't trusted yet. `far` (`--demo git-far`): it is, but a file in it leads to another PC, in a repo behind a link.
 pub(super) fn demo_git_ask(snap: &mut Snapshot, far: bool) {
     let Some(path) = snap.projects.first().map(|p| p.path.clone()) else { return };
     if let Some(g) = Arc::make_mut(&mut snap.git).get_mut(&path) { let at = |f: &str| format!("{path}\\{f}");
-        let far = far.then(|| crate::git::Far { file: at("vendor\\tiles\\.git\\config"), to: r"\\nas\git\shared.inc".into(), repo: at("vendor\\tiles"), why: String::new() });
+        let far = far.then(|| crate::git::Far { file: at("vendor\\tiles\\.git\\config"), to: r"\\nas\git\shared.inc".into(), repo: at("vendor\\tiles"), real: r"D:\Shared\tiles".into(), ..Default::default() });
         *g = crate::git::Status { far, ask: true, branch: "main".into(), ..Default::default() }; }
 }
 pub(super) fn demo_git(snap: &mut Snapshot, gone: bool) {

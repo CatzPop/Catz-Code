@@ -40,8 +40,12 @@ static WATCHED: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> = std::sync
 /** The branch menu's branches per project (status sig, read time) and the merge card's previews ((project, from, into) -> sig, preview or error). */
 static BRANCHES: std::sync::LazyLock<Mutex<HashMap<String, Slot<(u64, Instant, Arc<Vec<git::Branch>>)>>>> = std::sync::LazyLock::new(Default::default);
 static PREVIEWS: std::sync::LazyLock<Mutex<HashMap<(String, String, String), Slot<(u64, Instant, Arc<Result<git::MergePreview, String>>)>>>> = std::sync::LazyLock::new(Default::default);
-/// Does something keep git off in a folder where a board's checks run (`git_far_now`)? The last answer per folder (Some = what) and when, and the folders a thread is at (`git_far`).
-static FAR: std::sync::LazyLock<Mutex<(HashSet<String>, HashMap<String, (Option<git::Far>, Instant)>)>> = std::sync::LazyLock::new(Default::default);
+/// Does something keep git off in a folder where a board's checks run (`git_far_now`)? The last look per folder, and the folders a thread is at (`git_far`).
+static FAR: std::sync::LazyLock<Mutex<(HashSet<String>, HashMap<String, FarLook>)>> = std::sync::LazyLock::new(Default::default);
+/// `said`: what keeps git off (Some(None) = nothing). None = git has given no answer there yet, since `first`.
+struct FarLook { said: Option<Option<git::Far>>, at: Instant, first: Instant }
+/// So long a folder counts as not looked at while git gives no answer. After that nothing holds it: git may never answer there (it isn't installed, say), and its checks would wait forever.
+const FAR_GIVE_UP: Duration = Duration::from_secs(30);
 /// How old such an answer may be before the folder is looked at again.
 const FAR_EVERY: Duration = Duration::from_secs(5);
 const WATCH_EVERY: Duration = Duration::from_secs(3);
@@ -112,19 +116,19 @@ impl Backend {
         s
     }
 
-    /// What keeps git off in each of these folders, where boards' checks run (None = nothing); one that nobody has looked at yet isn't in it. By the last look: the look itself walks
+    /// What keeps git off in each of these folders, where boards' checks run (None = nothing); one that nobody has looked at yet, or where git gave no answer yet, isn't in it. By the last look: the look itself walks
     /// folders and runs git, so a thread does that, one for each folder (a slow disk holds up its own checks only), and wakes the state thread when it changes something.
     pub(super) fn git_far(&self, dirs: &HashSet<String>) -> HashMap<String, Option<git::Far>> {
         let mut g = FAR.lock().unwrap();
         // (An answer nobody kept up to date, on the worktree of a step that was through, says nothing when that step is checked again.)
-        g.1.retain(|p, a| dirs.contains(p) || a.1.elapsed() < FAR_EVERY);
-        let due: Vec<String> = dirs.iter().filter(|p| !g.0.contains(*p) && g.1.get(*p).is_none_or(|a| a.1.elapsed() >= FAR_EVERY)).cloned().collect();
-        let known = dirs.iter().filter_map(|p| Some((p.clone(), g.1.get(p)?.0.clone()))).collect();
+        g.1.retain(|p, a| dirs.contains(p) || a.at.elapsed() < FAR_EVERY);
+        let due: Vec<String> = dirs.iter().filter(|p| !g.0.contains(*p) && g.1.get(*p).is_none_or(|a| a.at.elapsed() >= FAR_EVERY)).cloned().collect();
+        let known = dirs.iter().filter_map(|p| Some((p.clone(), g.1.get(p)?.said.clone()?))).collect();
         struct Over(String); impl Drop for Over { fn drop(&mut self) { FAR.lock().unwrap_or_else(|e| e.into_inner()).0.remove(&self.0); } }
         for p in due {
             g.0.insert(p.clone());
-            let (me, was) = (self.arc(), g.1.get(&p).map(|a| a.0.clone()));
-            std::thread::spawn(move || { let p = Over(p); if was != Some(git_far_now(&p.0)) { me.poke(); } });
+            let (me, was) = (self.arc(), g.1.get(&p).and_then(|a| a.said.clone()));
+            std::thread::spawn(move || { let p = Over(p); if was != git_far_now(&p.0) { me.poke(); } });
         }
         known
     }
@@ -426,11 +430,11 @@ fn push_at(project: &str) -> StopAt { PUSHES.lock().unwrap().get(project).map_or
 /// The next look at `project` and the worktrees in it comes at once. What was found stands until then: another step's check still waits for its own yes, and its notice stays where it is.
 fn far_again(project: &str) {
     let Some(old) = Instant::now().checked_sub(FAR_EVERY) else { return };
-    for (_, a) in FAR.lock().unwrap().1.iter_mut().filter(|(d, _)| std::path::Path::new(d).starts_with(project)) { a.1 = old; }
+    for (_, a) in FAR.lock().unwrap().1.iter_mut().filter(|(d, _)| std::path::Path::new(d).starts_with(project)) { a.at = old; }
 }
 /// Look now whether something keeps git off in `folder`, a trusted project or the worktree of a step in one, and keep the answer for `Backend::git_far`:
-/// what, or None. It waits for git: not on the state thread.
-pub(super) fn git_far_now(folder: &str) -> Option<git::Far> {
+/// what, or Some(None) = nothing. None = git gave no answer, and there is none from before: as if nobody had looked yet (`FAR_GIVE_UP`). It waits for git: not on the state thread.
+pub(super) fn git_far_now(folder: &str) -> Option<Option<git::Far>> {
     let dir = std::path::Path::new(folder);
     // (The `.git` file of a worktree can be another one by now, and that one nobody trusts.)
     let r = if crate::trust::check(dir).is_err() { Ok(crate::trust::asks(dir).then(|| git::Far::say(format!("Git is off in {folder}: its .git file doesn't lead to this project's repo any more")))) }
@@ -439,10 +443,11 @@ pub(super) fn git_far_now(folder: &str) -> Option<git::Far> {
     let real = |p: &std::path::Path| fs::canonicalize(p).ok();
     let r = r.map(|f| f.map(|mut f| { if !f.repo.is_empty() && !real(std::path::Path::new(&f.repo)).zip(real(dir)).is_some_and(|(r, d)| r.starts_with(d)) { f.repo.clear(); } f }));
     let mut g = FAR.lock().unwrap();
-    // (One that couldn't be told holds nothing that wasn't held.)
-    let far = r.unwrap_or_else(|_| g.1.get(folder).and_then(|a| a.0.clone()));
-    g.1.insert(folder.to_string(), (far.clone(), Instant::now()));
-    far
+    let (now, was) = (Instant::now(), g.1.get(folder));
+    let first = was.filter(|a| a.said.is_none()).map_or(now, |a| a.first);
+    let said = r.ok().or_else(|| was.and_then(|a| a.said.clone())).or_else(|| (now - first >= FAR_GIVE_UP).then_some(None));
+    g.1.insert(folder.to_string(), FarLook { said: said.clone(), at: now, first });
+    said
 }
 
 /// A commit, a merge or a push waits for the user's hooks without a limit (`git::NO_LIMIT`): one that takes long says what it may be waiting for.
@@ -535,6 +540,27 @@ mod tests {
         assert!(left(&wt).unwrap().starts_with("packed-refs.lock, worktrees/side/index.lock and 1 more"));
         assert!(left(&dir).unwrap().ends_with(" and 2 more"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Git gives no answer at the first look at a folder: nobody has looked there yet, so its checks wait. Not forever, and an answer from before stands.
+    #[test]
+    fn a_folder_git_said_nothing_about_isnt_looked_at_yet() {
+        let dir = std::env::temp_dir().join(format!("catz-unlooked-{}", crate::util::new_uuid()));
+        fs::create_dir_all(&dir).unwrap(); git::by_hand(&dir, &["init", "-q"]);
+        // (With a `commondir` only git can say which folder it takes.)
+        fs::write(dir.join(".git/commondir"), ".\n").unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let no_answer = || git::without_git(|| git_far_now(&d));
+        let ago = |secs: u64| { let mut g = FAR.lock().unwrap(); let a = g.1.get_mut(&d).unwrap(); a.first = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap(); };
+        assert!(no_answer().is_none() && no_answer().is_none());
+        ago(20); assert!(no_answer().is_none(), "counted from the first look");
+        ago(31); assert_eq!(no_answer(), Some(None), "it doesn't wait forever");
+        FAR.lock().unwrap().1.remove(&d);
+        assert!(no_answer().is_none()); assert_eq!(git_far_now(&d), Some(None));
+        ago(0); assert_eq!(no_answer(), Some(None), "the answer from before stands");
+        fs::create_dir(dir.join("got")).unwrap(); fs::write(dir.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap();
+        for f in [git_far_now(&d), no_answer()] { assert!(f.flatten().is_some_and(|f| f.file.ends_with("got\\.git"))); }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The Git pane's Stop, while the push hangs in its hook: the pane is free again, and nothing went out. The same for a push after a commit,
