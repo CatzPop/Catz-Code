@@ -130,7 +130,8 @@ pub(super) fn far_say(f: &crate::git::Far, project: &str, step: Option<&str>) ->
     let why = if f.to.is_empty() { "It could send git to another PC, where Windows signs in with your account." } else { "Git would go there, and Windows would sign in with your account." };
     let (off, back) = match step { None => ("git is off in this whole project".to_string(), "git comes back"), Some(s) => (format!("the check of step {s} waits"), "the check runs") };
     lines.push(format!("{why} So {off}. {}", match &yes {
-        Some(n) if !f.real.is_empty() => { let r = rel(&f.real); format!("A link leads from {n} to {r}, and a yes counts for that folder. If it is yours and you know this place, say yes: git then goes there, and the settings in {r} can start programs on this PC. If not, take that link away, and {back} by itself.") }
+        Some(n) if !f.real.is_empty() => { let (r, l) = (rel(&f.real), rel(&f.link)); let is = if l == *n { format!("{n} is a link to {r}") } else { format!("{l} is a link, and {n} is really {r}") };
+            format!("{is}: a yes counts for that folder. If it is yours and you know this place, say yes: git then goes there, and the settings in {r} can start programs on this PC. If not, take the link {l} away (only the link, not what is in it), and {back} by itself.") }
         Some(n) => format!("If {n} is yours and you know this place, say yes: git then goes there, and the settings in {n} can start programs on this PC. If not, delete {n}, and {back} by itself."),
         None => format!("Take that link away, and {back} by itself."),
     }));
@@ -1170,10 +1171,16 @@ mod tests {
         let f = crate::git::far(&dir).unwrap_err();
         let (_, lines, yes) = far_say(&f, &dir.to_string_lossy(), None);
         let real = crate::trust::plain(&std::fs::canonicalize(&other).unwrap()).to_string_lossy().into_owned();
-        assert!(lines.contains(&format!("Real folder: {real}")) && lines.last().unwrap().contains(&format!("from got to {real}, and a yes counts for that folder")) && !lines.last().unwrap().contains("delete"), "{lines:?}");
+        assert!(lines.contains(&format!("Real folder: {real}")) && lines.last().unwrap().contains(&format!("got is a link to {real}: a yes counts for that folder")) && lines.last().unwrap().contains("take the link got away") && !lines.last().unwrap().contains("delete"), "{lines:?}");
         assert!(yes.is_some_and(|y| y.ends_with("elsewhere") && y.chars().count() <= 48) && f.yes_to() == real && f.repo.ends_with("got"));
+        // A folder above it is the link: that one is to be taken away, not the repo itself.
+        std::fs::remove_dir(dir.join("got")).unwrap(); std::fs::create_dir(base.join("shared")).unwrap(); std::fs::rename(&other, base.join("shared/tiles")).unwrap();
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(dir.join("libs")).arg(base.join("shared")).output().unwrap().status.success());
+        let f = crate::git::far(&dir).unwrap_err(); let (_, lines, _) = far_say(&f, &dir.to_string_lossy(), None);
+        assert!(f.link.ends_with("p\\libs") && f.repo.ends_with("libs\\tiles") && f.real.ends_with("shared\\tiles") && lines.last().unwrap().contains("libs is a link, and libs\\tiles is really ") && lines.last().unwrap().contains("take the link libs away"), "{lines:?}");
+        std::fs::remove_dir(dir.join("libs")).unwrap(); std::fs::rename(base.join("shared/tiles"), &other).unwrap();
         // One that is no link: its own name, also when the project itself is reached through a link.
-        std::fs::remove_dir(dir.join("got")).unwrap(); std::fs::rename(&other, dir.join("got")).unwrap();
+        std::fs::rename(&other, dir.join("got")).unwrap();
         assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join("way")).arg(&dir).output().unwrap().status.success());
         for p in [&dir, &base.join("way")] { let f = crate::git::far(p).unwrap_err(); assert!(f.real.is_empty() && far_say(&f, &p.to_string_lossy(), None).2.as_deref() == Some("got"), "{f:?}"); }
         std::fs::remove_dir(base.join("way")).unwrap();

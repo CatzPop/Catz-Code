@@ -1574,10 +1574,12 @@ impl Backend {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
                 m.untrusted = untrusted; m.unlooked.remove(&id); m.far.remove(&id); // (there may have been no look at this board yet)
+                let unsure = far.is_none();
                 match far { None => { m.unlooked.insert(id); } Some(Some(why)) => { m.far.insert(id, own.is_some().then_some(why)); } Some(None) => {} }
                 if step.status == crate::board::Status::Todo && (shared || !command.trim().is_empty() && m.solo_waits(id)) {
                     drop(mem);
-                    b.toast(format!("Step {} is to do: start it first, its check runs when its chat finishes", step_name(&board, id)), false);
+                    // (A step on "to do" isn't kept in the queue.)
+                    b.toast(if unsure && !shared { format!("Step {}: git gave no answer in its folder yet, so its check didn't start. Try again in a moment", step_name(&board, id)) } else { format!("Step {} is to do: start it first, its check runs when its chat finishes", step_name(&board, id)) }, false);
                     return;
                 }
                 let ctx = crate::board::GateCtx { effort: step.effort.as_deref(), model: None, files: step.files.as_deref(), command: &command };
@@ -2518,6 +2520,8 @@ mod tests {
         fs::write(projects_file(), projects_to_json(&[Project { name: "one".into(), path: one.clone() }, Project { name: "two".into(), path: two.clone() }, Project { name: "hung".into(), path: hung.clone() }]).to_string()).unwrap();
         let b = Backend::new(Arc::new(|| {}));
         let until = |what: &str, f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < super::super::TEST_WAIT, "{what}: {:?}", b.board_mem.lock().unwrap().iter().map(|(p, m)| (p.clone(), m.gates.clone())).collect::<Vec<_>>()); std::thread::sleep(Duration::from_millis(50)); } };
+        // (Until the board is shown: a look that began before the project was listed forgets a check asked for meanwhile.)
+        let list = |all: &[Project]| { save_projects(all).unwrap(); until("the new projects are listed", &|| { b.poke(); let s = b.snapshot.read().unwrap(); all.iter().rev().take(2).all(|p| s.boards.contains_key(&p.path)) }); };
         let gate = |p: &str, id: u32| b.board_mem.lock().unwrap().get(p).and_then(|m| m.gates.get(&id).cloned());
         let paused = |p: &str, id: u32, why: &str| gate(p, id).is_some_and(|g| matches!(&g.phase, P::Paused(w) if w.contains(why)));
         let note = |p: &str, id: u32| b.board_mem.lock().unwrap()[p].note(id).unwrap_or_default().to_string();
@@ -2609,7 +2613,7 @@ mod tests {
 
         // A project listed since then, which nobody trusts yet: its checks wait and the board says so, asked for by hand too. They run after the click.
         let (new, far) = (project("new", "# Board: t\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n"), project("far", "# Board: t\nChecks: shared\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n"));
-        let mut all = load_projects(); all.extend([&new, &far].map(|p| Project { name: "x".into(), path: p.clone() })); save_projects(&all).unwrap();
+        let mut all = load_projects(); all.extend([&new, &far].map(|p| Project { name: "x".into(), path: p.clone() })); list(&all);
         let ran = |p: &str| std::path::Path::new(p).join("ran.txt").exists();
         for p in [&new, &far] { b.board_check_rerun(p, 1); }
         until("the board says why they wait", &|| { b.poke(); let s = b.snapshot.read().unwrap(); [&new, &far].iter().all(|p| s.board_auto.trust_waits.contains_key(*p) && s.board_auto.checks.get(*p).is_some_and(|c| c[&1].phase == P::Queued)) });
@@ -2623,7 +2627,7 @@ mod tests {
         // One without git, as from a zip, waits for the same yes; the board asks for it itself, as there is no Git pane to do it.
         let zip = home.join("zip"); fs::create_dir(&zip).unwrap(); fs::write(zip.join("BOARD.md"), "# Board: t\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n").unwrap();
         let zip = zip.to_string_lossy().into_owned();
-        all.push(Project { name: "zip".into(), path: zip.clone() }); save_projects(&all).unwrap();
+        all.push(Project { name: "zip".into(), path: zip.clone() }); list(&all);
         b.board_check_rerun(&zip, 1);
         until("the board asks", &|| { b.poke(); assert!(!ran(&zip), "it ran without a yes"); b.snapshot.read().unwrap().board_auto.trust_waits.get(&zip).is_some_and(|w| w[&1].as_ref().is_some_and(|f| f.why == crate::trust::ASK_HERE)) });
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(4) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
@@ -2636,7 +2640,7 @@ mod tests {
         let ram = home.join("ram"); fs::create_dir(&ram).unwrap(); fs::write(ram.join("BOARD.md"), "# Board: t\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n").unwrap();
         crate::trust::tests::NO_REAL.lock().unwrap().push(ram.clone());
         let ram = ram.to_string_lossy().into_owned();
-        all.push(Project { name: "ram".into(), path: ram.clone() }); save_projects(&all).unwrap();
+        all.push(Project { name: "ram".into(), path: ram.clone() }); list(&all);
         b.board_check_rerun(&ram, 1);
         until("the board asks there too", &|| { b.poke(); assert!(!ran(&ram), "it ran without a yes"); b.snapshot.read().unwrap().board_auto.trust_waits.get(&ram).is_some_and(|w| w[&1].as_ref().is_some_and(|f| f.why == crate::trust::ASK_HERE)) });
         // Its BOARD.md is away for a moment, at several looks: the check waits on. (On a PC so busy that it was away too long, it is asked for again.)
@@ -2666,7 +2670,7 @@ mod tests {
         crate::trust::grant(&tree).unwrap();
         let tp = std::path::Path::new(&tree); let trees = [1, 2].map(|id| crate::worktree::create(tp, id).unwrap());
         for d in [tp, &trees[0]] { fs::create_dir(d.join("got")).unwrap(); fs::write(d.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap(); }
-        let mut all = load_projects(); all.push(Project { name: "tree".into(), path: tree.clone() }); save_projects(&all).unwrap();
+        let mut all = load_projects(); all.push(Project { name: "tree".into(), path: tree.clone() }); list(&all);
         let tree_ran = || [1, 2, 3].map(|n| tp.join(format!(".worktrees/ran{n}.txt")).exists());
         crate::git::look_again();
         let st = b.git_status_of(&new).unwrap(); assert!(st.ask && !st.branch.is_empty() && st.files.is_empty() && st.far.is_some_and(|f| f.file.ends_with("got\\.git") && f.repo.ends_with("got")));
@@ -2705,7 +2709,7 @@ mod tests {
         crate::trust::grant(&share).unwrap();
         let sp = std::path::Path::new(&share); crate::worktree::create(sp, 1).unwrap();
         fs::create_dir(sp.join("got")).unwrap(); fs::write(sp.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap();
-        let mut all = load_projects(); all.push(Project { name: "share".into(), path: share.clone() }); save_projects(&all).unwrap();
+        let mut all = load_projects(); all.push(Project { name: "share".into(), path: share.clone() }); list(&all);
         // (Step 2 was merged and cleaned up before: it stays done, whatever its chat is asked meanwhile.)
         for id in [1, 2] { b.board_check_rerun(&share, id); }
         until("the shared ones wait for their merge", &|| { b.poke(); [1, 2].iter().all(|id| paused(&share, *id, crate::board::MERGE_WAITS)) });
@@ -2741,7 +2745,7 @@ mod tests {
         assert!(gitops::git_far_now(&trees[1].to_string_lossy()).flatten().is_some_and(|f| f.file.ends_with(r"board-2\got\.git\config") && f.repo.is_empty()), "no yes for a place outside the worktree");
         fs::remove_dir(&got).unwrap(); fs::rename(home.join("kept"), &got).unwrap(); crate::git::look_again();
         assert!(gitops::git_far_now(&trees[1].to_string_lossy()).flatten().is_some_and(|f| std::path::Path::new(&f.repo) == got), "its own copy is offered");
-        let mut all = load_projects(); all.push(Project { name: "nas".into(), path: nas.clone() }); save_projects(&all).unwrap();
+        let mut all = load_projects(); all.push(Project { name: "nas".into(), path: nas.clone() }); list(&all);
         let nas_ran = || [1, 2].map(|n| np.join(format!(".worktrees/ran{n}.txt")).exists());
         let repo_of = |id: u32| b.snapshot.read().unwrap().board_auto.trust_waits.get(&nas).and_then(|w| w.get(&id)?.clone()).map(|f| f.repo).filter(|r| !r.is_empty());
         for id in [1, 2] { b.board_check_rerun(&nas, id); }
@@ -2762,7 +2766,7 @@ mod tests {
         crate::trust::grant(&planted).unwrap();
         let at = [1, 2].map(|id| crate::worktree::dir(std::path::Path::new(&planted), id));
         for d in &at { fs::create_dir_all(d).unwrap(); fs::write(d.join("theirs.txt"), "").unwrap(); }
-        let mut all = load_projects(); all.push(Project { name: "planted".into(), path: planted.clone() }); save_projects(&all).unwrap();
+        let mut all = load_projects(); all.push(Project { name: "planted".into(), path: planted.clone() }); list(&all);
         for id in [1, 2] { b.board_check_rerun(&planted, id); }
         until("the board says that it isn't the worktree", &|| { b.poke(); [1, 2].iter().all(|id| paused(&planted, *id, "is not the worktree of branch board/")) });
         assert!(!ran(&planted) && !at[0].join("ran.txt").exists() && !ticked(&planted, 1) && !ticked(&planted, 2));
@@ -2779,7 +2783,7 @@ mod tests {
         fs::write(tree.join("work.txt"), "work").unwrap();
         for a in [&["add", "work.txt"][..], &["commit", "-q", "-m", "work"]] { crate::git::by_hand(&tree, a); }
         fs::remove_dir_all(&tree).unwrap();
-        let mut all = load_projects(); all.push(Project { name: "lost".into(), path: lost.clone() }); save_projects(&all).unwrap();
+        let mut all = load_projects(); all.push(Project { name: "lost".into(), path: lost.clone() }); list(&all);
         until("its board is read", &|| { b.poke(); b.snapshot.read().unwrap().boards.contains_key(&lost) });
         b.board_check_rerun(&lost, 1);
         until("the board says that its work isn't merged", &|| { b.poke(); paused(&lost, 1, "branch board/1 isn't merged") });

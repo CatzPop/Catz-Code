@@ -44,7 +44,7 @@ static PREVIEWS: std::sync::LazyLock<Mutex<HashMap<(String, String, String), Slo
 static FAR: std::sync::LazyLock<Mutex<(HashSet<String>, HashMap<String, FarLook>)>> = std::sync::LazyLock::new(Default::default);
 /// `said`: what keeps git off (Some(None) = nothing). None = git has given no answer there yet, since `first`.
 struct FarLook { said: Option<Option<git::Far>>, at: Instant, first: Instant }
-/// So long a folder counts as not looked at while git gives no answer. After that nothing holds it: git may never answer there (it isn't installed, say), and its checks would wait forever.
+/// So long after a first look without an answer a folder counts as not looked at. When a look that ends later has none either, nothing holds it (so where each takes until its time limit, that is a minute or two): git may never answer there (it isn't installed, say), and its checks would wait forever.
 const FAR_GIVE_UP: Duration = Duration::from_secs(30);
 /// How old such an answer may be before the folder is looked at again.
 const FAR_EVERY: Duration = Duration::from_secs(5);
