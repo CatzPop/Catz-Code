@@ -88,7 +88,10 @@ impl Index {
     /// Once `quit_by` is set it stops after the piece being read, also inside a file (the next run goes on from there).
     fn apply(&mut self, found: &[(PathBuf, u64, f64)], full: bool, quit_by: &OnceLock<Instant>, mut tick: impl FnMut(&Index) -> bool, mut grew: impl FnMut(&Path, f64)) -> bool {
         let mut changed = false;
-        for (path, size, mtime) in found {
+        // Oldest first: of a chat with a transcript in two folders (a moved project) the one read last from its start stays.
+        let mut order: Vec<_> = found.iter().collect();
+        order.sort_by(|a, b| a.2.total_cmp(&b.2));
+        for (path, size, mtime) in order {
             let off = self.files.get(path).copied().filter(|o| o <= size).unwrap_or(0);
             if *size == off { continue; }
             let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -116,6 +119,8 @@ impl Index {
             });
             // Not readable now (or deleted since it was listed): the chat keeps the text it had.
             let Some(new_off) = read else { if let Some(c) = old { self.chats.insert(id, c); } continue };
+            // The app ends before a chat read anew was read whole: it keeps the text it had too, and the next run reads it.
+            if new_off < *size && chat.text.len() < CAP && quit_by.get().is_some() { if let Some(c) = old { self.chats.insert(id, c); return changed; } }
             grew(path, *mtime);
             // Full: the rest of the file is never read (see above).
             let new_off = if chat.text.len() >= CAP { chat.time = chat.time.max(*mtime); *size } else { new_off };
@@ -546,6 +551,24 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A chat with a transcript in two folders (a moved project), both read from the start: the newer file's text stays.
+    #[test]
+    fn of_two_transcripts_the_newer_one_counts() {
+        let d = tmp("two");
+        let mut found = vec![];
+        for (dir, word, mtime) in [("a", "newer Tapir", 2.0), ("z", "older Vole", 1.0)] {
+            let f = d.join(dir).join("x.jsonl");
+            fs::create_dir_all(d.join(dir)).unwrap();
+            fs::write(&f, user(word, "2026-01-01T00:00:00Z")).unwrap();
+            let size = fs::metadata(&f).unwrap().len();
+            found.push((f, size, mtime));
+        }
+        let mut i = Index::default();
+        i.apply(&found, true, &OnceLock::new(), |_| false, |_, _| {});
+        assert_eq!(i.search("tapir").len(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn unreadable_saved_index_is_moved_aside() {
         let d = tmp("f");
@@ -717,6 +740,11 @@ mod tests {
         fs::write(d.join("other.jsonl"), user("other Crane", "2026-01-01T00:00:00Z")).unwrap();
         let found = [(f.clone(), text.len() as u64, 0.0), (d.join("other.jsonl"), fs::metadata(d.join("other.jsonl")).unwrap().len(), 0.0)];
         let quit_by = OnceLock::from(Instant::now());
+        // A chat being read anew keeps the whole text it had, and is read again next time.
+        let mut i = Index::default();
+        i.chats.insert("long".into(), Chat { text: "early heron\nlater stork\n".into(), ..Default::default() });
+        i.apply(&found, true, &quit_by, |_| quit_by.get().is_some(), |_, _| {});
+        assert_eq!((i.search("stork").len(), i.files.contains_key(&f)), (1, false));
         let mut i = Index::default();
         assert!(i.apply(&found, true, &quit_by, |_| quit_by.get().is_some(), |_, _| {}));
         assert_eq!((i.search("heron").len(), i.search("stork").len(), i.search("crane").len()), (1, 0, 0));
