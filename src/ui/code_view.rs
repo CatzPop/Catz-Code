@@ -310,7 +310,7 @@ impl Doc {
 
 /// The open files, by normalised path.
 #[derive(Debug, Default)]
-struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tree_asked: HashMap<String, Instant>, sent: Vec<String>, asked: Option<Instant>, /** The real paths of chats' folders by what the chats call them; None = asked for. */ real: HashMap<String, Option<std::path::PathBuf>>, /** What was written down last, and when it may be again. */ wrote: (Vec<(String, u64, Option<u64>)>, Option<Instant>),
+struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tree_asked: HashMap<String, Instant>, sent: Vec<String>, asked: Option<Instant>, /** The real paths of chats' folders by what the chats call them, and when that was asked or said. None = asked for, Some(None) = it couldn't be looked at. */ real: HashMap<String, (Instant, Option<Option<std::path::PathBuf>>)>, /** What was written down last, and when it may be again. */ wrote: (Vec<(String, u64, Option<u64>)>, Option<Instant>),
     /// What the threads have done, by file, and whom they wake.
     out: Arc<Mutex<Vec<(String, Vec<Ready>)>>>, wake: Option<egui::Context>,
     /// Files the user saved: the text before, and the one after (`Backend::user_saved`).
@@ -319,12 +319,14 @@ struct Desk { docs: HashMap<String, Doc>, trees: HashMap<String, Arc<Tree>>, tre
     always: bool }
 
 const MIXED: &str = "The file holds something else than what Claude wrote here. You typed in it, so it is still in your text.";
+/// So long the real path of a chat's folder counts.
+const REAL_FOR: Duration = Duration::from_secs(10);
 const GONE: &str = "This file isn't there (any more).";
 impl Desk {
     fn got(&mut self, g: Got) {
         match g {
             Got::Tree(dir, t) => { self.trees.insert(norm_path(&dir), t); }
-            Got::Real(dir, p) => { self.real.insert(norm_path(&dir), Some(p)); }
+            Got::Real(dir, p) => { self.real.insert(norm_path(&dir), (Instant::now(), Some(p))); }
             Got::Read(p, r) => self.read(&norm_path(&p), r),
             Got::Anew(p, of) => if let Some(d) = self.docs.get_mut(&norm_path(&p)) { for l in &mut d.live { l.sure |= of.contains(&l.id); } },
             Got::Saved(p, s) => {
@@ -352,8 +354,13 @@ impl Desk {
         use std::path::Path;
         if crate::util::on_share_of(Path::new(path), Path::new(cwd)) { return true; }
         let k = norm_path(cwd);
-        if let Some(r) = self.real.get(&k) { return r.as_deref().is_some_and(|r| crate::util::on_share_of(Path::new(path), r)); }
-        if let Some(io) = io.filter(|_| Path::new(cwd).is_absolute()) { self.real.insert(k, None); io.ask(Ask::Real(cwd.into())); }
+        // (An old answer doesn't count: the drive may have come back, or its letter may stand for another PC by now.)
+        match self.real.get(&k) {
+            Some((_, None)) => return false,
+            Some((t, Some(r))) if t.elapsed() < REAL_FOR => return r.as_deref().is_some_and(|r| crate::util::on_share_of(Path::new(path), r)),
+            _ => {}
+        }
+        if let Some(io) = io.filter(|_| Path::new(cwd).is_absolute()) { self.real.insert(k, (Instant::now(), None)); io.ask(Ask::Real(cwd.into())); }
         false
     }
     /// The files on screen, and those Claude writes in: the disk is asked for them.
@@ -838,7 +845,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         if r.on_hover_text(if told { format!("{note}\n\nClick: hide this note") } else { waits.map_or(note, |w| w.1.into()) }).clicked() { d.told = None; }
     }
     if !d.yes && d.ed.is_none() {
-        if far_file(ui, body, &(&wid, &k), d.kept.is_some(), &far_rows(&edits, call.filter(|_| live.as_deref().map(norm_path).as_ref() == Some(&k)), &|p| norm_path(&full(p)) == k)) { d.yes = true; ui.ctx().request_repaint(); }
+        if far_file(ui, body, &(&wid, &k), d.kept.is_some(), &far_rows(&edits, call.filter(|_| live.as_deref().map(norm_path).as_ref() == Some(&k)), &|p| norm_path(&full(p)) == k)) { d.yes = true; st.pick.entry(chat.into()).or_insert(path); ui.ctx().request_repaint(); }
         return;
     }
     let Some(e) = &mut d.ed else {
@@ -890,21 +897,28 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
 /// So many lines of a file that isn't opened show at most (the newest), and so much of each.
 const FAR_ROWS: usize = 2000;
 const FAR_LINE: usize = 1000;
+const LEFT_OUT: &str = "… (lines left out here)";
 /// What the log has of the chat's calls to the file `is` says yes to, and the call that runs, as rows of a diff; '@' = a heading.
 fn far_rows<'a>(edits: &'a [crate::code::Edit], call: Option<&'a crate::chat::LiveView>, is: &dyn Fn(&str) -> bool) -> Vec<(char, &'a str)> {
     use crate::code::State;
     let mut out = vec![]; // (the last row first)
     if let Some(l) = call.filter(|l| !edits.iter().any(|e| e.tool_id == l.id)) {
-        out.extend(l.code.split('\n').rev().map(|t| ('+', t)));
-        if let Some(o) = &l.old { out.extend(o.split('\n').rev().map(|t| ('-', t))); }
+        // (`code` and `old` are only a part of a long one.)
+        let (old, new) = l.full.as_ref().map_or((l.old.as_deref().unwrap_or(""), l.code.as_str()), |f| (f.0.as_str(), f.1.as_str()));
+        let part = l.full.is_none() && l.lines > new.split('\n').count();
+        let mut rows = |t: &'a str, sign| { let t = t.strip_suffix('\n').unwrap_or(t); if !t.is_empty() { out.extend(t.rsplit('\n').take(FAR_ROWS + 1).map(|t| (sign, t))); } };
+        rows(new, '+'); rows(if part { "" } else { old }, '-');
+        if out.len() > FAR_ROWS || part { out.truncate(FAR_ROWS); out.push(('@', LEFT_OUT)); }
         out.push(('@', "Claude's change now"));
     }
     for e in edits.iter().rev().filter(|e| is(&e.path)) {
-        if out.len() >= FAR_ROWS { break; }
+        if out.len() >= FAR_ROWS { out.push(('@', "Earlier changes aren't shown")); break; }
+        if e.cut > 0 { out.push(('@', LEFT_OUT)); }
         for (i, h) in e.hunks.iter().enumerate().rev() { out.extend(h.lines.iter().rev().filter_map(|l| Some((l.chars().next()?, l.get(1..).unwrap_or(""))))); if i > 0 { out.push(('@', "…")); } }
+        if out.len() > FAR_ROWS { out.truncate(FAR_ROWS); out.push(('@', LEFT_OUT)); }
         out.push(('@', match e.state { State::Done => "Changed", State::Running => "Not done yet", State::Failed => "Didn't go through" }));
     }
-    out.truncate(FAR_ROWS); out.reverse(); out
+    out.reverse(); out
 }
 /// Instead of a file on another PC: why it isn't open, the button that opens it (true = clicked), and what Claude's calls say of it.
 fn far_file(ui: &mut egui::Ui, body: egui::Rect, id: &dyn std::fmt::Debug, kept: bool, rows: &[(char, &str)]) -> bool {
@@ -913,9 +927,9 @@ fn far_file(ui: &mut egui::Ui, body: egui::Rect, id: &dyn std::fmt::Debug, kept:
     let r = body.shrink2(Vec2::new(22.0, 6.0)).intersect(body);
     ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(body));
-        ui.label(RichText::new(say).size(13.5).color(*DIM));
+        let open = button(ui, "Open it", Btn::Normal, false).clicked(); // (first: a low pane has no room for more)
         ui.add_space(6.0);
-        let open = button(ui, "Open it", Btn::Normal, false).clicked();
+        ui.label(RichText::new(say).size(13.5).color(*DIM));
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         let (font, w) = (egui::FontId::monospace(12.0), ui.available_width());
@@ -1963,10 +1977,11 @@ mod tests {
         // What the log has of the chat (a refused call stays in it), and the call that runs or waits for its OK.
         let edit = |p: &str, state| crate::code::Edit { tool_id: "1".into(), tool: "Edit".into(), path: p.into(), state, hunks: vec![crate::code::Hunk { lines: vec!["-old words".into(), "+new words".into()], ..Default::default() }], ..Default::default() };
         let call = |p: &str| crate::chat::LiveView { id: "2".into(), name: "Write".into(), path: Some(p.into()), code: "live words".into(), total: 10, lines: 1, full: Some(Arc::new((String::new(), "live words".into()))), ..Default::default() };
+        let size = std::cell::Cell::new(Vec2::new(1000.0, 600.0));
         let frame = |st: &mut CodeUi, cwd: &str, logged: Option<&str>, live: Option<&str>, events: Vec<egui::Event>| -> String {
             let mut snap = Snapshot::default(); if let Some(p) = logged { snap.code = Arc::new([("c".to_string(), Arc::new(vec![edit(p, crate::code::State::Failed)]))].into()); }
             let live = live.map(call);
-            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 600.0))), events, ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.get())), events, ..Default::default() };
             let mut o = ctx.clone().run_ui(input, |ui| show(ui, &snap, st, "c", cwd, live.as_ref())); o.textures_delta.clear();
             fn of(s: &egui::Shape, out: &mut String) { match s { egui::Shape::Text(t) => { *out += t.galley.text(); out.push('\n'); } egui::Shape::Vec(v) => for s in v { of(s, out); }, _ => {} } }
             let mut t = String::new(); for s in &o.shapes { of(&s.shape, &mut t); } t
@@ -1986,11 +2001,33 @@ mod tests {
         click(&mut st, 100.0, 60.0); assert_eq!(st.pick["c"], far, "picked in the list"); assert!(asked(&st).is_empty(), "that shows its lines");
         assert!((60..200).step_by(6).any(|y| { click(&mut st, 300.0, y as f32); !asked(&st).is_empty() }), "the button"); assert_eq!(asked(&st), [far]);
         st.pick.clear(); frame(&mut st, r"C:\demo", None, Some(r"C:\demo\a.rs"), vec![]); frame(&mut st, r"C:\demo", None, Some(far), vec![]); assert!(asked(&st).iter().any(|p| p == far));
+        // Following Claude: the click stays with the file. Also in a low, narrow pane.
+        size.set(Vec2::new(260.0, 220.0)); let mut st = CodeUi::default();
+        assert!((128..220).step_by(6).any(|y| { click(&mut st, 50.0, y as f32); !asked(&st).is_empty() }), "the button in a small pane"); assert_eq!(st.pick["c"], far); size.set(Vec2::new(1000.0, 600.0));
         // A network drive with a letter, and the file by the share's own name (as git says it): the folder's real path tells.
-        let mut st = CodeUi::default(); st.real.lock().unwrap().got(Got::Real(r"Z:\p".into(), r"\\?\UNC\nas\work\p".into()));
+        let mut st = CodeUi::default(); st.real.lock().unwrap().got(Got::Real(r"Z:\p".into(), Some(r"\\?\UNC\nas\work\p".into())));
         frame(&mut st, r"Z:\p", None, Some(r"\\nas\work\p\a.rs"), vec![]); assert_eq!(asked(&st).len(), 1);
         let mut st2 = CodeUi { real: Arc::new(Mutex::new(Desk { real: st.real.lock().unwrap().real.clone(), ..Default::default() })), ..Default::default() };
         frame(&mut st2, r"Z:\p", None, Some(far), vec![]); assert!(asked(&st2).is_empty(), "another PC than the drive's");
+        // That drive was away, or its letter stood for another PC a while ago: asked again, and no old answer counts.
+        let io = Files::start(Arc::new(|| {})); let (dir, near) = (std::env::temp_dir().to_string_lossy().into_owned(), r"\\nas\work\p\a.rs"); let k = norm_path(&dir);
+        let old = Instant::now().checked_sub(REAL_FOR * 2).unwrap(); let share = Some(std::path::PathBuf::from(r"\\?\UNC\nas\work\p"));
+        for was in [None, share.clone()] {
+            let mut d = Desk::default(); d.real.insert(k.clone(), (old, Some(was)));
+            assert!(!d.near(near, &dir, Some(&io))); assert!(d.real[&k].1.is_none(), "asked"); assert!(!d.near(near, &dir, Some(&io)));
+            d.got(Got::Real(dir.clone(), share.clone())); assert!(d.near(near, &dir, Some(&io))); assert!(!d.near(far, &dir, Some(&io)));
+        }
+        let from = Instant::now(); let mut got = vec![]; while got.len() < 2 { assert!(from.elapsed() < Duration::from_secs(20)); got.extend(io.take()); std::thread::sleep(Duration::from_millis(10)); }
+        assert!(got.iter().all(|g| matches!(g, Got::Real(d, Some(_)) if *d == dir)), "{got:?}");
+        io.ask(Ask::Real(r"C:\no such folder of catz".into())); let g = loop { assert!(from.elapsed() < Duration::from_secs(20)); if let Some(g) = io.take().pop() { break g; } std::thread::sleep(Duration::from_millis(10)); }; assert!(matches!(g, Got::Real(_, None)), "{g:?}");
+        // A long change says how it ended and that lines are missing; the one that runs shows all it has.
+        let mut long = edit(far, crate::code::State::Failed); long.hunks[0].lines = vec!["+x".into(); FAR_ROWS + 500];
+        let two = [edit(far, crate::code::State::Done), long]; let r = far_rows(&two, None, &|_| true);
+        assert_eq!((r[0].1, r[1].1, r[2].1, r.len()), ("Earlier changes aren't shown", "Didn't go through", LEFT_OUT, FAR_ROWS + 3));
+        let text = |n: usize| (0..n).map(|i| format!("l{i}\n")).collect::<String>();
+        let mut l = call(far); (l.full, l.old, l.code, l.lines) = (Some(Arc::new((text(40), text(500)))), Some("l0".into()), "l499".into(), 500);
+        let r = far_rows(&[], Some(&l), &|_| true); assert_eq!((r.len(), r[1], r[41], r[540]), (541, ('-', "l0"), ('+', "l0"), ('+', "l499")));
+        l.full = None; let r = far_rows(&[], Some(&l), &|_| true); assert_eq!((r.len(), r[1].1), (3, LEFT_OUT));
         // The project is there itself, or on a drive with a letter.
         for (cwd, p) in [(r"\\nas\work\p", r"\\NAS\Work\p\a.rs"), (r"\\nas\work\p", "src/a.rs"), (r"\\?\UNC\nas\work\p", "//nas/work/p/a.rs"), (r"\\nas\work\p", r"C:\demo\a.rs"), (r"Z:\p", r"Z:\p\a.rs"), (r"Z:\p", "a.rs"), (r"C:\demo", r"\\?\C:\demo\a.rs")] {
             let mut st = CodeUi::default(); frame(&mut st, cwd, None, Some(p), vec![]); assert_eq!(asked(&st).len(), 1, "{p} from {cwd}");

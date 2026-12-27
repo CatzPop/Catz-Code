@@ -261,11 +261,11 @@ pub enum Ask {
     Anew(String, Vec<String>),
     Save { path: String, base: Option<u64>, raw: String, enc: Enc },
     Tree(String),
-    /// A chat's folder: its real path. (One on a network drive with a letter names its share only there.)
+    /// A chat's folder: its real path, None = it can't be looked at now. (One on a network drive with a letter names its share only there.)
     Real(String),
 }
 #[derive(Debug)]
-pub enum Got { Read(String, Read), Anew(String, Vec<String>), Saved(String, Saved), Tree(String, Arc<Tree>), Real(String, PathBuf) }
+pub enum Got { Read(String, Read), Anew(String, Vec<String>), Saved(String, Saved), Tree(String, Arc<Tree>), Real(String, Option<PathBuf>) }
 
 const LEASE: Duration = Duration::from_secs(4);
 const LOOK: Duration = Duration::from_millis(400);
@@ -317,7 +317,7 @@ fn run(rx: Receiver<Ask>, got: Arc<Mutex<Vec<Got>>>, wake: Wake) {
                 super::named("file-tree", move || { let t = tree(&dir); l.lock().unwrap().remove(&dir); g.lock().unwrap().push(Got::Tree(dir, Arc::new(t))); w(); });
             }
             // (A drive that is away can take long to say so.)
-            Ok(Ask::Real(dir)) => { let (g, w) = (got.clone(), wake.clone()); super::named("file-real", move || if let Ok(p) = std::fs::canonicalize(&dir) { g.lock().unwrap().push(Got::Real(dir, p)); w(); }); }
+            Ok(Ask::Real(dir)) => { let (g, w) = (got.clone(), wake.clone()); super::named("file-real", move || { let p = std::fs::canonicalize(&dir).ok(); g.lock().unwrap().push(Got::Real(dir, p)); w(); }); }
         }
         // By the clock, not by the quiet between two asks: a UI that asks all the time would hold it off for good.
         if looked.elapsed() < LOOK { continue; }
