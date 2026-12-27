@@ -158,7 +158,7 @@ impl Backend {
         self.git_publish(move |m| { match s { Some(s) => { m.insert(p, s); } None => { m.remove(&p); } } });
     }
 
-    /// "I trust this folder", in the Git pane or on the board (a folder without git, a repo in a step's worktree): git and the board's checks run in `folder` from now on, which is the project's own or that of a repo inside it or inside a worktree of it. Only that
+    /// "I trust this folder", in the Git pane or on the board (a folder without git, a repo in a step's worktree): git and the board's checks run in `folder` from now on (only the checks where git can never run, `trust::NEVER`), which is the project's own or that of a repo inside it or inside a worktree of it. Only that
     /// click may call this (`trust`).
     pub fn trust_folder(&self, project: &str, folder: &str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }

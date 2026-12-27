@@ -387,7 +387,7 @@ impl Ui {
                     ui.label(RichText::new("Checks wait for you").font(semibold(12.5)).color(YOU));
                     ui.label(RichText::new(if here { TRUST_ASK } else { why.as_ref().map_or(TRUST_WAIT, |f| &f.why) }).size(12.5).color(TEXT));
                     // (`trust_folder` does nothing under PASSIVE, so not in a demo either.)
-                    if here && button(ui, "I trust this folder", Btn::Normal, true).on_hover_text(format!("{}\nThe checks that wait run by themselves then. The dashboard also runs git here from then on, if the folder gets a repository.", p.path)).clicked() { self.b.trust_folder(&p.path, &p.path); }
+                    if here && button(ui, "I trust this folder", Btn::Normal, true).on_hover_text(trust_hover(&p.path, crate::trust::never_git(std::path::Path::new(&p.path)))).clicked() { self.b.trust_folder(&p.path, &p.path); }
                     if why.is_none() { open = button(ui, "Open Git", Btn::Normal, true).on_hover_text("A check is a command from this folder's BOARD.md. It runs once git is on again: the Git pane says what keeps it off, and what to do.").clicked(); }
                 });
             });
@@ -856,6 +856,12 @@ pub fn wait_says(f: &crate::git::Far) -> String { if f.repo.is_empty() { f.why.c
 /// The same in a folder without git (`trust::ASK_HERE`), beside the button.
 const TRUST_ASK: &str = "Do you trust this folder? Each check is a command written in its BOARD.md. Yes, if you made it. If it came from somebody else, look first at the Check: lines in there.";
 
+/// What a click on that button does. `never` = git stays off there all the same (`trust::never_git`).
+fn trust_hover(path: &str, never: bool) -> String {
+    let git = if never { format!("{}.", crate::trust::NEVER) } else { "The dashboard also runs git here from then on, if the folder gets a repository.".into() };
+    format!("{path}\nThe checks that wait run by themselves then. {git}")
+}
+
 /// An error's words as a sentence of their own.
 fn sentence(s: &str) -> String { let mut c = s.chars(); let s = c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect()); if s.ends_with('.') { s } else { s + "." } }
 
@@ -1097,6 +1103,14 @@ pub(super) enum BoardAct { Open, Start, Retry, Resolve, Delete, Fix, Rerun, Stop
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_trust_button_promises_git_only_where_it_can_run() {
+        let (zip, ram) = (super::trust_hover("D:\\made-up", false), super::trust_hover("R:\\made-up", true));
+        assert!(zip.contains("also runs git here") && !zip.contains("real path"), "{zip}");
+        assert!(ram.contains(crate::trust::NEVER) && !ram.contains("also runs git here"), "{ram}");
+        for h in [zip, ram] { assert!(h.contains("made-up\nThe checks that wait run"), "{h}"); }
+    }
+
     #[test]
     fn a_waiting_row_names_the_step_that_comes_right_before_it() {
         let (b, st) = board("# Feature 1: Ships\n# Stage 1: A\n## [~] 1. Hull\nFiles: none\nArea: X\n## [ ] 2. Legs\nNeeds: 1\nFiles: none\nArea: X\n## [ ] 3. Cabin\nNeeds: 1\nFiles: none\nArea: X\n## [ ] 4. Fly it\nNeeds: 1, 2\nFiles: none\nArea: X\n## [ ] 5. Ship it\nNeeds: 1, 2, 3\nFiles: none\nArea: X\n## [ ] 6. Later\nNot-before: 2027-06-01\nFiles: none\nArea: X\n## [ ] 7. Ask\nNot-before: 2099-01-01\nFiles: none\nArea: X\n", 20261221);

@@ -8,6 +8,9 @@ use std::sync::Mutex;
 /// Why a git call wasn't made. Boards, diffs and toasts show it as it is.
 pub(crate) const OFF: &str = "Git is off in this folder until you say on the PC that you trust it: open its Git pane";
 
+/// The same where no yes turns git on (`named`): no Git pane has anything to ask there.
+pub(crate) const NEVER: &str = "Git can't be used in this folder: Windows can't tell its real path, as on some RAM disks and drives without a letter, so the dashboard can't be sure which repository git would work in";
+
 /// Why a board's checks wait in a folder without git. The Git pane has nothing to ask there, so the board shows the button where it finds this text (`board_view`); the phone shows it as it is.
 pub(crate) const ASK_HERE: &str = "Its command comes from this folder's BOARD.md, so it runs once you say on the PC that you trust the folder: the button is on its board there.";
 
@@ -105,7 +108,15 @@ fn forget_under(file: &Path, known: &mut List, real: &Path) -> Result<(), String
 
 /// May git run in `dir`? Yes in a trusted folder and in the folders in it, but not in a repo of its own in there, unless that is a worktree git made for
 /// a trusted folder's repo. When that folder is only a part of its repo: in all of the repo, as git reads that `.git` anyway.
-pub(crate) fn check(dir: &Path) -> Result<(), String> { if list().is_none_or(|l| allowed(dir, &l)) { Ok(()) } else { Err(OFF.into()) } }
+pub(crate) fn check(dir: &Path) -> Result<(), String> {
+    let Some(list) = list() else { return Ok(()) };
+    match allowed(dir, &list) {
+        Ok(true) => Ok(()),
+        // (Not after a passing error: it would be the same one, and a share that is off would be waited for twice.)
+        Err(e) if !passing(&e) && named(dir).is_ok_and(|(_, sure)| !sure) => Err(NEVER.into()),
+        _ => Err(OFF.into()),
+    }
+}
 /// Does git in `dir` wait for the user's yes? Not where there is no repo.
 pub(crate) fn asks(dir: &Path) -> bool { check(dir).is_err() && real(dir).is_ok_and(|d| repo_of(&d).is_some()) }
 /// Do the checks of the board in the project folder `dir` wait for the user's yes? With git or without: a project from a zip often has no `.git`, and its BOARD.md names commands all the same.
@@ -117,7 +128,15 @@ pub(crate) fn holds_checks(dir: &Path) -> bool {
     if !sure { !by_name().contains(&at) } else if repo_of(&at).is_some() { check(dir).is_err() } else { !list.contains(&at) }
 }
 /// No git in `dir` or above it, or none that can be told (`named`): its Git pane can't ask, so the board does (`ASK_HERE`).
-pub(crate) fn no_repo(dir: &Path) -> bool { named(dir).is_ok_and(|(d, sure)| !sure || repo_of(&d).is_none()) }
+pub(crate) fn no_repo(dir: &Path) -> bool {
+    let at = named(dir);
+    let mut never = NO_GIT.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(at, Ok((_, false))) { never.insert(dir.into()); } else { never.remove(dir); }
+    at.is_ok_and(|(d, sure)| !sure || repo_of(&d).is_none())
+}
+/// The folders where the last `no_repo` found that git can never run (`NEVER`): the board's button says so, and the UI thread may not look at the disk.
+static NO_GIT: Mutex<std::collections::BTreeSet<PathBuf>> = Mutex::new(std::collections::BTreeSet::new());
+pub(crate) fn never_git(dir: &Path) -> bool { NO_GIT.lock().unwrap_or_else(|e| e.into_inner()).contains(dir) }
 /// Did the user say yes to this very folder, with the Git pane's or the board's button for a repo inside a trusted one (`git::links`)?
 pub(crate) fn granted(dir: &Path) -> bool { list().is_some_and(|l| real(dir).is_ok_and(|d| l.contains(&d))) }
 /// The trusted folders. None = only in a test that is about something else: git runs everywhere.
@@ -141,13 +160,14 @@ fn by_name() -> Vec<PathBuf> {
 fn on_shares() -> Vec<PathBuf> { list().unwrap_or_default().into_iter().filter(|d| plain(d).to_string_lossy().starts_with(r"\\")).collect() }
 /// `git::link_away`, but a link to a share the user has a trusted folder on is their own.
 pub(crate) fn link_out(p: &Path, home: &Path) -> Option<String> { crate::git::link_away(p, home).filter(|_| !on_shares().iter().any(|h| crate::git::link_away(p, h).is_none())) }
-fn allowed(dir: &Path, list: &[PathBuf]) -> bool {
-    let Ok(real) = real(dir) else { return false };
+/// Err = its real path can't be told.
+fn allowed(dir: &Path, list: &[PathBuf]) -> std::io::Result<bool> {
+    let real = real(dir)?;
     for d in real.ancestors() {
-        if list.iter().any(|t| t == d) { return true; }
-        if has_git(d) { return list.iter().any(|t| repo_of(t) == Some(d)) || worktree_of(d, list); }
+        if list.iter().any(|t| t == d) { return Ok(true); }
+        if has_git(d) { return Ok(list.iter().any(|t| repo_of(t) == Some(d)) || worktree_of(d, list)); }
     }
-    false
+    Ok(false)
 }
 fn has_git(d: &Path) -> bool { std::fs::symlink_metadata(d.join(".git")).is_ok() }
 /// The folder whose `.git` git would use in `dir` (a real path: git goes up from where a link leads), looked up without git. None = no repo there:
@@ -391,16 +411,22 @@ pub(crate) mod tests {
         for git in [false, true] {
             if git { std::fs::create_dir(p.join(".git")).unwrap(); }
             only(&[]); NAMED.take();
-            assert!(holds_checks(&p) && no_repo(&p) && !asks(&p), "git: {git}");
+            assert!(holds_checks(&p) && no_repo(&p) && never_git(&p) && !asks(&p), "git: {git}");
             let (file, mut known) = (d.join(format!("trusted-{git}.json")), List { dirs: Some(vec![]), saved: true });
             grant_in(&file, &mut known, &p.to_string_lossy()).unwrap();
             assert!(saved(&file, 1) == Ok(Some(known.dirs.clone())));
             assert_eq!(as_named(&p.to_string_lossy()), Ok((p.clone(), false)), "kept apart from the folders git goes by");
             NAMED.set(known.dirs.clone().unwrap());
             assert!(!holds_checks(&p) && holds_checks(&p.join("sub")), "a yes to this very folder");
-            assert!(check(&p).is_err() && !granted(&p), "no git there");
+            assert!(check(&p) == Err(NEVER.into()) && !granted(&p), "no git there");
+            assert!(check(&p.join("missing")) == Err(OFF.into()));
+            // A `Worktree: yes` step there says why, and sends nobody to a Git pane that has nothing to ask.
+            if git { let e = crate::worktree::create(&p, 1).unwrap_err(); assert!(e.contains("real path") && e.contains("Worktree: yes") && !e.contains("Git pane"), "{e}"); }
             assert!(grant_in(&file, &mut known, &p.join("missing").to_string_lossy()).is_err());
         }
+        // Its real path can be told again: no word of it any more.
+        NO_REAL.lock().unwrap().retain(|q| *q != p);
+        assert!(!no_repo(&p) && !never_git(&p) && check(&p) == Err(OFF.into()));
         // Nor does a passing error make a yes that wouldn't count later.
         assert!([5, 32, 53].iter().all(|c| passing(&std::io::Error::from_raw_os_error(*c))) && ![1, 3, 1005].iter().any(|c| passing(&std::io::Error::from_raw_os_error(*c))));
         let _ = std::fs::remove_dir_all(&d);
@@ -419,7 +445,7 @@ pub(crate) mod tests {
         // `.git` files that lead into the trusted repo, but aren't the ones git wrote; one that leads nowhere.
         std::fs::copy(wt.join(".git"), a.join("fake/.git")).unwrap();
         std::fs::write(a.join("odd/.git"), "gitdir: C:nowhere\n").unwrap();
-        let ok = |p: &Path, l: &[PathBuf]| allowed(p, l);
+        let ok = |p: &Path, l: &[PathBuf]| allowed(p, l).unwrap_or(false);
         let t = [a.clone()];
         for p in [a.clone(), a.join("src"), a.join(".git"), wt.clone()] { assert!(ok(&p, &t), "{}", p.display()); assert!(!ok(&p, &[]), "{}", p.display()); }
         for p in ["got", "got/in", "fake", "fake/in", "odd", "missing"] { assert!(!ok(&a.join(p), &t), "{p}"); }

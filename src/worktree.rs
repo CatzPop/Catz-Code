@@ -156,7 +156,7 @@ fn not_its(wt: &Path, branch: &str) -> String { format!("{} is not the worktree 
 /// Make `<project>/.worktrees/board-<step>` on a new branch `board/<step>` cut from HEAD. If that worktree already
 /// exists on that branch it is reused (`on_record`: not just any repo in that place). Uncommitted work in the main tree is left alone (and is not in the worktree).
 pub fn create(project: &Path, step: u32) -> Result<PathBuf, String> {
-    is_repo(project)?;
+    is_repo(project).map_err(|e| if e == crate::trust::NEVER { format!("{e}. Take the `Worktree: yes` line out of the step, or move the project to another drive") } else { e })?;
     let branch = branch_name(step);
     let wt = dir(project, step);
     // An empty folder that a removal couldn't delete (something was still open in it) is not in the way.
