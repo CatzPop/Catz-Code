@@ -378,13 +378,14 @@ mod tests {
         fs::write(dir.join("two.jsonl"), call("t1", "Edit", "C:\\p\\old.rs") + &result("t1", false)).unwrap();
         fs::write(deep.join("agent-1.jsonl"), call("t2", "Write", "C:\\p\\sub.rs") + &result("t2", false)).unwrap();
         let told = |n: usize| { let m = b.my_edits.lock().unwrap(); m.0.get("two").is_some_and(|v| v.len() == n) };
-        let by_logs = |path: &str, n: usize| (0..100).any(|_| {
-            // (The app's own passes write the list of chats too.)
+        let by_logs = |path: &str, n: usize| { let from = Instant::now(); loop {
+            // (The app's own passes write the list of chats too. By the clock, not so many tries: until its first pass is through each is over at once, and on a full PC that pass is late.)
             { let mut s = b.snapshot.write().unwrap(); let mut x = (**s).clone(); if !x.sessions.iter().any(|s| s.session_id == "two") { x.sessions.push(SessionView { session_id: "two".into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: "two".into(), cwd: "C:\\p".into(), live: true, level: Level::Ready, label: String::new(), wait: Wait::None, last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, cost_usd: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true, saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: None, board_gone: false, recap: None }); } *s = Arc::new(x); }
             save(path, "1\n", "2\n");
             for _ in 0..500 { if !b.my_late.lock().unwrap().busy { break; } std::thread::sleep(Duration::from_millis(10)); }
-            told(n)
-        });
+            if told(n) { break true; } else if from.elapsed() > TEST_WAIT { break false; }
+            std::thread::sleep(Duration::from_millis(10));
+        } };
         assert!(by_logs("C:\\p\\sub.rs", 1) && by_logs("C:\\p\\old.rs", 2));
         save("C:\\p\\none.rs", "1\n", "2\n"); while b.my_late.lock().unwrap().busy { std::thread::sleep(Duration::from_millis(10)); }
         // Written only after the user's save.

@@ -2550,8 +2550,8 @@ mod tests {
             let hangs = gate(&hung, 1).unwrap().phase == P::Running;
             if t.elapsed() < Duration::from_secs(limit as u64) { assert!(hangs, "while the check still hangs"); break t; }
             assert!(limit < 240, "the other board waits for the check that hangs");
-            until("it is tried again, too late", &|| b.board_check_stop(&hung, &[1]));
-            until("and makes room", &|| paused(&hung, 1, crate::board::STOPPED) && b.board_mem.lock().unwrap()[&hung].run.is_none());
+            // (Asked for until it stops: a stop that comes just as the limit ends the run does nothing.)
+            until("it makes room", &|| { b.board_check_stop(&hung, &[1]); paused(&hung, 1, crate::board::STOPPED) && b.board_mem.lock().unwrap()[&hung].run.is_none() });
             b.board_mem.lock().unwrap().get_mut(&hung).unwrap().gate_reset(1);
             crate::board::set_status(&one, 8, crate::board::Status::Working).unwrap();
             limit *= 2;
