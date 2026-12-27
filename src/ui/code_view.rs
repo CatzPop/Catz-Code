@@ -43,8 +43,8 @@ struct Doc { path: String, /** The disk may be asked for it: it isn't on another
     saving: Option<Arc<Disk>>, /** What the file held when that was sent off. */ wrote_over: Option<Arc<Disk>>, again: bool, err: Option<String>, /** Like `err`, but it stays until it is clicked away. */ told: Option<String>, seen: Option<Instant>,
     /// What is still to be done with the file, in order. The first one waits while a thread is `working` on what it needs; `ready` = what came back.
     todo: VecDeque<Todo>, working: bool, ready: Vec<Ready>, /** How often a thread was started for the first one. */ tries: u8,
-    /// By the folder of a chat that shows it: when `Ask::Ours` was sent, and the last answer (`add_hint`).
-    ours: HashMap<String, (Instant, bool)> }
+    /// By the folder of a chat that shows it: when `Ask::Ours` was sent or answered, whether its answer is still to come, and the last one (`add_hint`).
+    ours: HashMap<String, (Instant, bool, bool)> }
 /// A call that isn't in the file yet, but in the text: `new` takes the place of `old` (a Write: of the whole file), as far as `put` bytes of it.
 #[derive(Debug)]
 struct Live { id: String, /** Its place in the text (`Text::mark`). */ key: u32, whole: bool, /** The line end `old` closes with stays below Claude's line, or the next line would hang on it. */ end: bool, old: String, new: String, put: usize,
@@ -307,13 +307,13 @@ impl Doc {
         Some(if ask { ("Waits for your OK", "Not saved yet: Claude's change to this file waits for your OK in the chat. Your text is saved right after that.", true) } else { ("Saves after Claude", "Not saved yet: Claude is writing in this file. Your text is saved right after that.", false) })
     }
     /// Behind a link to another PC, and it would open if the chat's folder were a project: how to do that. An answer is asked for again now and then
-    /// (the drive may have been away), and the old one counts until the new one is there.
+    /// (the drive may have been away), and the old one counts until the new one is there. Never twice at a time: a share that is away holds its thread for long.
     fn add_hint(&mut self, cwd: &str, io: Option<&Files>) -> Option<String> {
         if cwd.is_empty() || !self.say.iter().chain(self.clash.as_ref().map(|c| &c.say)).any(|s| s.ends_with(ELSEWHERE)) { return None; }
         let (k, now) = (norm_path(cwd), Instant::now());
         let was = self.ours.get(&k).copied();
-        if let Some(io) = io.filter(|_| was.is_none_or(|w| w.0.elapsed() > REAL_FOR)) { self.ours.insert(k, (now, was.is_some_and(|w| w.1))); io.ask(Ask::Ours(self.path.clone(), cwd.into())); }
-        was.filter(|w| w.1).map(|_| format!("If you made that link yourself, add this chat's folder with “Add a project…”, and its files open here: {cwd}"))
+        if let Some(io) = io.filter(|_| was.is_none_or(|w| !w.1 && w.0.elapsed() > REAL_FOR)) { self.ours.insert(k, (now, true, was.is_some_and(|w| w.2))); io.ask(Ask::Ours(self.path.clone(), cwd.into())); }
+        was.filter(|w| w.2).map(|_| format!("If you made that link yourself, add this chat's folder with “Add a project…”, and its files open here: {cwd}"))
     }
     fn unsaved(&self) -> bool { self.kept.is_some() || self.ed.as_ref().is_some_and(|e| e.text.dirty()) }
     fn base(&self) -> Option<u64> { self.ed.as_ref().filter(|_| self.there).map(|e| e.text.base().hash) }
@@ -337,7 +337,7 @@ impl Desk {
     fn got(&mut self, g: Got) {
         match g {
             Got::Tree(dir, t) => { self.trees.insert(norm_path(&dir), t); }
-            Got::Ours(p, dir, yes) => if let Some(o) = self.docs.get_mut(&norm_path(&p)).and_then(|d| d.ours.get_mut(&norm_path(&dir))) { o.1 = yes; },
+            Got::Ours(p, dir, yes) => if let Some(o) = self.docs.get_mut(&norm_path(&p)).and_then(|d| d.ours.get_mut(&norm_path(&dir))) { *o = (Instant::now(), false, yes); },
             Got::Real(dir, p) => { self.real.insert(norm_path(&dir), (Instant::now(), Some(p))); }
             Got::Read(p, r) => self.read(&norm_path(&p), r),
             Got::Anew(p, of) => if let Some(d) = self.docs.get_mut(&norm_path(&p)) { for l in &mut d.live { l.sure |= of.contains(&l.id); } },
@@ -2061,6 +2061,9 @@ mod tests {
         assert!(matches!(&g, Got::Ours(f, c, true) if *f == p && *c == dir), "{g:?}"); d.got(g);
         assert!(hint(&mut d, &dir).unwrap().ends_with(&dir)); assert!(hint(&mut d, r"C:\other").is_none(), "another chat's folder: asked by itself");
         d.got(Got::Ours(p.clone(), dir.clone(), false)); assert!(hint(&mut d, &dir).is_none(), "a link inside the folder: adding it wouldn't help");
+        // Asked again after a while, but not while the last answer is still to come.
+        let long_ago = Instant::now().checked_sub(REAL_FOR * 2).unwrap(); let at = norm_path(&dir);
+        for (waits, again) in [(true, false), (false, true)] { d.docs.get_mut(&k).unwrap().ours.insert(at.clone(), (long_ago, waits, true)); assert!(hint(&mut d, &dir).is_some()); assert_eq!(d.docs[&k].ours[&at].0 > long_ago, again); }
         // With unsaved text it is said, too.
         d.got(Got::Ours(p.clone(), dir.clone(), true)); d.read(&k, disk("one\n")); assert!(hint(&mut d, &dir).is_none());
         d.docs.get_mut(&k).unwrap().ed.as_mut().unwrap().text.type_text("mine "); d.read(&k, far()); assert!(d.docs[&k].clash.is_some() && hint(&mut d, &dir).is_some());

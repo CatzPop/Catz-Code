@@ -274,7 +274,13 @@ pub fn path_for(project: &str) -> PathBuf { Path::new(project).join(REL_PATH) }
 pub(crate) fn is_there(project: &Path) -> bool { let p = project.join(REL_PATH); near(&p).is_ok() && p.is_file() }
 /// The text of a board file. Boards are read before the user said that they trust the folder, so not through a link to another PC.
 pub(crate) fn read_file(p: &Path) -> std::io::Result<String> { near(p)?; std::fs::read_to_string(p) }
-fn near(p: &Path) -> std::io::Result<()> { crate::trust::link_out(p, p.parent().unwrap_or(p)).map_or(Ok(()), |to| Err(std::io::Error::other(format!("a link leads to {to}, on another PC")))) }
+fn near(p: &Path) -> std::io::Result<()> {
+    let home = p.parent().unwrap_or(p);
+    let Some(to) = crate::trust::link_out(p, home) else { return Ok(()) };
+    // The project folder can be the user's own link to a share. While that is away nothing says so: a passing error (not "not found", which takes the board away).
+    if std::fs::canonicalize(home).is_err() { return Err(std::io::ErrorKind::NotConnected.into()); }
+    Err(std::io::Error::other(format!("a link leads to {to}, on another PC")))
+}
 
 /// The format, as told to Claude when it plans a board or is asked about one.
 pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project folder. Format:\n\
@@ -349,8 +355,8 @@ impl Cache {
     /// The projects whose board is there but couldn't be read even once yet, or whose file may be back in a moment, so `load` leaves them out: what is remembered about them must
     /// be kept.
     pub fn unread(&self) -> std::collections::HashSet<String> { self.unread.clone() }
-    /// Why the last `load` couldn't read a board file that is there, by project: for the board pane. With a copy to go by only when the file is a link that isn't
-    /// followed: anything else passes.
+    /// Why the last `load` couldn't read a project's board, by project: for the board pane. With a copy to go by only when the file is a link that isn't
+    /// followed (the copy has it in its `errors` then, so nothing starts from it or offers to change it): anything else passes.
     pub fn why(&self) -> std::collections::HashMap<String, String> { self.why.clone() }
     fn load_with(&mut self, projects: &[String], stat: &dyn Fn(&Path) -> std::io::Result<Stamp>, read: &dyn Fn(&Path) -> std::io::Result<String>, now: std::time::Instant) -> std::collections::HashMap<String, std::sync::Arc<Board>> {
         self.boards.retain(|k, _| projects.contains(k));
@@ -360,7 +366,7 @@ impl Cache {
         let mut out = std::collections::HashMap::new();
         for proj in projects {
             let p = path_for(proj);
-            let found = stat(&p);
+            let found = stat(&p); let there = found.is_ok();
             // Only a file that is really gone takes its board with it.
             if found.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
                 let since = *self.missing.entry(proj.clone()).or_insert(now);
@@ -376,8 +382,11 @@ impl Cache {
             if let Some(e) = failed.filter(|e| e.kind() != std::io::ErrorKind::NotFound) {
                 // (Only `near` makes an error with words of its own.)
                 let link = e.get_ref().is_some();
-                if link || !self.boards.contains_key(proj) { self.why.insert(proj.clone(), if link { format!("{e}. To use the board here, put the file itself in the project folder.") } else { e.to_string() }); }
+                let why = if link { format!("{e}. To use the board here, put the file itself in the project folder.") } else if there { format!("BOARD.md is there, but it can't be read now: {e}") } else { format!("The project folder can't be looked at now: {e}") };
+                if link && let Some((_, b)) = self.boards.get(proj) { let mut b = (**b).clone(); b.errors.insert(0, why.clone()); out.insert(proj.clone(), std::sync::Arc::new(b)); }
+                if link || !self.boards.contains_key(proj) { self.why.insert(proj.clone(), why); }
             }
+            if out.contains_key(proj) { continue; }
             match self.boards.get(proj) { Some((_, b)) => { out.insert(proj.clone(), b.clone()); } None => { self.unread.insert(proj.clone()); } }
         }
         out
@@ -422,12 +431,15 @@ mod tests {
             let mut c = Cache::default();
             let stat = |_: &Path| if stat_fails { Err(Error::from(K::PermissionDenied)) } else { Ok(at(1)) };
             assert_eq!(steps(c.load_with(&p, &stat, &locked, now)), None);
-            assert!(c.unread().contains("P") && c.why().contains_key("P"), "stat fails: {stat_fails}");
+            assert!(c.unread().contains("P") && c.why()["P"].starts_with(if stat_fails { "The project folder" } else { "BOARD.md is there" }), "stat fails: {stat_fails}");
             assert_eq!(steps(c.load_with(&p, &there(1), &text, now)), Some(1), "read at last");
             assert!(c.unread().is_empty() && c.why().is_empty());
             // With a copy a passing error says nothing, a link does.
             c.load_with(&p, &there(2), &locked, now); assert!(c.why().is_empty());
-            assert_eq!(steps(c.load_with(&p, &|_| Err(Error::other("a link leads to X")), &text, now)), Some(1)); assert!(c.why()["P"].starts_with("a link leads to X. ") && c.unread().is_empty());
+            let old = c.load_with(&p, &|_| Err(Error::other("a link leads to X")), &text, now)["P"].clone();
+            assert!(old.steps.len() == 1 && c.why()["P"].starts_with("a link leads to X. ") && c.unread().is_empty());
+            assert_eq!(old.errors, [c.why()["P"].clone()], "nothing starts from the old copy");
+            assert!(c.load_with(&p, &there(1), &text, now)["P"].errors.is_empty() && c.why().is_empty(), "the file itself is back");
         }
         let mut c = Cache::default();
         c.load_with(&p, &there(1), &locked, now);
@@ -438,6 +450,17 @@ mod tests {
         c.load_with(&p, &there(1), &locked, now);
         c.load_with(&none, &there(1), &locked, now);
         assert!(c.unread().is_empty(), "the project was removed");
+    }
+
+    #[test]
+    fn a_project_folder_that_is_away_is_not_a_linked_board() {
+        let base = std::env::temp_dir().join(format!("catz-board-away-{}", std::process::id())); let _ = std::fs::remove_dir_all(&base); std::fs::create_dir_all(&base).unwrap();
+        let (far, real) = crate::git::tests::behind_far_link(&base);
+        let says = |home: &Path| near(&home.join(REL_PATH)).unwrap_err();
+        assert!(says(&far).to_string().starts_with("a link leads to "));
+        std::fs::remove_dir_all(&real).unwrap();
+        assert!(says(&far).kind() == std::io::ErrorKind::NotConnected && says(&far).get_ref().is_none(), "it passes, and takes no board away");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

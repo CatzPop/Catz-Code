@@ -141,6 +141,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
         snap.board_auto.runs.insert(p.clone(), CheckRun { steps: if merge { vec![1010] } else { vec![1002, 1010] }, started: now_ms() - 6.3 * 60e3, usual: Some(8 * 60), limit: 25 * 60, overdue: false });
     }
     snap.agents.insert(p.clone(), vec!["code-reviewer".into(), "game-designer".into()]);
+    let mut b = b; if let Some(w) = snap.board_why.get(&p) { b.errors.push(w.clone()); } // (as `board::Cache` does)
     snap.boards.insert(p, Arc::new(b));
     if let Some(p2) = snap.projects.get(1).map(|p| p.path.clone()) {
         let b = parse("# Board: Bot v2\n\n## [x] 1. Slash commands\nRegister /ping and /help.\n\n## [ ] 2. Moderation tools\nWarn, mute and a log channel.\n");

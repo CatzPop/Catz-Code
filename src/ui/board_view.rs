@@ -24,8 +24,7 @@ impl Ui {
         let mode = Some(self.prefs.mode.clone());
         // Tabs go in project order (the maps have none).
         let with: Vec<(usize, &Project, &Arc<crate::board::Board>)> = snap.projects.iter().enumerate().filter(|(_, p)| !self.prefs.closed_boards.contains(&p.path)).filter_map(|(i, p)| snap.boards.get(&p.path).map(|b| (i, p, b))).collect();
-        let cur: String = if !project.is_empty() { project.to_string() } else { with.iter().find(|x| x.2.done() < x.2.steps.len()).or(with.first()).map(|x| x.1.path.clone())
-            .or_else(|| snap.projects.iter().map(|p| &p.path).find(|p| snap.board_why.contains_key(*p) && !self.prefs.closed_boards.contains(*p)).cloned()).unwrap_or_default() };
+        let cur: String = if !project.is_empty() { project.to_string() } else { with.iter().find(|x| x.2.done() < x.2.steps.len()).or(with.first()).map(|x| x.1.path.clone()).unwrap_or_default() };
         let pname = snap.projects.iter().find(|p| p.path == cur).map(|p| p.name.clone()).unwrap_or_else(|| basename(&cur));
         if with.iter().any(|x| x.1.path == cur) { self.board_plan_proj_last = cur.clone(); }
         self.pane_head(ui, "Dev board", |_, _| {});
@@ -36,12 +35,7 @@ impl Ui {
             egui::Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
                 let why = snap.board_why.get(&cur);
                 if let Some((_, p, b)) = with.iter().find(|x| x.1.path == cur) {
-                    let top = ui.cursor().top();
-                    if let Some(w) = why {
-                        notice(ui, BAD, |ui| { ui.label(RichText::new("BOARD.md isn't read any more. These are its steps from before.").font(semibold(12.5)).color(BAD)); ui.add(egui::Label::new(RichText::new(sentence(w)).size(12.5).color(TEXT)).wrap()); });
-                        ui.add_space(8.0);
-                    }
-                    self.pipeline(ui, snap, p, b, view_h - 16.0 - (ui.cursor().top() - top), &mode, &model);
+                    self.pipeline(ui, snap, p, b, view_h - 16.0, &mode, &model);
                 } else if snap.boards.contains_key(&cur) {
                     ui.label(RichText::new(format!("The board of {pname} is closed")).font(bold(21.0)).color(TEXT));
                     ui.add_space(8.0);
@@ -49,11 +43,16 @@ impl Ui {
                 } else if let Some(w) = why {
                     ui.label(RichText::new(format!("The board of {pname} can't be read")).font(bold(21.0)).color(TEXT));
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new(format!("There is a BOARD.md in {pname}. {}", sentence(w))).size(13.0).color(DIM)).wrap());
+                    ui.add(egui::Label::new(RichText::new(sentence(w)).size(13.0).color(DIM)).wrap());
                 } else if cur.is_empty() {
                     ui.label(RichText::new("Dev board").font(bold(21.0)).color(TEXT));
                     ui.add_space(6.0);
-                    ui.label(RichText::new("No boards yet. For work that takes more than one session (a game, a big feature), have Claude write the plan as numbered steps instead of prompts to paste. Each project gets a board here: start a step in a new chat with one click, or tell a chat \"do step 2\", and Claude ticks it off when it's done.").size(13.0).color(DIM));
+                    let unread: Vec<(&Project, &String)> = snap.projects.iter().filter(|p| !self.prefs.closed_boards.contains(&p.path)).filter_map(|p| Some((p, snap.board_why.get(&p.path)?))).collect();
+                    for (p, w) in &unread {
+                        notice(ui, BAD, |ui| { ui.label(RichText::new(format!("The board of {} can't be read", p.name)).font(semibold(12.5)).color(BAD)); ui.add(egui::Label::new(RichText::new(sentence(w)).size(12.5).color(TEXT)).wrap()); });
+                        ui.add_space(8.0);
+                    }
+                    ui.label(RichText::new(if unread.is_empty() { "No boards yet. " } else { "" }.to_string() + "For work that takes more than one session (a game, a big feature), have Claude write the plan as numbered steps instead of prompts to paste. Each project gets a board here: start a step in a new chat with one click, or tell a chat \"do step 2\", and Claude ticks it off when it's done.").size(13.0).color(DIM));
                 } else {
                     ui.label(RichText::new(format!("New board for {pname}")).font(bold(21.0)).color(TEXT));
                     ui.add_space(6.0);
@@ -106,7 +105,8 @@ impl Ui {
         });
         crate::look::size_grip(ui, "board", frame.response.rect, te_h, false, 40.0, 900.0);
         ui.add_space(6.0);
-        let ready = !target.is_empty() && self.drafts.get(&key).is_some_and(|d| !d.trim().is_empty());
+        let unread = snap.board_why.contains_key(&target);
+        let ready = !target.is_empty() && !unread && self.drafts.get(&key).is_some_and(|d| !d.trim().is_empty());
         ui.horizontal(|ui| {
             if ui.add_enabled_ui(ready, |ui| button(ui, "Plan it", Btn::Primary, true)).inner.on_hover_text("Opens a new chat that writes the steps").clicked() {
                 let goal = self.drafts.remove(&key).unwrap_or_default();
@@ -115,7 +115,7 @@ impl Ui {
                 sent = true;
             }
             // Wraps beside the button: in a narrow pane one line would run past the right edge.
-            ui.add(egui::Label::new(RichText::new("Uses the model and permission mode picked on the new-chat screen.").size(11.5).color(DIM2)).wrap());
+            ui.add(egui::Label::new(RichText::new(if unread { "This project's board can't be read, so no steps can be planned on it now." } else { "Uses the model and permission mode picked on the new-chat screen." }).size(11.5).color(DIM2)).wrap());
         });
         sent
     }
@@ -130,6 +130,8 @@ impl Ui {
         use crate::board::{Status, TaskState as T};
         use BoardAct as Act;
         let writable = b.errors.is_empty();
+        // The file is a link that isn't followed: these are the steps from before, and what a chat plans now wouldn't show here.
+        let old = !writable && snap.board_why.contains_key(&p.path);
         let narrow = ui.available_width() < LISTS_W;
         let lists = narrow || !self.prefs.board_map;
         let tasks = snap.board_tasks.get(&p.path);
@@ -238,7 +240,7 @@ impl Ui {
                 let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("More: clear steps, open BOARD.md, close the board");
                 egui::Popup::menu(&r).show(|ui| {
                     ui.set_min_width(170.0);
-                    if !wide && ui.button("+ Plan steps").on_hover_text("Describe more work; Claude adds the steps to this board").clicked() { plan_open = !plan_open; ui.close(); }
+                    if !wide && !old && ui.button("+ Plan steps").on_hover_text("Describe more work; Claude adds the steps to this board").clicked() { plan_open = !plan_open; ui.close(); }
                     if !narrow && ui.button(if lists { "Show as a map" } else { "Show as columns" }).on_hover_text(if lists { "The steps with lines: what waits for what" } else { "Done, Working, Next up and Future" }).clicked() { self.prefs.board_map = lists; self.prefs.save(); ui.close(); }
                     ui.button("Help").on_hover_text(HELP);
                     ui.separator();
@@ -264,7 +266,7 @@ impl Ui {
                         if !ids.is_empty() { self.b.board_start_many(&p.path, ids, mode.clone(), model.clone()); }
                     }
                 }
-                if wide && button(ui, "+ Plan steps", if plan_open { Btn::Normal } else { Btn::Ghost }, true).on_hover_text("Describe more work; Claude adds the steps to this board (it won't start them)").clicked() { plan_open = !plan_open; }
+                if wide && !old && button(ui, "+ Plan steps", if plan_open { Btn::Normal } else { Btn::Ghost }, true).on_hover_text("Describe more work; Claude adds the steps to this board (it won't start them)").clicked() { plan_open = !plan_open; }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let mut job = egui::text::LayoutJob::default();
                     for (i, (t, col)) in super::board_kanban::summary(&cols).into_iter().enumerate() {
@@ -282,7 +284,7 @@ impl Ui {
             if part_done > 0 { ui.painter().rect_filled(br.with_max_x(br.left() + br.width() * part_done as f32 / part_n as f32), 2.5, OK); }
         }
         if plan_open != ui.data(|d| d.get_temp::<bool>(plan_id).unwrap_or(false)) { ui.data_mut(|d| d.insert_temp(plan_id, plan_open)); }
-        if plan_open {
+        if plan_open && !old {
             ui.add_space(6.0);
             egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -317,8 +319,8 @@ impl Ui {
             ui.add_space(8.0);
             notice(ui, BAD, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("BOARD.md has a problem. It's shown as it is: nothing here changes it or starts chats until the file is fixed.").font(semibold(12.5)).color(BAD));
-                for e in &b.errors { ui.label(RichText::new(e).size(12.5).color(TEXT)); }
+                ui.label(RichText::new(if old { "BOARD.md isn't read any more. These are its steps from before: nothing here changes them or starts chats." } else { "BOARD.md has a problem. It's shown as it is: nothing here changes it or starts chats until the file is fixed." }).font(semibold(12.5)).color(BAD));
+                for e in &b.errors { ui.add(egui::Label::new(RichText::new(if old { sentence(e) } else { e.clone() }).size(12.5).color(TEXT)).wrap()); }
             });
         }
         // Nothing moves any more, on no board: what is drawn below is old.
