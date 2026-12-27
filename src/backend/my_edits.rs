@@ -368,7 +368,7 @@ mod tests {
         { b.chats.map.lock().unwrap().remove("one"); one.lock().unwrap().session_id = "new-one".into(); b.chats.map.lock().unwrap().insert("new-one".into(), one.clone()); }
         b.on_remap("one", "new-one");
         for _ in 0..50 { save("C:\\p\\b.rs", "2\n", "3\n"); if b.my_edits.lock().unwrap().0["new-one"].len() > 2 { break; } }
-        assert!(write_later_flush(Duration::from_secs(20)));
+        assert!(write_later_flush(TEST_WAIT));
         assert!(MyEdits::from_json(&read_json(&my_edits_file()).unwrap()).0["new-one"].len() == 3, "a restart keeps it");
         send("new-one", "go").unwrap();
         let n = note(&last(&one)).unwrap(); assert!(n.starts_with("C:\\p\\a.rs\nline 1:") && n.ends_with("- 2\n+ 3"), "{n}");
@@ -379,10 +379,10 @@ mod tests {
         fs::write(deep.join("agent-1.jsonl"), call("t2", "Write", "C:\\p\\sub.rs") + &result("t2", false)).unwrap();
         let told = |n: usize| { let m = b.my_edits.lock().unwrap(); m.0.get("two").is_some_and(|v| v.len() == n) };
         let by_logs = |path: &str, n: usize| { let from = Instant::now(); loop {
-            // (The app's own passes write the list of chats too. By the clock, not so many tries: until its first pass is through each is over at once, and on a full PC that pass is late.)
-            { let mut s = b.snapshot.write().unwrap(); let mut x = (**s).clone(); if !x.sessions.iter().any(|s| s.session_id == "two") { x.sessions.push(SessionView { session_id: "two".into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: "two".into(), cwd: "C:\\p".into(), live: true, level: Level::Ready, label: String::new(), wait: Wait::None, last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, cost_usd: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true, saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: None, board_gone: false, recap: None }); } *s = Arc::new(x); }
+            // (The app's own passes write the list of chats too. `ready`: on a full PC the first pass is late, and until then no save is looked up: they would pile up, and each count as a change.)
+            { let mut s = b.snapshot.write().unwrap(); let mut x = (**s).clone(); x.ready = true; if !x.sessions.iter().any(|s| s.session_id == "two") { x.sessions.push(SessionView { session_id: "two".into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: "two".into(), cwd: "C:\\p".into(), live: true, level: Level::Ready, label: String::new(), wait: Wait::None, last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, cost_usd: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true, saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: None, board_gone: false, recap: None }); } *s = Arc::new(x); }
             save(path, "1\n", "2\n");
-            for _ in 0..500 { if !b.my_late.lock().unwrap().busy { break; } std::thread::sleep(Duration::from_millis(10)); }
+            while b.my_late.lock().unwrap().busy && from.elapsed() < TEST_WAIT { std::thread::sleep(Duration::from_millis(10)); }
             if told(n) { break true; } else if from.elapsed() > TEST_WAIT { break false; }
             std::thread::sleep(Duration::from_millis(10));
         } };
@@ -421,7 +421,7 @@ mod tests {
                 drop(hold);
                 if let Some(t) = sent { t.join().unwrap().unwrap(); }
                 let from = Instant::now();
-                let v = loop { if let Some(v) = there() { break v; } assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(5)); };
+                let v = loop { if let Some(v) = there() { break v; } assert!(from.elapsed() < TEST_WAIT); std::thread::sleep(Duration::from_millis(5)); };
                 note(&v).is_some_and(|n| n.starts_with("C:\\p\\sub.rs\nline 1:"))
             });
             assert!(noted, "phone: {phone}");
@@ -454,15 +454,15 @@ mod tests {
 
         // The app quits before the logs are read: the next run looks, for a chat it may not have in its list yet, and once.
         { let hold = b.transcripts.lock().unwrap(); save("C:\\p\\sed.rs", "1\n", "2\n"); b.quitting.store(true, Ordering::Relaxed); drop(hold); }
-        b.shutdown(false); assert!(write_later_flush(SETTINGS_WAIT));
+        b.shutdown(false); assert!(write_later_flush(TEST_WAIT));
         assert!(told(0) || !b.my_edits.lock().unwrap().0.contains_key("two"));
         let b = Backend::new(Arc::new(|| {}));
         assert!(!my_late_file().exists() && b.my_late.lock().unwrap().saves.len() == 1);
         let two = crate::chat::Chat::for_test("two", true); b.chats.map.lock().unwrap().insert("two".into(), two.clone());
         b.wait_my_edits("two"); while b.my_late.lock().unwrap().busy { std::thread::sleep(Duration::from_millis(5)); }
-        b.chat_queue("two", "after", vec![], None, "two"); assert!(super::super::flush_jobs(&b.jobs, Duration::from_secs(20)));
+        b.chat_queue("two", "after", vec![], None, "two"); assert!(super::super::flush_jobs(&b.jobs, TEST_WAIT));
         assert_eq!(note(&last(&two)).unwrap(), "C:\\p\\sed.rs\nline 1:\n- 1\n+ 2");
-        b.shutdown(false); assert!(write_later_flush(SETTINGS_WAIT) && !my_late_file().exists());
+        b.shutdown(false); assert!(write_later_flush(TEST_WAIT) && !my_late_file().exists());
     }
 
     #[test]
