@@ -1504,11 +1504,7 @@ mod tests {
             "while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine($l) }")]);
         let d2 = dir.clone();
         let host = std::thread::spawn(move || chathost::run_host(chathost::HostOpts { dir: d2, id: "h1".into(), cmd, grace: Duration::from_millis(200) }));
-        let t = Instant::now();
-        while std::fs::metadata(chathost::log_path(&dir, "h1")).map(|m| m.len()).unwrap_or(0) < 200 || chathost::read_info(&dir, "h1").is_none() {
-            assert!(t.elapsed() < Duration::from_secs(20), "host never got ready"); std::thread::sleep(Duration::from_millis(50));
-        }
-        std::thread::sleep(Duration::from_millis(200)); // let the last banner line land
+        wait_for("the host and its last line", || std::fs::read_to_string(chathost::log_path(&dir, "h1")).is_ok_and(|l| l.contains("can_use_tool") && l.ends_with('\n')) && chathost::read_info(&dir, "h1").is_some());
 
         let found = scan_hosts(&dir, &pid_alive, &ping_host);
         assert_eq!(found.len(), 1);
@@ -1519,6 +1515,7 @@ mod tests {
         let ch = changes.clone();
         let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, terminal: false, credit: false, deny_mcp: vec![], pics: Default::default(), on_remap: None, on_unsent: None };
         let c = chats.reattach(&dir, &found[0], hc, opts, Arc::new(move || { ch.fetch_add(1, Ordering::SeqCst); }));
+        wait_for("the replay", || changes.load(Ordering::SeqCst) > 0);
         { let g = c.lock().unwrap();
           assert!(g.alive && g.busy, "replayed turn start");
           assert_eq!(g.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>(), ["r1"]);
@@ -1527,12 +1524,10 @@ mod tests {
         assert_eq!(changes.load(Ordering::SeqCst), 1, "the replay is shown once");
         // Live again: what we send reaches claude (echoed back as its own output).
         assert!(c.lock().unwrap().write(&json!({ "type": "result", "is_error": false })));
-        let t = Instant::now();
-        while c.lock().unwrap().busy { assert!(t.elapsed() < Duration::from_secs(10), "live line never came"); std::thread::sleep(Duration::from_millis(20)); }
+        wait_for("the live line", || !c.lock().unwrap().busy);
         assert!(c.lock().unwrap().pending.is_empty());
         c.lock().unwrap().kill();
-        let t = Instant::now();
-        while c.lock().unwrap().alive { assert!(t.elapsed() < Duration::from_secs(10), "kill didn't end it"); std::thread::sleep(Duration::from_millis(20)); }
+        wait_for("the kill", || !c.lock().unwrap().alive);
         assert_eq!(host.join().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1776,6 +1771,7 @@ mod tests {
         let mut o = opts(false);
         o.session_id = "s-idle".into();
         let c = Chats::default().reattach(&dir, &found, found.chat.clone().unwrap(), o, Arc::new(|| {}));
+        replayed(&c);
         let procs = chathost::ask_procs(&found.info, TEST_WAIT);
         assert!(procs.is_some());
         let input = |p| c.lock().unwrap().idle_in(nothing_around(), p);
@@ -1806,6 +1802,8 @@ mod tests {
     }
     use crate::backend::TEST_WAIT;
     fn wait_for(what: &str, ok: impl Fn() -> bool) { let t = Instant::now(); while !ok() { assert!(t.elapsed() < TEST_WAIT, "waited too long for {what}"); std::thread::sleep(Duration::from_millis(20)); } }
+    /// `reattach` itself waits 5 s at most for the replay.
+    fn replayed(c: &ChatRef) { wait_for("the replay", || c.lock().unwrap().replayed); }
     fn init_line(sid: &str) -> Value { json!({ "type": "system", "subtype": "init", "session_id": sid, "cwd": "C:\\p" }) }
     fn turn_start() -> Value { json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_start", "message": {} } }) }
     fn turn_end() -> Value { json!({ "type": "result", "is_error": false }) }
@@ -1914,6 +1912,7 @@ mod tests {
             let (mut o, (hook, back)) = (opts(false), taker(take));
             o.on_unsent = hook;
             let c = Chats::default().reattach(&dir, &found_host(&dir), HostChat { session_id: "sid".into(), ..Default::default() }, o, Arc::new(|| {}));
+            replayed(&c);
             c.lock().unwrap().send(json!("waiting")).unwrap();
             stop_fake(&c, host);
             let want = Unsent { session_id: "sid".into(), queue: vec![json!("waiting")], sending: vec![] };
@@ -1958,6 +1957,7 @@ mod tests {
         put(&dir, "h1.queue", old);
         let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(queue_path(&dir, "h1")).unwrap();
         let c = Chats::default().reattach(&dir, &f, HostChat { session_id: "sid".into(), ..Default::default() }, opts(false), Arc::new(|| {}));
+        replayed(&c);
         c.lock().unwrap().send(json!("new 1")).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         drop(lock);
