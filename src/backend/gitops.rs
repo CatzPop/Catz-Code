@@ -120,10 +120,8 @@ impl Backend {
     /// folders and runs git, so a thread does that, one for each folder (a slow disk holds up its own checks only), and wakes the state thread when it changes something.
     pub(super) fn git_far(&self, dirs: &HashSet<String>) -> HashMap<String, Option<git::Far>> {
         let mut g = FAR.lock().unwrap();
-        // (An answer nobody kept up to date, on the worktree of a step that was through, says nothing when that step is checked again.)
-        g.1.retain(|p, a| dirs.contains(p) || a.at.elapsed() < FAR_EVERY);
+        let known = far_known(&mut g.1, dirs);
         let due: Vec<String> = dirs.iter().filter(|p| !g.0.contains(*p) && g.1.get(*p).is_none_or(|a| a.at.elapsed() >= FAR_EVERY)).cloned().collect();
-        let known = dirs.iter().filter_map(|p| Some((p.clone(), g.1.get(p)?.said.clone()?))).collect();
         struct Over(String); impl Drop for Over { fn drop(&mut self) { FAR.lock().unwrap_or_else(|e| e.into_inner()).0.remove(&self.0); } }
         for p in due {
             g.0.insert(p.clone());
@@ -427,6 +425,13 @@ fn locks_left(p: &std::path::Path, since: std::time::SystemTime) -> Option<Strin
 }
 fn push_at(project: &str) -> StopAt { PUSHES.lock().unwrap().get(project).map_or(StopAt::Before, |s| s.at()) }
 
+/// The answers there are for these folders, and only what is still of use stays in `looks`.
+fn far_known(looks: &mut HashMap<String, FarLook>, dirs: &HashSet<String>) -> HashMap<String, Option<git::Far>> {
+    // (An answer nobody kept up to date, on the worktree of a step that was through, says nothing when that step is checked again. Where git gave none, the time since the
+    // first look stays for a while: the user asks again for the check of a step on "to do", whose worktree nobody else looks at, and that has to come to `FAR_GIVE_UP`.)
+    looks.retain(|p, a| dirs.contains(p) || a.at.elapsed() < if a.said.is_none() { 10 * FAR_GIVE_UP } else { FAR_EVERY });
+    dirs.iter().filter_map(|p| Some((p.clone(), looks.get(p)?.said.clone()?))).collect()
+}
 /// The next look at `project` and the worktrees in it comes at once. What was found stands until then: another step's check still waits for its own yes, and its notice stays where it is.
 fn far_again(project: &str) {
     let Some(old) = Instant::now().checked_sub(FAR_EVERY) else { return };
@@ -561,6 +566,18 @@ mod tests {
         fs::create_dir(dir.join("got")).unwrap(); fs::write(dir.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap();
         for f in [git_far_now(&d), no_answer()] { assert!(f.flatten().is_some_and(|f| f.file.ends_with("got\\.git"))); }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The board takes a folder without an answer for one nobody has looked at, and the time since its first look outlasts the user's next click.
+    #[test]
+    fn a_folder_without_an_answer_isnt_known_and_keeps_its_first_look() {
+        let at = |secs: u64| Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        let look = |said: Option<Option<git::Far>>, secs: u64| FarLook { said, at: at(secs), first: at(secs) };
+        let mut m: HashMap<String, FarLook> = [("none", look(None, 8)), ("clear", look(Some(None), 8)), ("held", look(Some(Some(git::Far::say("x"))), 8)), ("todo", look(None, 40)), ("old", look(Some(None), 8)), ("long ago", look(None, 400))].map(|(p, l)| (p.to_string(), l)).into();
+        let known = far_known(&mut m, &["none", "clear", "held", "new"].map(String::from).into());
+        assert_eq!(known, HashMap::from([("clear".to_string(), None), ("held".to_string(), Some(git::Far::say("x")))]));
+        let mut left: Vec<&str> = m.keys().map(|k| k.as_str()).collect(); left.sort();
+        assert_eq!(left, ["clear", "held", "none", "todo"]);
     }
 
     /// The Git pane's Stop, while the push hangs in its hook: the pane is free again, and nothing went out. The same for a push after a commit,

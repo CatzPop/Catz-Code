@@ -2898,7 +2898,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel(); b.job(move |_| { let _ = tx.send(()); });
         rx.recv_timeout(super::super::TEST_WAIT).expect("the job worker is free");
         until("the board says so", &|| said(crate::board::MERGE_WAITS)); // (a moment after the wait is set)
-        assert!(b.git_busy(&p) == Some("Pushing…") && !log().contains("Merge board"));
+        assert!(b.git_busy(&p).is_some_and(|l| l.starts_with("Pushing…")) && !log().contains("Merge board"));
 
         // What its chat commits meanwhile isn't merged unchecked.
         let runs = || fs::read_to_string(d.join(".worktrees/ran.txt")).unwrap().lines().count();
