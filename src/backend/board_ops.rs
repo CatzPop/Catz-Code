@@ -276,15 +276,15 @@ pub(super) fn cap_due(b: &crate::board::Board, id: u32, context: u64, window: Op
 /// The first note, at 75% of the cap: a chat can't see its own size, and one that hears of it only at the cap mostly skips its code review.
 /// Many chats read this much before their first edit: one with nothing to review just goes on.
 pub(super) fn early_note(b: &crate::board::Board, id: u32, context: u64, cap: u64) -> String {
-    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context; past {}k it will be told to hand the rest to a new step. Stop adding now: finish the edit under way, commit what passes the checks, and run the code review this step calls for on it now, while there is room to fix what it finds. Then go on with what is left. If nothing is changed yet, or all of it is reviewed already, just carry on and keep the rest small.",
-        step_name(b, id), context.div_ceil(1000), (cap + 500) / 1000)
+    format!("{}this chat (board step {}) is at {}k tokens of context; past {}k it will be told to hand the rest to a new step. Stop adding now: finish the edit under way, commit what passes the checks, and run the code review this step calls for on it now, while there is room to fix what it finds. Then go on with what is left. If nothing is changed yet, or all of it is reviewed already, just carry on and keep the rest small.",
+        crate::transcript::DASH_NOTE, step_name(b, id), context.div_ceil(1000), (cap + 500) / 1000)
 }
 
 /// The note a step chat past its board's cap gets in its running turn: wrap up, and hand what is left to a new step by `board::UNFINISHED`.
 /// The turn reads it at its next tool boundary, which may be after the work is all done: then it adds no step.
 pub(super) fn cap_note(b: &crate::board::Board, id: u32, context: u64, cap: u64) -> String {
-    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context, past the {}k allowed for this step's chat, and every further call re-reads all of it. Wrap up now: finish the edit under way, make sure it builds, commit what works, then hand what is left to a new step as the next paragraph says, and stop. A code review this step's effort calls for that hasn't run is work left: name it in the new step with the commit hashes. A real problem you found and aren't fixing gets its own step, as your rules say; this note doesn't change that. List every symptom that is still open, side notes too. If nothing is left, the review included, finish as the step's text says and add no new step. {}",
-        step_name(b, id), context.div_ceil(1000), (cap + 500) / 1000, crate::board::UNFINISHED)
+    format!("{}this chat (board step {}) is at {}k tokens of context, past the {}k allowed for this step's chat, and every further call re-reads all of it. Wrap up now: finish the edit under way, make sure it builds, commit what works, then hand what is left to a new step as the next paragraph says, and stop. A code review this step's effort calls for that hasn't run is work left: name it in the new step with the commit hashes. A real problem you found and aren't fixing gets its own step, as your rules say; this note doesn't change that. List every symptom that is still open, side notes too. If nothing is left, the review included, finish as the step's text says and add no new step. {}",
+        crate::transcript::DASH_NOTE, step_name(b, id), context.div_ceil(1000), (cap + 500) / 1000, crate::board::UNFINISHED)
 }
 
 /// Step chats that got a note about the cap in this run (with `CapNote::key`), until their chat-meta write lands (a state pass may come first).

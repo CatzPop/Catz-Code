@@ -1419,13 +1419,14 @@ impl Backend {
         ids.iter().map(|id| self.build_feed_of(id)).collect::<Vec<_>>().join("\n")
     }
 
-    /// Put a chat's mid-turn messages and their quick side replies into its feed, by time: the message as your line (Claude Code logs it
-    /// as a queued command, not a user message; the transcript's own line if it shows it anyway), the reply as Claude's line right
-    /// under it (tools that ran meanwhile come after it). The lines put in get `done: true` (the transcript's User and Claude lines never
-    /// have it): that marks them as asides, so the working line still counts the turn from its first message. The transcript's own line of
-    /// such a message doesn't: it is there because the turn ended first, and the message started the next one.
+    /// Put a chat's mid-turn messages and their quick side replies into its feed, by time: the message as your line, the reply as Claude's line
+    /// right under it (tools that ran meanwhile come after it). The lines put in get `done: true`: that marks them as asides, so the working line
+    /// still counts the turn from its first message. The transcript has the message too once the turn took it in (`transcript::mid_turn`, `done` as
+    /// well), at that later place: that line goes, so the message stays where it was sent. A line of the transcript without `done` stays: the turn
+    /// ended first, and the message started the next one.
     pub(crate) fn with_asides(feed: &mut Vec<FeedItem>, asides: &[crate::chat::Aside]) {
         for a in asides {
+            if line_of(feed, &a.uuid).is_some_and(|i| feed[i].done) { feed.retain(|f| f.kind != FeedKind::User || f.tool_id.as_deref() != Some(&a.uuid)); }
             let at = match line_of(feed, &a.uuid) {
                 Some(i) => i,
                 None => {
@@ -1584,6 +1585,20 @@ mod shell_tests {
 #[cfg(test)]
 mod lock_tests {
     use super::*;
+
+    /// Once the log has a mid-turn message too, it is still one line, where it was sent, with its reply under it.
+    #[test]
+    fn a_mid_turn_message_in_the_log_is_shown_once() {
+        use crate::chat::{Aside, AsideState};
+        let it = |kind, text: &str, ts, id: Option<&str>, done| FeedItem { kind, text: text.into(), ts, tool_id: id.map(Into::into), done };
+        let asides = [Aside { id: 1, uuid: "q1".into(), text: "how is it going".into(), ts: 3.0, state: AsideState::Done, reply: Some(("Well.".into(), 4.0)) }];
+        let log = [it(FeedKind::User, "fix it", 1.0, Some("u1"), false), it(FeedKind::Tool, "Bash: ls", 2.0, Some("t1"), true), it(FeedKind::Tool, "Bash: make", 3.5, Some("t2"), true),
+            it(FeedKind::User, "a linked chat's note\n\nhow is it going", 9.0, Some("q1"), true), it(FeedKind::Tool, "Edit: a.rs", 10.0, Some("t3"), true)];
+        let show = |n: usize, extra: &[FeedItem], asides: &[Aside]| { let mut f = log[..n].to_vec(); f.extend_from_slice(extra); Backend::with_asides(&mut f, asides); f.into_iter().map(|f| f.text).collect::<Vec<_>>() };
+        assert_eq!(show(3, &[], &asides), ["fix it", "Bash: ls", "how is it going", "Well.", "Bash: make"], "not logged yet");
+        assert_eq!(show(5, &[], &asides), ["fix it", "Bash: ls", "how is it going", "Well.", "Bash: make", "Edit: a.rs"], "logged");
+        assert_eq!(show(5, &[], &[]).iter().filter(|t| t.ends_with("how is it going")).count(), 1, "after a restart the log's own");
+    }
 
     /// A `clear()` while a feed is being built (the lock is free then) makes the next look build again, though nothing else changed.
     #[test]

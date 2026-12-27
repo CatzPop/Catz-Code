@@ -809,7 +809,7 @@ pub(super) struct TurnFilesOf { chat: String, version: u64, edits: Arc<Vec<crate
 enum FilesAct { Review, Commit(String, Vec<String>), Push(String) }
 
 /// The turns of a feed that changed files, in order. `edits` = the chat's `Snapshot.code`, oldest first; only finished ones count.
-/// The feed may have lost its older steps: when the chat has had a single prompt every edit is that turn's; otherwise the first turn says `more`.
+/// The feed may have lost its older steps: when the chat has had a single turn every edit is that turn's; otherwise the first turn says `more`.
 pub(super) fn turn_files(feed: &[FeedItem], stats: &crate::transcript::Stats, edits: &[crate::code::Edit]) -> Vec<TurnFiles> {
     use crate::transcript::{tool_cat, ToolCat};
     // (tool id -> turn, each turn's last feed index); steps before the first prompt left in the feed are a turn too.
@@ -822,7 +822,7 @@ pub(super) fn turn_files(feed: &[FeedItem], stats: &crate::transcript::Stats, ed
         if let Some(id) = m.tool_id.as_deref() { turn_of.insert(id, t); }
     }
     if ends.is_empty() { return vec![]; }
-    let only = stats.prompts == 1 && ends.len() == 1;
+    let only = stats.prompts.saturating_sub(stats.mid_turn) == 1 && ends.len() == 1;
     let shown = feed.iter().filter(|m| m.kind == FeedKind::Tool && tool_cat(&m.text) == ToolCat::Edit).count();
     // (Of the shell's steps only those that changed files say anything: one of them the feed no longer has.)
     let more = !only && (stats.edits > shown || edits.iter().any(|e| crate::changes::is_shell(&e.tool) && !turn_of.contains_key(e.tool_id.as_str())));
@@ -957,6 +957,14 @@ mod tests {
         // A full list has dropped edits, also of a chat with one prompt.
         let full: Vec<_> = (0..crate::code::KEEP_EDITS).map(|i| edit(&format!("e{i}"), "a.rs", 1, 0)).collect();
         assert_eq!(n(&turn_files(&[user(), say()], &stats(1, 900), &full)), [(1, format!("e{}", full.len() - 1), 1, true)]);
+    }
+    /// A message sent mid-turn counts as a prompt but starts no turn: the only turn's edits are still all its own.
+    #[test]
+    fn turn_files_of_one_turn_with_a_message_in_it() {
+        let feed = [user(), item(FeedKind::User, "also this", "", true), edit_step("c")];
+        let st = crate::transcript::Stats { mid_turn: 1, ..stats(2, 3) };
+        let t = turn_files(&feed, &st, &[edit("a", "a.rs", 1, 0), edit("c", "c.rs", 1, 0)]);
+        assert_eq!(t.iter().map(|t| (t.files.len(), t.more)).collect::<Vec<_>>(), [(2, false)]);
     }
     #[test]
     fn turn_files_says_more_when_shell_steps_are_gone() {

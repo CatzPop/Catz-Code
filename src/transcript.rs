@@ -17,6 +17,7 @@ pub struct FeedItem {
     /// A tool line: the call's id. Your line: the message's id in the log (`uuid`; the one `Chat::write_message` gave it), or several with a
     /// space between (`merged_sends`).
     pub tool_id: Option<String>,
+    /// A tool line: it has its result. Your line: sent while Claude was working, so it starts no turn. Claude's: a quick side reply (`Backend::with_asides`).
     pub done: bool,
 }
 
@@ -87,6 +88,8 @@ pub fn split_state(t: &str) -> (&str, Option<&str>) {
 pub struct Stats {
     pub commands: usize, pub reads: usize, pub edits: usize, pub searches: usize, pub web: usize, pub agents: usize, pub other: usize,
     pub files_read: usize, pub files_changed: usize, pub prompts: usize, pub replies: usize, pub first_ts: f64, pub partial: bool,
+    /// Of the prompts, those sent into a running turn: they started none.
+    pub mid_turn: usize,
 }
 
 /// Tool family from a described tool ("Bash: ls" -> "Bash"), shared by the stats and the UI timeline.
@@ -228,6 +231,7 @@ impl StatsAcc {
         let ts = vstr(e, "timestamp").and_then(parse_iso).unwrap_or(0.0);
         let m = &e["message"];
         self.shells.ended(e); // (its files counted when it went to the background; only so it isn't kept)
+        if mid_turn(e).is_some() { self.add(FeedKind::User, "", ts, None); self.st.mid_turn += 1; }
         match vstr(e, "type") {
             Some("user") => {
                 if let Some(c) = m["content"].as_str() { if !is_noise(c) { self.add(FeedKind::User, "", ts, None); } }
@@ -357,9 +361,24 @@ pub struct Transcripts {
     stat_at: HashMap<PathBuf, (std::time::Instant, u64, f64)>,
 }
 
+/// What a note the board puts into a running turn starts with (`backend/board_ops.rs` `early_note`, `cap_note`): nobody typed it.
+pub const DASH_NOTE: &str = "Note from the dashboard: ";
+
 fn is_noise(t: &str) -> bool {
     let t = t.trim_start();
     ["<command", "<local-command", "<system-reminder", "<task-notification", "<cross-session", "[Image: source:"].iter().any(|p| t.starts_with(p))
+}
+
+/// A message you sent into a running turn: Claude Code logs it as a queued command where the turn took it in, never as a `user` line too. Its content
+/// (a text, or blocks) and the id it went out with. None = another line, or a queued command that isn't yours: a task's notice, another chat's
+/// message (`isMeta`), the board's note.
+fn mid_turn(e: &Value) -> Option<(&Value, Option<&str>)> {
+    let a = &e["attachment"];
+    if vstr(e, "type") != Some("attachment") || vstr(a, "type") != Some("queued_command") || vstr(a, "commandMode") != Some("prompt") || [e, a].iter().any(|x| x["isMeta"].as_bool() == Some(true)) { return None; }
+    let c = &a["prompt"];
+    let words = |t: &str| !t.trim().is_empty() && !is_noise(t) && !t.starts_with(DASH_NOTE);
+    let yours = c.as_str().is_some_and(words) || c.as_array().into_iter().flatten().any(|b| match vstr(b, "type") { Some("text") => vstr(b, "text").is_some_and(words), t => t == Some("image") });
+    yours.then(|| (c, vstr(a, "source_uuid")))
 }
 
 impl Transcripts {
@@ -534,13 +553,14 @@ impl Transcripts {
             Piece::Unreadable => return (None, false),
         };
         for l in text.split('\n') {
-            if !l.contains("\"type\":\"user\"") && !l.contains("-title\"") { continue; }
+            if !l.contains("\"type\":\"user\"") && !l.contains("-title\"") && !l.contains("\"queued_command\"") { continue; }
             let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
             let ty = vstr(&e, "type").unwrap_or("");
             if ty == "ai-title" { if let Some(t) = vstr(&e, "aiTitle") { r.ai_title = Some(t.into()); } }
             if ty == "custom-title" { if let Some(t) = vstr(&e, "customTitle") { r.custom_title = Some(t.into()); } }
-            if ty != "user" || e["isSidechain"].as_bool() == Some(true) || e["isMeta"].as_bool() == Some(true) { continue; }
-            let c = &e["message"]["content"];
+            let mid = mid_turn(&e);
+            if (ty != "user" && mid.is_none()) || e["isSidechain"].as_bool() == Some(true) || e["isMeta"].as_bool() == Some(true) { continue; }
+            let c = mid.map_or(&e["message"]["content"], |m| m.0);
             let texts: Vec<&str> = if let Some(s) = c.as_str() { vec![s] } else if let Some(a) = c.as_array() {
                 a.iter().filter(|b| vstr(b, "type") == Some("text")).filter_map(|b| vstr(b, "text")).collect()
             } else { vec![] };
@@ -740,6 +760,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     let mut results: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut ask_tools: HashSet<String> = HashSet::new();
+    let mut mids: HashSet<usize> = HashSet::new(); // your lines sent mid-turn, by their place in `feed`
     let mut s = Summary { file: file.to_path_buf(), mtime, ..Default::default() };
     let mut last_ts = None;
     let mut last_text: Option<&str> = None;
@@ -754,16 +775,19 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
         if ty == "custom-title" { if let Some(t) = vstr(e, "customTitle") { s.custom_title = Some(t.into()); } }
         if ty == "ai-title" { if let Some(t) = vstr(e, "aiTitle") { s.ai_title = Some(t.into()); } }
         let m = &e["message"];
-        if m.is_null() { continue; }
+        let mid = mid_turn(e);
+        if m.is_null() && mid.is_none() { continue; }
         // isMeta = text Claude Code injected (skill bodies, hook context), not something you typed.
-        if ty == "user" && e["isMeta"].as_bool() != Some(true) {
+        if mid.is_some() || (ty == "user" && e["isMeta"].as_bool() != Some(true)) {
+            let (content, uuid) = mid.unwrap_or_else(|| (&m["content"], vstr(e, "uuid")));
+            let from = feed.len();
             // A compaction's summary is no prompt: the turn is as far as it was before it.
             let prompt = e["isCompactSummary"].as_bool() != Some(true);
-            if let Some(c) = m["content"].as_str() {
+            if let Some(c) = content.as_str() {
                 if !is_noise(c) {
                     s.last_user_prompt = Some(clip(c, 300));
                     s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
-                    feed.push(FeedItem { kind: FeedKind::User, text: cut(c, if full { 6000 } else { 600 }), ts, tool_id: vstr(e, "uuid").map(Into::into), done: false });
+                    feed.push(FeedItem { kind: FeedKind::User, text: cut(c, if full { 6000 } else { 600 }), ts, tool_id: uuid.map(Into::into), done: false });
                 }
             } else if let Some(rows) = merged_sends(e) {
                 for (ids, imgs, words) in rows {
@@ -772,7 +796,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                     s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
                     feed.push(FeedItem { kind: FeedKind::User, text: cut(&text, if full { 6000 } else { 600 }), ts, tool_id: Some(ids), done: false });
                 }
-            } else if let Some(arr) = m["content"].as_array() {
+            } else if let Some(arr) = content.as_array() {
                 // Images you attached are top-level blocks (a tool's screenshots sit inside its tool_result).
                 let imgs = arr.iter().filter(|c| vstr(c, "type") == Some("image")).count();
                 let mut tag = (imgs > 0).then(|| if imgs == 1 { "[image attached]".to_string() } else { format!("[{imgs} images attached]") });
@@ -788,7 +812,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                                 let text = match tag.take() { Some(g) => format!("{g}
 
 {body}"), None => body };
-                                feed.push(FeedItem { kind: FeedKind::User, text, ts, tool_id: vstr(e, "uuid").map(Into::into), done: false });
+                                feed.push(FeedItem { kind: FeedKind::User, text, ts, tool_id: uuid.map(Into::into), done: false });
                             }
                         }
                         _ => {}
@@ -797,9 +821,10 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 if let Some(g) = tag {
                     s.last_user_prompt = Some(g.clone());
                     s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
-                    feed.push(FeedItem { kind: FeedKind::User, text: g, ts, tool_id: vstr(e, "uuid").map(Into::into), done: false });
+                    feed.push(FeedItem { kind: FeedKind::User, text: g, ts, tool_id: uuid.map(Into::into), done: false });
                 }
             }
+            if mid.is_some() { mids.extend(from..feed.len()); }
         } else if ty == "assistant" {
             if let Some(md) = vstr(m, "model") { if md != "<synthetic>" { s.model = Some(md.into()); } }
             if e["isApiErrorMessage"].as_bool() == Some(true) {
@@ -840,7 +865,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
             }
         }
     }
-    for f in feed.iter_mut() { if let Some(id) = &f.tool_id { f.done = results.contains(id); } }
+    for (i, f) in feed.iter_mut().enumerate() { if let Some(id) = &f.tool_id { f.done = results.contains(id); } f.done |= mids.contains(&i); }
     let pending = tool_uses.iter().rev().find(|(id, _)| !results.contains(id));
     s.pending_tool = pending.map(|p| p.1.clone());
     s.last_activity = if let Some(p) = &s.pending_tool { Some(format!("Running {p}")) } else {
@@ -1141,6 +1166,52 @@ mod tests {
         let p = Transcripts::default().prompts(&f);
         assert_eq!((p.count, p.first), (2, vec!["go on".to_string(), "look".to_string()]));
         let _ = fs::remove_file(&f);
+    }
+
+    /// A message sent into a running turn is logged as a queued command: it is your line (marked as one that starts no turn) and counts as a prompt.
+    /// Task notices, other chats' messages and the board's own notes come the same way and are nobody's words.
+    #[test]
+    fn a_message_sent_mid_turn_is_your_line() {
+        let f = std::env::temp_dir().join(format!("catz-mid-turn-{}.jsonl", crate::util::new_uuid()));
+        let note = serde_json::json!({ "type": "text", "text": "<system-reminder>\nThe user changed a.rs\n</system-reminder>" });
+        let say = |t: &str| serde_json::json!({ "type": "text", "text": t });
+        let queued = |id: &str, mode: &str, prompt: Value| serde_json::json!({ "type": "attachment", "isSidechain": false, "uuid": format!("line-{id}"), "timestamp": "2026-01-01T10:00:05.000Z",
+            "attachment": { "type": "queued_command", "prompt": prompt, "source_uuid": id, "commandMode": mode, "timestamp": "2026-01-01T10:00:05.000Z" } });
+        let user = |id: &str, c: Value| serde_json::json!({ "type": "user", "uuid": id, "timestamp": "2026-01-01T10:00:00.000Z", "message": { "role": "user", "content": c } });
+        let call = |id: &str| serde_json::json!({ "type": "assistant", "timestamp": "2026-01-01T10:00:01.000Z", "message": { "id": format!("m{id}"), "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": { "command": "ls" } }] } });
+        let result = |id: &str| user("r", serde_json::json!([{ "type": "tool_result", "tool_use_id": id, "content": "ok" }]));
+        let mut peer = queued("p", "prompt", "Another chat says hi".into()); peer["attachment"]["isMeta"] = true.into();
+        let mut side = queued("s", "prompt", "in a subagent".into()); side["isSidechain"] = true.into();
+        let lines = [user("u1", "fix it".into()), call("t1"), result("t1"),
+            queued("q1", "prompt", "how is it going".into()),
+            queued("n1", "task-notification", "<task-notification>\n<task-id>b1</task-id>\n</task-notification>".into()),
+            queued("n2", "prompt", "<task-notification>\n<task-id>b1</task-id>\n</task-notification>".into()),
+            queued("n3", "prompt", format!("{DASH_NOTE}this chat is at 152k tokens").into()), peer, side,
+            call("t2"), result("t2"),
+            queued("q2", "prompt", serde_json::json!([note, say("and the docs")])),
+            queued("q3", "prompt", serde_json::json!([note, { "type": "image" }, say("look")])),
+            queued("q4", "prompt", serde_json::json!([{ "type": "image" }])),
+            queued("q5", "prompt", serde_json::json!([note]))];
+        let write = |n: usize| fs::write(&f, lines[..n].iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        write(lines.len());
+        let s = summarize_file(&f, 400, 6000, 1.0);
+        let got: Vec<_> = s.feed.iter().filter(|i| i.kind == FeedKind::User).map(|i| (i.text.as_str(), i.tool_id.as_deref().unwrap(), i.done)).collect();
+        assert_eq!(got, [("fix it", "u1", false), ("how is it going", "q1", true), ("and the docs", "q2", true), ("[image attached]\n\nlook", "q3", true), ("[image attached]", "q4", true)]);
+        assert_eq!(s.feed.iter().position(|i| i.text == "how is it going"), Some(2), "after the step it came in behind");
+        assert!(s.cut_off && s.last_user_prompt.as_deref() == Some("[image attached]"));
+        let mut t = Transcripts::default();
+        let p = t.prompts(&f);
+        assert_eq!((p.count, p.last), (4, ["fix it", "how is it going", "and the docs", "look"].map(String::from).to_vec()), "(a picture alone has no words to tell)");
+        t.paths.insert("s".into(), f.clone());
+        let st = t.stats("s");
+        assert_eq!((st.prompts, st.mid_turn), (5, 4));
+        // The turn went on after it and ended.
+        write(4);
+        let end = serde_json::json!({ "type": "assistant", "message": { "id": "e", "stop_reason": "end_turn", "content": [say("Both done.")] } });
+        fs::OpenOptions::new().append(true).open(&f).and_then(|mut o| std::io::Write::write_all(&mut o, format!("{end}\n").as_bytes())).unwrap();
+        let s = summarize_file(&f, 8, 900, 1.0);
+        let _ = fs::remove_file(&f);
+        assert!(!s.cut_off && s.last_user_prompt.as_deref() == Some("how is it going") && s.reply_end.as_deref() == Some("Both done."));
     }
 
     #[test]

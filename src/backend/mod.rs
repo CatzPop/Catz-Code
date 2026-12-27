@@ -1425,7 +1425,7 @@ mod tests {
         // Its message carries the pictures sent, before the question: one line.
         let png = crate::attach::from_bytes(&crate::attach::test_png([9, 9, 9]), "a.png").unwrap();
         let block = crate::attach::content("", std::slice::from_ref(&png))[0].clone();
-        let input = aside_input(&crate::chat::AsideAsk { ids: vec![1], texts: vec!["[image attached]\n\nlook at this".into()], images: vec![block.clone()] });
+        let input = aside_input(&crate::chat::AsideAsk { ids: vec![1], texts: vec!["[image attached]\n\nlook at this".into()], blocks: vec![block.clone()] });
         assert!(input.ends_with('\n') && input.lines().count() == 1);
         let v: serde_json::Value = serde_json::from_str(&input).unwrap();
         assert_eq!((v["type"].as_str(), &v["message"]["content"][0]), (Some("user"), &block));

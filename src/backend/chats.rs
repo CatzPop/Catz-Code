@@ -210,12 +210,13 @@ const ASIDE_PROMPT: &str = "Right now another copy of you is still working on th
 /// The fork's copy of the conversation ends in a synthetic "interrupted" tool result, and a system prompt alone doesn't stop a small
 /// model from repeating it (live run 2026-12-18), so the message says it too.
 pub(super) fn aside_question(texts: &[String]) -> String {
-    format!("[Sent while you are still working. The \"interrupted\" tool result above is only an artifact of this side view: that tool call is still running and its result is not in yet, and you are not going to run anything now. Don't mention interruption; just answer briefly.]\n\n{}", texts.join("\n\n"))
+    format!("[Sent while you are still working. The \"interrupted\" tool result above is only an artifact of this side view: that tool call is still running and its result is not in yet, and you are not going to run anything now. Don't mention interruption; just answer briefly. The working copy may have newer messages, results and file changes than you see here: never say that something was not sent, did not change or did not happen, say that you will look at it.]\n\n{}", texts.join("\n\n"))
 }
 
-/// The side call's stdin: one user message with the pictures sent (the same blocks the working copy got), then the question.
+/// The side call's stdin: one user message with the pictures sent and the note on the user's own changes (the same blocks the working copy got), then
+/// the question.
 pub(super) fn aside_input(ask: &crate::chat::AsideAsk) -> String {
-    let mut blocks = ask.images.clone();
+    let mut blocks = ask.blocks.clone();
     blocks.push(json!({ "type": "text", "text": aside_question(&ask.texts) }));
     format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": blocks } }))
 }
@@ -1658,7 +1659,7 @@ mod aside_live {
         std::thread::sleep(Duration::from_secs(3));
         let ask = |text: &str, images: Vec<Value>| {
             let t = Instant::now();
-            let got = ask_aside(&sid, &cwd, Some("haiku"), None, aside_input(&crate::chat::AsideAsk { ids: vec![1], texts: vec![text.into()], images }));
+            let got = ask_aside(&sid, &cwd, Some("haiku"), None, aside_input(&crate::chat::AsideAsk { ids: vec![1], texts: vec![text.into()], blocks: images }));
             (got, t.elapsed().as_secs_f64())
         };
         // Both at once, so both fit in the 40 s.
