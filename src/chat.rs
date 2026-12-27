@@ -509,8 +509,9 @@ pub struct Chat {
     /// Messages sent into a running turn, with their quick side replies (newest last).
     pub asides: Vec<Aside>,
     aside_seq: u64,
-    /// The blocks (`AsideAsk::blocks`) of asides not asked yet, by aside id (not in `Aside`, which every feed build clones).
-    aside_blocks: Vec<(u64, Value)>,
+    /// The blocks (`AsideAsk::blocks`) of the next side call (not in `Aside`, which every feed build clones): the pictures of asides not asked yet, and
+    /// every note of this turn's, as its session has a message only once the turn took it in.
+    aside_blocks: Vec<Value>,
     /// This chat's messages with pictures, for the feed (`Backend::pics_of`).
     pub pics: crate::attach::SentPics,
 }
@@ -788,7 +789,7 @@ impl Chat {
         let Some(uuid) = self.write_message(content) else { return Err("Claude for this chat has stopped. Send again to restart it.".into()) };
         self.aside_seq += 1;
         let text = crate::attach::feed_text(text, blocks.iter().filter(|b| is_image(b)).count());
-        self.aside_blocks.extend(blocks.into_iter().map(|b| (self.aside_seq, b)));
+        self.aside_blocks.extend(blocks);
         self.asides.push(Aside { id: self.aside_seq, uuid, text, ts: now_ms(), state: AsideState::Waiting, reply: None });
         if self.asides.len() > ASIDES_KEPT { let cut = self.asides.len() - ASIDES_KEPT; self.asides.drain(..cut); }
         Ok(true)
@@ -810,7 +811,8 @@ impl Chat {
         if !self.busy || !self.alive || self.asides.iter().any(|a| a.state == AsideState::Asking) { return None; }
         let mut ask = AsideAsk { ids: vec![], texts: vec![], blocks: vec![] };
         for a in self.asides.iter_mut().filter(|a| a.state == AsideState::Waiting) { a.state = AsideState::Asking; ask.ids.push(a.id); ask.texts.push(a.text.clone()); }
-        ask.blocks = std::mem::take(&mut self.aside_blocks).into_iter().filter(|b| ask.ids.contains(&b.0)).map(|b| b.1).collect();
+        ask.blocks = self.aside_blocks.clone();
+        self.aside_blocks.retain(|b| !is_image(b));
         (!ask.ids.is_empty()).then_some(ask)
     }
 
@@ -2231,11 +2233,15 @@ mod tests {
         c.aside_answered(&b.ids, None);
         c.inject(json!([note, { "type": "image" }, { "type": "text", "text": "see my change?" }]), "see my change?").unwrap();
         let b = c.take_aside().unwrap();
-        assert_eq!((b.texts, b.blocks), (vec!["[image attached]\n\nsee my change?".to_string()], vec![note, json!({ "type": "image" })]));
-        let b = AsideAsk { ids: b.ids, texts: vec![], blocks: vec![] };
+        assert_eq!((b.texts, b.blocks), (vec!["[image attached]\n\nsee my change?".to_string()], vec![note.clone(), json!({ "type": "image" })]));
+        // (and with the next ones of this turn, which may not have taken that message in yet; its picture doesn't)
+        c.aside_answered(&b.ids, None);
+        c.inject(json!("what did I change?"), "what did I change?").unwrap();
+        let b = c.take_aside().unwrap();
+        assert_eq!((&b.texts[..], &b.blocks[..]), (&["what did I change?".to_string()][..], &[note][..]));
         // the turn ends before it answers: dropped, and a late answer is ignored
         c.on_message(&json!({ "type": "result", "is_error": false }), false);
-        assert!(!c.busy && c.asides.iter().all(|x| x.state == AsideState::Done));
+        assert!(!c.busy && c.aside_blocks.is_empty() && c.asides.iter().all(|x| x.state == AsideState::Done));
         c.aside_answered(&b.ids, Some("late".into()));
         assert!(c.asides[1..].iter().all(|x| x.reply.is_none()), "an answer after the turn ended is not shown");
         assert_eq!(c.take_aside(), None, "no side call once the turn is over");

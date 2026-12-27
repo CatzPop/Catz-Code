@@ -24,6 +24,7 @@ pub struct FeedItem {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     pub file: PathBuf,
+    /// The last one that started a turn: not a message sent into it.
     pub last_user_prompt: Option<String>,
     pub last_activity: Option<String>,
     pub pending_tool: Option<String>,
@@ -780,7 +781,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
         // isMeta = text Claude Code injected (skill bodies, hook context), not something you typed.
         if mid.is_some() || (ty == "user" && e["isMeta"].as_bool() != Some(true)) {
             let (content, uuid) = mid.unwrap_or_else(|| (&m["content"], vstr(e, "uuid")));
-            let from = feed.len();
+            let (from, asked) = (feed.len(), s.last_user_prompt.clone());
             // A compaction's summary is no prompt: the turn is as far as it was before it.
             let prompt = e["isCompactSummary"].as_bool() != Some(true);
             if let Some(c) = content.as_str() {
@@ -824,7 +825,8 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                     feed.push(FeedItem { kind: FeedKind::User, text: g, ts, tool_id: uuid.map(Into::into), done: false });
                 }
             }
-            if mid.is_some() { mids.extend(from..feed.len()); }
+            // The turn is still about what it was asked first.
+            if mid.is_some() { mids.extend(from..feed.len()); s.last_user_prompt = asked; }
         } else if ty == "assistant" {
             if let Some(md) = vstr(m, "model") { if md != "<synthetic>" { s.model = Some(md.into()); } }
             if e["isApiErrorMessage"].as_bool() == Some(true) {
@@ -1198,7 +1200,7 @@ mod tests {
         let got: Vec<_> = s.feed.iter().filter(|i| i.kind == FeedKind::User).map(|i| (i.text.as_str(), i.tool_id.as_deref().unwrap(), i.done)).collect();
         assert_eq!(got, [("fix it", "u1", false), ("how is it going", "q1", true), ("and the docs", "q2", true), ("[image attached]\n\nlook", "q3", true), ("[image attached]", "q4", true)]);
         assert_eq!(s.feed.iter().position(|i| i.text == "how is it going"), Some(2), "after the step it came in behind");
-        assert!(s.cut_off && s.last_user_prompt.as_deref() == Some("[image attached]"));
+        assert!(s.cut_off && s.last_user_prompt.as_deref() == Some("fix it"), "what the turn is about");
         let mut t = Transcripts::default();
         let p = t.prompts(&f);
         assert_eq!((p.count, p.last), (4, ["fix it", "how is it going", "and the docs", "look"].map(String::from).to_vec()), "(a picture alone has no words to tell)");
@@ -1211,7 +1213,7 @@ mod tests {
         fs::OpenOptions::new().append(true).open(&f).and_then(|mut o| std::io::Write::write_all(&mut o, format!("{end}\n").as_bytes())).unwrap();
         let s = summarize_file(&f, 8, 900, 1.0);
         let _ = fs::remove_file(&f);
-        assert!(!s.cut_off && s.last_user_prompt.as_deref() == Some("how is it going") && s.reply_end.as_deref() == Some("Both done."));
+        assert!(!s.cut_off && s.last_user_prompt.as_deref() == Some("fix it") && s.reply_end.as_deref() == Some("Both done."));
     }
 
     #[test]
