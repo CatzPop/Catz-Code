@@ -128,9 +128,49 @@ fn widths(cols: &[(f32, f32)], avail: f32) -> Option<Vec<f32>> {
 }
 
 /// A table as text for the clipboard: a tab between cells, a line per row (pastes into a sheet as cells). A drag over several cells
-/// copies them as egui joins labels, without tabs.
+/// copies the same way: `seam`.
 fn as_text(rows: &[Vec<Cell>]) -> String {
     rows.iter().map(|r| r.iter().map(|c| c.spans.iter().map(|(t, _)| t.replace(['\n', '\t'], " ")).collect::<String>()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n")
+}
+
+/// In the text egui gathers for a copy: what stands for a line break and a tab inside a cell, and the middle of a seam between two cells.
+/// (Code points that are never text.) `CopyMarks` takes them out again.
+const CELL_BREAK: char = '\u{FDD0}';
+const CELL_TAB: char = '\u{FDD1}';
+const SEAM: char = '\u{FDD2}';
+
+/// The copied text without marks. A drag over several cells keeps each row on one line, as `as_text`; inside one cell it copies what is there.
+fn unmark(t: &str) -> String {
+    let (br, tab) = if t.contains(SEAM) { (" ", " ") } else { ("\n", "\t") };
+    t.replace(&format!("\t{SEAM}\t"), "\t").replace(&format!("\n{SEAM}\n"), "\n").replace(CELL_BREAK, br).replace(CELL_TAB, tab)
+}
+
+struct CopyMarks;
+impl egui::Plugin for CopyMarks {
+    fn debug_name(&self) -> &'static str { "CopyMarks" }
+    fn output_hook(&mut self, _: &egui::Context, out: &mut egui::FullOutput) {
+        for c in &mut out.platform_output.commands {
+            if let egui::OutputCommand::CopyText(t) | egui::OutputCommand::TextSelectionSettled(t) = c { if t.contains([CELL_BREAK, CELL_TAB, SEAM]) { *t = unmark(t); } }
+        }
+    }
+}
+
+/// A cell's text as egui should copy it: the same number of characters, so the selection still fits.
+fn marked(g: &Arc<egui::Galley>) -> Arc<egui::Galley> {
+    if !g.text().contains(['\n', '\t']) { return g.clone(); }
+    let mut g = egui::Galley::clone(g);
+    Arc::make_mut(&mut g.job).text = g.job.text.replace('\n', &CELL_BREAK.to_string()).replace('\t', &CELL_TAB.to_string());
+    Arc::new(g)
+}
+
+/// What is copied between two cells: an unseen label of `by` (a tab, or a line break after a row), there only in the frame of the copy, so it
+/// never takes part in the drag itself. egui adds a space or line breaks of its own where the next label starts below the last one or
+/// without white space between: `ys` must overlap the cells on both sides.
+fn seam(ui: &mut egui::Ui, id: egui::Id, by: char, x: f32, ys: std::ops::Range<f32>) {
+    let mut g = egui::Galley::clone(&ui.painter().layout_job(LayoutJob::simple(format!("{by}{SEAM}{by}"), egui::FontId::proportional(1.0), Color32::TRANSPARENT, f32::INFINITY)));
+    g.rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(0.0, ys.end - ys.start));
+    let r = ui.interact(egui::Rect::NOTHING, id, Sense::hover());
+    egui::text_selection::LabelSelectionState::label_text_selection(ui, &r, egui::pos2(x, ys.start), Arc::new(g), Color32::TRANSPARENT, Stroke::NONE);
 }
 
 /// One line of a stacked row: the column's header in bold, then the cell, with the links of both.
@@ -196,6 +236,14 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<Cell>], size: f32) {
             return;
         };
         let total = w.iter().sum::<f32>() + CELL_GAP * (n - 1) as f32;
+        let copying = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut)));
+        // (Made in every frame: it uses up an automatic id.)
+        let mut seams = ui.new_child(egui::UiBuilder::new().id_salt("seams"));
+        if copying {
+            ui.ctx().add_plugin(CopyMarks);
+            seams.set_opacity(0.0);
+            seams.style_mut().interaction.multi_widget_text_select = false; // a drag still going on must not end in a seam
+        }
         for (r, row) in rows.iter().enumerate() {
             if r > 0 { line(ui, total, if r == 1 { 0.22 } else { 0.07 }); }
             let gs: Vec<_> = row.iter().enumerate().map(|(c, x)| lay(ui, cell(r, x), w[c])).collect();
@@ -203,14 +251,19 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<Cell>], size: f32) {
             let (rect, back) = ui.allocate_exact_size(Vec2::new(total, h + 10.0), Sense::click());
             menu(&back);
             let mut left = rect.left();
-            for (c, g) in gs.into_iter().enumerate() {
+            for (c, mut g) in gs.into_iter().enumerate() {
+                // As tall as the row: egui ends a drag in every label above the pointer, so in a short cell beside the wrapped one it is in.
+                if g.size().y < h { Arc::make_mut(&mut g).rect.max.y = h; }
                 let at = egui::Rect::from_min_size(egui::pos2(left, rect.top() + 5.0), Vec2::new(w[c], h));
                 left += w[c] + CELL_GAP;
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt((r, c)).max_rect(at).layout(egui::Layout::top_down(egui::Align::Min)));
-                let resp = child.add(egui::Label::new(g.clone()).selectable(true));
+                if copying && c > 0 { seam(&mut seams, child.scope_id().with("tab"), '\t', at.left(), at.top()..at.bottom()); }
+                let resp = child.add(egui::Label::new(if copying { marked(&g) } else { g.clone() }).selectable(true));
                 link_click(&child, &resp, &g, &row[c].links);
                 menu(&resp);
             }
+            // Down to just inside the next row's cells.
+            if copying && r + 1 < rows.len() { seam(&mut seams, back.id.with("row"), '\n', rect.left(), rect.top() + 5.0..rect.bottom() + 6.0); }
         }
     });
 }
@@ -280,6 +333,67 @@ mod tests {
         assert_eq!(x.spans.iter().map(|(t, _)| t.as_str()).collect::<String>(), "Issue: see one");
         assert_eq!(x.links, vec![(0..5, "https://x.y/i".to_string()), (11..14, "https://x.y/1".to_string())]);
         assert!(x.spans[0].1.link && x.spans[0].1.bold);
+    }
+
+    /// What Ctrl+C gives after a drag from the label `from` to the label `to`, in a pane `w` wide.
+    /// `ends`: where in their widths it starts and stops (0 = left, 1 = right).
+    fn dragged(md: &str, w: f32, from: &str, to: &str, ends: (f32, f32)) -> String {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); }
+        ctx.set_fonts(fonts);
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, 600.0))), events, ..Default::default() };
+            let mut fo = ctx.run_ui(input, |ui| show(ui, md, 14.0));
+            fo.textures_delta.clear();
+            fo
+        };
+        frame(vec![]);
+        let fo = frame(vec![]);
+        let label = |t: &str| fo.shapes.iter().find_map(|s| match &s.shape { egui::Shape::Text(x) if x.galley.text() == t => Some(egui::Rect::from_min_size(x.pos, x.galley.size())), _ => None }).unwrap_or_else(|| panic!("no label {t:?}"));
+        let (a, b) = (label(from), label(to));
+        let (a, b) = (egui::pos2(a.left() + 0.5 + (a.width() - 1.0) * ends.0, a.top() + 5.0), egui::pos2(b.left() + 0.5 + (b.width() - 1.0) * ends.1, b.bottom() - 5.0));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(a)]);
+        frame(vec![button(a, true)]);
+        frame(vec![egui::Event::PointerMoved(a + (b - a) / 2.0)]);
+        frame(vec![egui::Event::PointerMoved(b)]);
+        let copy = || frame(vec![egui::Event::Copy]).platform_output.commands.into_iter().find_map(|c| match c { egui::OutputCommand::CopyText(t) => Some(t), _ => None }).unwrap_or_default();
+        let held = copy();
+        frame(vec![button(b, false)]);
+        let got = copy();
+        assert_eq!(held, got, "the same with the button still down");
+        assert_eq!(copy(), got, "and copying keeps the selection");
+        got
+    }
+
+    const COSTS: &str = "Above it.\n\n| What | Change | Cost |\n|---|---|---|\n| Refund | -5 | $20 |\n| Late fee | | (none) |\n| one<br>two | x | y |\n\nBelow it.\n";
+
+    #[test]
+    fn a_drag_over_cells_copies_tabs_and_lines() {
+        let d = |from, to| dragged(COSTS, 600.0, from, to, (0.0, 1.0));
+        assert_eq!(d("Refund", "$20"), "Refund\t-5\t$20");
+        assert_eq!(d("What", "y"), "What\tChange\tCost\nRefund\t-5\t$20\nLate fee\t\t(none)\none two\tx\ty");
+        assert_eq!(d("-5", "Late fee"), "-5\t$20\nLate fee");
+        assert_eq!(dragged(COSTS, 600.0, "(none)", "Change", (1.0, 0.0)), "Change\tCost\nRefund\t-5\t$20\nLate fee\t\t(none)", "upwards");
+        assert_eq!(d("Above it.", "Change"), "Above it.\n\nWhat\tChange", "from the text above");
+        assert_eq!(d("(none)", "Below it."), "(none)\none two\tx\ty\n\nBelow it.", "to the text below");
+        // A row whose cells wrap to different heights.
+        let long = "word ".repeat(60); let long = long.trim_end();
+        assert_eq!(dragged(&format!("| a | b | c |\n|---|---|---|\n| k | {long} | v |\n| k2 | m | v2 |\n"), 400.0, "a", "v2", (0.0, 1.0)), format!("a\tb\tc\nk\t{long}\tv\nk2\tm\tv2"));
+        assert_eq!(dragged(&format!("| a | b | c |\n|---|---|---|\n| k | {long} | v |\n"), 400.0, "c", long, (0.0, 1.0)), format!("c\nk\t{long}"), "not the short cell beside the one it ends in");
+    }
+
+    #[test]
+    fn a_drag_inside_one_label_copies_as_before() {
+        assert_eq!(dragged(COSTS, 600.0, "one\ntwo", "one\ntwo", (0.0, 1.0)), "one\ntwo", "a line break inside one cell stays");
+        let part = dragged(COSTS, 600.0, "Late fee", "Late fee", (0.0, 0.6));
+        assert!(part.len() > 2 && part.len() < 8 && "Late fee".starts_with(&part), "{part:?}");
+        assert_eq!(dragged("First one.\n\nSecond one.\n\n- item\n", 600.0, "First one.", "Second one.", (0.0, 1.0)), "First one.\n\nSecond one.");
+        assert_eq!(dragged("```\na\tb\nc\n```\n\nafter\n", 600.0, "a\tb\nc", "after", (0.0, 1.0)), "a\tb\nc\n\nafter");
+        // Too narrow for columns: the "header: text" lines copy as they are shown.
+        assert_eq!(dragged("| Name | Text |\n|---|---|\n| aaaaaaaaaaaaaaaaaaaaaaaaaaaa | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb |\n", 260.0, "Name: aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Text: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", (0.0, 1.0)), "Name: aaaaaaaaaaaaaaaaaaaaaaaaaaaa\nText: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     }
 
     #[test]
