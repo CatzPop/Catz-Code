@@ -270,6 +270,9 @@ pub fn date_text(d: u32, today: u32) -> String {
 }
 
 pub fn path_for(project: &str) -> PathBuf { Path::new(project).join(REL_PATH) }
+/// The text of a board file. Boards are read before the user said that they trust the folder, so not through a link to another PC.
+pub(crate) fn read_file(p: &Path) -> std::io::Result<String> { near(p)?; std::fs::read_to_string(p) }
+fn near(p: &Path) -> std::io::Result<()> { crate::git::link_away(p, p.parent().unwrap_or(p)).map_or(Ok(()), |to| Err(std::io::Error::other(format!("a link leads to {to}, on another PC")))) }
 
 /// The format, as told to Claude when it plans a board or is asked about one.
 pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project folder. Format:\n\
@@ -334,7 +337,7 @@ type Stamp = Option<(std::time::SystemTime, u64)>;
 
 impl Cache {
     pub fn load(&mut self, projects: &[String]) -> std::collections::HashMap<String, std::sync::Arc<Board>> {
-        self.load_with(projects, &|p| std::fs::metadata(p).map(|m| m.modified().ok().map(|t| (t, m.len()))), &|p| std::fs::read_to_string(p))
+        self.load_with(projects, &|p| near(p).and_then(|_| std::fs::metadata(p)).map(|m| m.modified().ok().map(|t| (t, m.len()))), &|p| read_file(p))
     }
     /// The projects whose board is there but couldn't be read even once yet, so `load` leaves them out: what is remembered about them must
     /// be kept.

@@ -412,6 +412,8 @@ pub fn git_branch_ttl(dir: &str, ttl: std::time::Duration) -> Option<String> {
 /// path or device that `d` itself isn't on: Windows signs in with the user's account to any host whose path is opened, and the file may be somebody else's.
 pub(crate) fn git_file_dir(d: &Path, text: &str) -> Option<PathBuf> {
     let to = d.join(text.trim().strip_prefix("gitdir:")?.trim()); // (`join` takes a full path as it is)
+    // (`\??\UNC\host\share`, Windows' inner name of a share: a folder `??` of this drive to Rust. No file can have that name.)
+    if to.components().any(|c| c.as_os_str() == "??") { return None; }
     // (`d` can be on a network drive with a letter: its real path names the share.)
     (on_share_of(&to, d) || fs::canonicalize(d).is_ok_and(|d| on_share_of(&to, &d))).then_some(to)
 }
@@ -432,17 +434,21 @@ pub(crate) fn on_share_of(to: &Path, d: &Path) -> bool {
 }
 
 /// Current git branch of the repo that holds `dir`, read straight from .git/HEAD (no git process).
-/// Detached HEAD gives "detached @ <short sha>". None = not in a git repo.
+/// Detached HEAD gives "detached @ <short sha>". None = not in a git repo, or a link leads to another PC (nobody was asked yet whether they trust the folder).
 pub fn git_branch(dir: &str) -> Option<String> {
     if dir.is_empty() { return None; }
     let mut cur = Some(Path::new(dir));
     while let Some(d) = cur {
         let g = d.join(".git");
+        let off = |p: &Path| crate::git::link_away(p, Path::new(dir)).is_some();
+        if fs::symlink_metadata(&g).is_ok() && off(&g) { return None; }
         let git_dir = if g.is_dir() { Some(g) } else if g.is_file() {
             Some(git_file_dir(d, &fs::read_to_string(&g).ok()?)?)
         } else { None };
         if let Some(gd) = git_dir {
-            let head = fs::read_to_string(gd.join("HEAD")).ok()?;
+            let head = gd.join("HEAD");
+            if off(&head) { return None; }
+            let head = fs::read_to_string(head).ok()?;
             let head = head.trim();
             return Some(match head.strip_prefix("ref:") {
                 Some(r) => r.trim().strip_prefix("refs/heads/").unwrap_or(r.trim()).to_string(),
@@ -1420,11 +1426,11 @@ mod git_branch_tests {
     #[test]
     fn a_git_file_is_not_followed_to_another_host() {
         let to = |d: &str, p: &str| git_file_dir(Path::new(d), &format!("gitdir: {p}\n")).map(|p| p.join("HEAD").to_string_lossy().replace('\\', "/"));
-        for p in ["//host/share/x", r"\\host\share\x", r"/\host/share", r"\\?\UNC\host\share\x", "//?/UNC/host/share/x", "//./UNC/host/share/x", r"\\.\UNC\host\share", r"\\?\GLOBALROOT\Device\Mup\host\share", "//host@80/share"] {
+        for p in ["//host/share/x", r"\\host\share\x", r"/\host/share", r"\\?\UNC\host\share\x", "//?/UNC/host/share/x", "//./UNC/host/share/x", r"\\.\UNC\host\share", r"\\?\GLOBALROOT\Device\Mup\host\share", "//host@80/share", r"\??\UNC\host\share", "/??/UNC/host/share"] {
             for d in [r"C:\p", "C:/p", r"\\?\C:\p", r"\\nas\work\p", "//nas/work/p", r"\\?\UNC\nas\work\p", r"\\host\other\p"] { assert_eq!(to(d, p), None, "{p} from {d}"); }
         }
         // Not a share to Rust: it stays on the drive, or isn't followed.
-        for p in ["//host", "///host/share", r"\??\UNC\host\share", "/x"] { for d in ["C:/p", "//nas/work/p"] { if let Some(t) = to(d, p) { assert!(t.starts_with("C:") || t.starts_with("//nas/work/"), "{p} from {d}: {t}"); } } }
+        for p in ["//host", "///host/share", "/x"] { for d in ["C:/p", "//nas/work/p"] { if let Some(t) = to(d, p) { assert!(t.starts_with("C:") || t.starts_with("//nas/work/"), "{p} from {d}: {t}"); } } }
         // The folder is on that share itself, by any of its names.
         for (d, p) in [("//nas/work/p", r"\\NAS\Work\main\.git\worktrees\p"), (r"\\nas\work\p", "//nas/work/main/.git/worktrees/p"), (r"\\?\UNC\nas\work\p", "//nas/work/main/.git/worktrees/p"), ("//nas/work/p", "../main/.git/worktrees/p"), ("//nas/work/p", "D:/main/.git/worktrees/p"), ("C:/p", "../main/.git/worktrees/p")] { assert!(to(d, p).is_some_and(|t| t.to_lowercase().ends_with("main/.git/worktrees/p/head")), "{p} from {d}"); }
     }

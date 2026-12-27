@@ -107,6 +107,8 @@ fn list() -> Option<Vec<PathBuf>> {
         Some(l.dirs.clone().unwrap_or_default())
     }
 }
+/// The trusted folders that lie on another PC's share: a link of the user's own can lead there.
+pub(crate) fn on_shares() -> Vec<PathBuf> { list().unwrap_or_default().into_iter().filter(|d| plain(d).to_string_lossy().starts_with(r"\\")).collect() }
 fn allowed(dir: &Path, list: &[PathBuf]) -> bool {
     let Ok(real) = std::fs::canonicalize(dir) else { return false };
     for d in real.ancestors() {
@@ -129,7 +131,8 @@ pub(crate) fn plain(real: &Path) -> PathBuf {
 fn worktree_of(d: &Path, list: &[PathBuf]) -> bool {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let text = |p: PathBuf| std::fs::read_to_string(p).ok().map(|t| t.trim().to_string());
-    if !d.join(".git").is_file() { return false; }
+    // (A file itself, not a link to one.)
+    if !std::fs::symlink_metadata(d.join(".git")).is_ok_and(|m| m.is_file()) { return false; }
     let Some(own) = crate::git::own_dir(d).and_then(|g| real(&g)) else { return false };
     let Some(all) = own.parent().filter(|p| p.file_name().is_some_and(|n| n == "worktrees")).and_then(Path::parent) else { return false };
     // (This first: what the files in there name is only opened in a trusted folder's own git folder.)
@@ -145,8 +148,10 @@ pub(crate) fn made_for(wt: &Path, project: &Path) -> bool {
 /// The git folder that all worktrees of the repo of `t` share.
 pub(crate) fn common(t: &Path) -> Option<PathBuf> {
     let own = crate::git::own_dir(repo_of(t)?)?;
+    let near = |p: &Path| crate::git::link_away(p, t).is_none();
+    if !near(&own.join("commondir")) { return None; }
     let shared = match std::fs::read_to_string(own.join("commondir")) { Ok(c) => crate::util::git_file_dir(&own, &format!("gitdir: {}", c.trim()))?, Err(_) => own };
-    std::fs::canonicalize(shared).ok()
+    if near(&shared) { std::fs::canonicalize(shared).ok() } else { None }
 }
 
 #[cfg(test)]

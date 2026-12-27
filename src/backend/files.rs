@@ -68,8 +68,16 @@ fn encode(raw: &str, enc: Enc) -> Result<Vec<u8>, String> {
 }
 
 fn read_of(b: &[u8]) -> Read { match decode(b) { Ok((raw, enc)) => Read::Text(Arc::new(Disk { hash: hash(b), raw, enc })), Err(e) => Read::No(e) } }
+/// Where a link on the way to a file leads, when that is another PC the user has no trusted folder on: such a file is neither looked at nor read nor saved,
+/// also not after a click, which only sees the name in the project. (Files of a running call open without one.) A link that stays on this PC is
+/// followed, by a save too: what is on screen, and what is replaced, is the text of the file it leads to.
+fn far_link(p: &Path) -> Option<String> {
+    let to = crate::git::link_away(p, p.ancestors().last().unwrap_or(p))?;
+    if crate::trust::on_shares().iter().any(|home| crate::git::link_away(p, home).is_none()) { None } else { Some(format!("A link leads to {to}, on another PC, so it isn't opened here")) }
+}
 /// The bytes, or what the file is instead.
 fn bytes(path: &Path) -> Result<Vec<u8>, Read> {
+    if let Some(why) = far_link(path) { return Err(Read::No(why)); }
     let no = |e: std::io::Error| if e.kind() == ErrorKind::NotFound { Read::Gone } else { Read::Busy(format!("Can't be opened: {e}")) };
     let md = std::fs::metadata(path).map_err(no)?;
     if md.is_dir() { return Err(Read::No("This is a folder".into())); }
@@ -155,6 +163,7 @@ pub fn save(path: &Path, base: Option<u64>, raw: &str, enc: Enc) -> Saved { save
 /// `rec` = `left_file`. `before(n, aside)` runs right before the n-th write to the file's name, and with 0 right after the first (tests).
 fn save_in(rec: &Path, path: &Path, base: Option<u64>, raw: &str, enc: Enc, mut before: impl FnMut(u32, &Path)) -> Saved {
     let data = match encode(raw, enc) { Ok(d) => d, Err(e) => return Saved::Failed(e) };
+    if let Some(why) = far_link(path) { return Saved::Failed(why); }
     // Through a link: the file it leads to is replaced, not the link. A file that isn't there: its folder's real path (Windows takes a long path only so).
     let real = std::fs::canonicalize(path).ok().or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)));
     let path = &real.unwrap_or_else(|| path.to_path_buf());
@@ -286,8 +295,8 @@ impl Files {
     pub fn take(&self) -> Vec<Got> { std::mem::take(&mut *self.got.lock().unwrap()) }
 }
 
-/// When a file was written and how long it is; None = it isn't there.
-fn stamp(p: &str) -> Option<(std::time::SystemTime, u64)> { let m = std::fs::metadata(p).ok()?; Some((m.modified().ok()?, m.len())) }
+/// When a file was written and how long it is; None = it isn't there, or on another PC (`far_link`).
+fn stamp(p: &str) -> Option<(std::time::SystemTime, u64)> { if far_link(Path::new(p)).is_some() { return None; } let m = std::fs::metadata(p).ok()?; Some((m.modified().ok()?, m.len())) }
 
 fn run(rx: Receiver<Ask>, got: Arc<Mutex<Vec<Got>>>, wake: Wake) {
     let put = |g: Got| { got.lock().unwrap().push(g); wake(); };

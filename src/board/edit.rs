@@ -52,7 +52,7 @@ pub fn set_status(project: &str, id: u32, status: Status) -> Result<(), String> 
     let p = path_for(project);
     let mut last = String::new();
     for _ in 0..3 { // a chat writing the board at the same moment: read it again and redo the change on its text
-        let raw = std::fs::read_to_string(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
+        let raw = read_file(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
         let new = with_status(&raw, id, status)?;
         if new == raw { return Ok(()); }
         match write_board(&p, &raw, &new) { Ok(()) => return Ok(()), Err(e) => last = e }
@@ -64,7 +64,7 @@ pub fn set_status(project: &str, id: u32, status: Status) -> Result<(), String> 
 /// Save a changed board: only if the file still holds `raw` (a chat may have edited it since we read it), via temp file + rename
 /// so a reader never sees half a board.
 pub(super) fn write_board(p: &std::path::Path, raw: &str, new: &str) -> Result<(), String> {
-    if std::fs::read_to_string(p).map_err(|e| format!("Couldn't read the board: {e}"))? != raw { return Err("The board changed while saving; try again".into()); }
+    if read_file(p).map_err(|e| format!("Couldn't read the board: {e}"))? != raw { return Err("The board changed while saving; try again".into()); }
     crate::util::write_atomic(p, new.as_bytes()).map_err(|e| format!("Couldn't save the board: {e}"))
 }
 
@@ -86,7 +86,7 @@ pub fn without_step(raw: &str, id: u32) -> Result<String, String> {
 /// Read, drop one step, write. Runs on a backend job (file IO).
 pub fn delete_step(project: &str, id: u32) -> Result<(), String> {
     let p = path_for(project);
-    let raw = std::fs::read_to_string(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
+    let raw = read_file(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
     let new = without_step(&raw, id)?;
     write_board(&p, &raw, &new)
 }
@@ -196,7 +196,7 @@ pub fn clear_steps(project: &str, only_done: bool) -> Result<Option<(usize, Path
 /// `clear_steps` with the folder for the copies. No copy, no clearing; a board that then fails to save leaves a copy too many, never one too few.
 pub(super) fn clear_steps_to(dir: &Path, project: &str, only_done: bool) -> Result<Option<(usize, PathBuf)>, String> {
     let p = path_for(project);
-    let raw = std::fs::read_to_string(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
+    let raw = read_file(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
     let new = without_steps(&raw, only_done)?;
     if new == raw { return Ok(None); }
     let (text, n) = removed_steps(&raw, only_done);

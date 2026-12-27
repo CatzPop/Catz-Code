@@ -294,15 +294,17 @@ fn top_of(dir: &Path) -> Result<Option<PathBuf>, String> {
     let Some(top) = up(&real) else { return Ok(None) };
     Ok(Some(up(dir).filter(|t| std::fs::canonicalize(t).is_ok_and(|t| t == top)).unwrap_or_else(|| crate::trust::plain(&top))))
 }
-/// The git dir of the checkout at `d`. None = the text of its `.git` file isn't as git writes it, or names a place `git_file_dir` doesn't open.
+/// The git dir of the checkout at `d`. None = the text of its `.git` file isn't as git writes it, or names a place `git_file_dir` doesn't open, or a link
+/// leads to another PC (this is asked before the user said that they trust the folder, too).
 pub(crate) fn own_dir(d: &Path) -> Option<PathBuf> {
     let g = d.join(".git");
+    if link_away(&g, d).is_some() { return None; }
     if g.is_dir() { return Some(g); }
     let t = std::fs::read_to_string(g).ok()?;
     let to = t.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ")?;
     // (`C:x`: a place that depends on where a program was started.)
     let from_there = |p: &PathBuf| p.has_root() || !matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
-    (to.trim() == to).then(|| crate::util::git_file_dir(d, &t)).flatten().filter(from_there)
+    (to.trim() == to).then(|| crate::util::git_file_dir(d, &t)).flatten().filter(from_there).filter(|p| link_away(p, d).is_none())
 }
 /// For a merge or a switch: git may look for changes in every repo inside this one on its way, and no flag stops it. Or it puts other files over the
 /// edits in there, which `look` doesn't see. So not where one is somebody's own.
@@ -498,6 +500,9 @@ fn away_by(from: &Path, to: &str, own: &Path, links: &mut u32) -> Option<String>
     }
     None
 }
+/// Where a link on the way to `p` leads, `p` itself included, when that is another PC: for a file in a project that the app opens by itself, or before the user
+/// said that they trust the folder. Links are only read here, not followed. `home` = the folder the user chose (the project): it may lie on a share itself.
+pub(crate) fn link_away(p: &Path, home: &Path) -> Option<String> { away(p.parent().unwrap_or(p), &p.to_string_lossy(), home) }
 /// A link made with `mklink /J`. (It is asked of the entry itself: nothing the link leads to is opened.)
 #[cfg(windows)]
 fn is_junction(p: &Path) -> bool {
@@ -537,6 +542,8 @@ fn leads_away(d: &Path, root: &Path, own: &Path) -> Option<(PathBuf, String)> {
             i += 1;
             for n in ["info", "pack", "info/alternates"] { if let Some(f) = link(&at.join(n)) { return Some(f); } }
             for l in read(&list).iter().flat_map(|t| t.lines()).filter(|l| !l.is_empty()) {
+                // (In quotes git reads `\057` and the like as in C, and never writes such a line for a plain path: what it leads to can't be told from the text.)
+                if l.starts_with('"') && l.contains('\\') { return Some((list, l.into())); }
                 let l = l.trim_matches('"');
                 if let Some(f) = bad(&list, &at, l) { return Some(f); }
                 let Ok(next) = std::path::absolute(at.join(l)) else { continue };
@@ -1046,6 +1053,8 @@ pub fn diff_in_list(dir: &str, path: &str, files: &[String]) -> String {
     let found: Vec<&str> = o.split('\0').filter(|s| !s.is_empty()).collect();
     match found.as_slice() {
         [] => "No changes.".into(),
+        // (A symbolic link: what git keeps of it is where it leads. Not what is in there: that can be on another PC.)
+        [one] if std::fs::symlink_metadata(Path::new(dir).join(one)).is_ok_and(|m| m.is_symlink()) => format!("new link: {one}\n+{}", std::fs::read_link(Path::new(dir).join(one)).unwrap_or_default().display()),
         [one] => match std::fs::read(Path::new(dir).join(one)) {
             Ok(b) if b.contains(&0) => format!("new file: {one}\nBinary file, {} bytes", b.len()),
             Ok(b) => { let t = String::from_utf8_lossy(&b[..b.len().min(200_000)]).into_owned(); capped(&format!("new file: {one}\n{}", t.lines().map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n"))) }
@@ -1779,6 +1788,40 @@ pub(crate) mod tests {
     }
 
     /// `ignore = none` can be asked for in more places than `.gitmodules` on the disk.
+    /// A folder in `base` behind a link that counts as one to another PC, though Windows opens it: more links in a row than `away` follows (60), and no
+    /// more than Windows does (63). (A real link to another PC takes an administrator, and `mklink /J` refuses one.) Gives the folder's own path, too.
+    pub(crate) fn behind_far_link(base: &Path) -> (PathBuf, PathBuf) {
+        let l = base.join("links"); let real = l.join("0/a"); std::fs::create_dir_all(&real).unwrap();
+        let win = |p: PathBuf| p.to_string_lossy().replace('/', "\\");
+        for i in 1..=61 { std::fs::create_dir(l.join(i.to_string())).unwrap(); assert!(Command::new("cmd").args(["/c", "mklink", "/J", &win(l.join(format!("{i}/a"))), &win(l.join(format!("{}/a", i - 1)))]).output().unwrap().status.success()); }
+        (l.join("61/a"), real)
+    }
+    /// What the app reads before the user said that they trust a folder, or by itself, isn't read through a link to another PC.
+    #[test]
+    fn nothing_is_read_through_a_link_to_another_pc() {
+        use crate::{backend::files, board};
+        let base = tmp_far("links"); let (far, real) = behind_far_link(&base);
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        put(&real, "BOARD.md", "# Board: t\n## [ ] 1. a\n"); put(&real, "a.rs", "one"); put(&real, "g/HEAD", "ref: refs/heads/main\n"); put(&real, ".git/HEAD", "ref: refs/heads/main\n");
+        put(&real, ".claude/agents/x.md", "---\nname: catz-test-agent\n---\n");
+        assert_eq!(std::fs::read_to_string(far.join("a.rs")).unwrap(), "one", "Windows opens it");
+        assert!(link_away(&far.join("a.rs"), &base).is_some() && link_away(&real.join("a.rs"), &base).is_none());
+        // The branch: the folder itself, and a `.git` file that names a place behind the link.
+        let wt = base.join("wt"); let branch = |to: &Path| { put(&wt, ".git", &format!("gitdir: {}\n", s(to).replace('\\', "/"))); (crate::util::git_branch(&s(&wt)), own_dir(&wt).is_some()) };
+        assert_eq!((branch(&real.join("g")), branch(&far.join("g"))), ((Some("main".into()), true), (None, false)));
+        assert_eq!((crate::util::git_branch(&s(&real)).as_deref(), crate::util::git_branch(&s(&far))), (Some("main"), None));
+        // The board and the project's agents.
+        let load = |p: &Path| { let mut c = board::Cache::default(); let v = c.load(&[s(p)]); (v.len(), c.unread().len()) };
+        assert_eq!((load(&real), load(&far)), ((1, 0), (0, 1)), "there, but not read");
+        assert!(board::set_status(&s(&far), 1, board::Status::Done).unwrap_err().contains("another PC") && std::fs::read_to_string(real.join("BOARD.md")).unwrap().contains("[ ] 1."));
+        let agent = |p: &Path| board::agents(&s(p)).contains(&"catz-test-agent".to_string()); assert!(agent(&real) && !agent(&far));
+        // The Code tab: no look, no read, no save.
+        let files::Read::Text(t) = files::read(&real.join("a.rs")) else { panic!() };
+        assert!(matches!(files::read(&far.join("a.rs")), files::Read::No(e) if e.contains("another PC")));
+        assert!(matches!(files::save(&far.join("a.rs"), Some(t.hash), "two", t.enc), files::Saved::Failed(e) if e.contains("another PC")));
+        assert_eq!(std::fs::read_to_string(real.join("a.rs")).unwrap(), "one");
+        let _ = std::fs::remove_dir_all(&base);
+    }
     #[test]
     fn no_git_starts_where_a_file_leads_to_another_pc() {
         use crate::{changes, worktree};
@@ -1853,6 +1896,10 @@ pub(crate) mod tests {
         by_hand(&s, &["config", "--add", "include.path", &slash(&base.join("inc/a/c/one"))]); fine("the harmless one");
         put(&s, ".git/config", &format!("{}[include]\n\tpath = {}\n", std::fs::read_to_string(s.join(".git/config")).unwrap(), slash(&base.join("inc/b/c/one"))));
         assert!(far(&dir).unwrap_err().file.ends_with("b\\next")); gone("got");
+        // Git reads a line in quotes as C does: `\057` is a `/`. One in quotes without that is read as it is.
+        let s = nested("got"); std::fs::create_dir_all(base.join("fine")).unwrap(); let alt = |t: &str| put(&s, ".git/objects/info/alternates", t);
+        alt(&format!("\"{}/fine\"\n", slash(&base))); fine("quoted");
+        alt(&format!("\"{}/objects\"\n", to.replace('/', "\\057"))); assert!(far(&dir).unwrap_err().file.ends_with("info\\alternates"), "escaped"); gone("got");
         // More links than it follows in all: that counts as leading away. Git goes through a junction in the project, and no yes helps there.
         let l = base.join("l"); std::fs::create_dir_all(l.join("0")).unwrap();
         // (From the far end: Windows opens what a new link leads to, when it is there.)
@@ -1869,7 +1916,7 @@ pub(crate) mod tests {
         assert!(far(&dir).unwrap_err().file.ends_with("p\\j"), "ignored, but git tracks a file in it"); by_hand(&dir, &["update-index", "--force-remove", "j/f"]); fine("not tracked");
         put(&dir, ".git/info/exclude", "\n"); std::fs::remove_dir(dir.join("j")).unwrap();
         for v in [r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\", r"\\?\volume{0a1b2c3d-0000-0000-0000-100000000000}\x"] { assert!(away(&dir, v, &dir).is_none(), "a drive mounted in a folder"); }
-        for v in [r"\\?\GLOBALROOT\Device\x", r"\\?\UNC\host\s", r"\\.\Volume{0}\x"] { assert!(away(&dir, v, &dir).is_some(), "{v}"); }
+        for v in [r"\\?\GLOBALROOT\Device\x", r"\\?\UNC\host\s", r"\\.\Volume{0}\x", r"\??\UNC\host\s", "/??/UNC/host/s", r"C:\??\UNC\host\s"] { assert!(away(&dir, v, &dir).is_some(), "{v}"); }
         // Where a path is longer than 260: a link there still says that it is one, and a folder that it isn't.
         let deep = (0..6).fold(PathBuf::from(format!(r"\\?\{}", win(&dir.join("deep")))), |p, _| p.join("d".repeat(50))); std::fs::create_dir_all(&deep).unwrap();
         let (short, moved) = (dir.join("deep/k"), deep.join("k")); link(&short, &win(&base.join("mid"))); std::fs::rename(format!(r"\\?\{}", win(&short)), &moved).unwrap();

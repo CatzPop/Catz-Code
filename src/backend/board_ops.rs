@@ -365,13 +365,13 @@ impl GitFacts {
         let (status, raw) = git_state(dir)?;
         // (Before the first commit `git log` is an error.)
         let log = if raw.contains("# branch.oid (initial)") { String::new() } else {
-            git_read(dir, &["log", &format!("--since={}", (since / 1000.0).floor() as u64), "--no-renames", "--no-color", "--no-show-signature", "--relative", "--name-only", "--format=%x1e%h%x1f%ct%x1f%s"])?
+            git_read(dir, &["log", &format!("--since={}", (since / 1000.0).floor() as u64), "--no-renames", "--no-color", "--no-show-signature", "--relative", "--name-only", "--format=%x00%h%x00%ct%x00%s"])?
         };
-        let commits = log.split('\x1e').filter_map(|rec| {
-            let mut lines = rec.lines();
-            let mut head = lines.next()?.splitn(3, '\x1f');
-            let (id, at, subject) = (head.next()?.to_string(), head.next()?.parse::<f64>().ok()? * 1000.0, head.next()?.to_string());
-            Some(Commit { id, at, subject, files: lines.filter(|l| !l.is_empty()).map(str::to_lowercase).collect() })
+        let commits = crate::git::records(&log).into_iter().filter_map(|[id, at, rest]| {
+            // (The subject, then the files.)
+            let mut lines = rest.lines();
+            let subject = lines.next()?.to_string();
+            Some(Commit { id: id.into(), at: at.parse::<f64>().ok()? * 1000.0, subject, files: lines.filter(|l| !l.is_empty()).map(str::to_lowercase).collect() })
         }).filter(|c| !c.files.is_empty()).collect(); // no files: a merge, or a commit elsewhere in the repo
         Some(GitFacts { dir: dir.into(), status, commits })
     }
@@ -572,7 +572,7 @@ pub(super) fn limits_stop_reset(l: &crate::usage::Limits) -> Option<f64> {
 /// malformed and doesn't show the step): try again later.
 pub(super) fn gate_board(project: &str, id: u32) -> Result<Option<crate::board::Board>, String> {
     // (Also when the file isn't there: with the board really gone, the next look forgets the project's gates and what they left undone.)
-    let board = crate::board::parse_in(&std::fs::read_to_string(crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?, project);
+    let board = crate::board::parse_in(&crate::board::read_file(&crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?, project);
     if board.step(id).is_some() { return Ok(Some(board)); }
     match board.errors.first() { Some(e) => Err(format!("Board file needs fixing first: {e}")), None => Ok(None) }
 }
@@ -587,7 +587,7 @@ pub(super) fn said_done_at(x: &crate::transcript::Summary) -> Option<f64> {
 }
 /// The board to start steps from: the start marks its step in the file, so only a file that can be read and written will do.
 pub(super) fn start_board(project: &str) -> Result<crate::board::Board, String> {
-    let b = crate::board::parse_in(&fs::read_to_string(crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?, project);
+    let b = crate::board::parse_in(&crate::board::read_file(&crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?, project);
     match b.errors.first() { Some(e) => Err(format!("Board file needs fixing first: {e}")), None => Ok(b) }
 }
 /// The board to review step `id` by, or what the review comes to without one: None = go by the check alone (the step is gone, or a check
@@ -614,7 +614,7 @@ pub(super) fn mark_started(project: &str, id: u32) -> Result<(), String> {
 /// Chats of `project` (in the project or their step's worktree) started for a step that's no longer on its board stop counting
 /// as that step's chats, so a later step with the same number starts clean. Also catches boards cleared before this existed.
 pub(super) fn board_detach(b: &Backend, project: &str) {
-    let Ok(raw) = std::fs::read_to_string(crate::board::path_for(project)) else { return };
+    let Ok(raw) = crate::board::read_file(&crate::board::path_for(project)) else { return };
     let board = crate::board::parse(&raw);
     if !board.errors.is_empty() { return; }
     let ids: Vec<String> = b.snapshot.read().unwrap().sessions.iter()
@@ -2145,6 +2145,17 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A commit's message can hold what looks like another commit.
+    #[test]
+    fn a_message_makes_no_commit_up() {
+        let d = repo("made-up");
+        write(&d, "src/a.rs"); commit(&d, NEW, "real\x1eabc1234\x1f9999999999\x1fmade up");
+        let g = GitFacts::read(d.to_str().unwrap(), START).unwrap();
+        assert!(g.commits.len() == 1 && g.commits[0].at == NEW as f64 * 1000.0 && g.commits[0].subject.starts_with("real") && g.commits[0].files == ["src/a.rs"], "{:?}", g.commits);
+        assert!(!g.changed("src/a.rs", (NEW + 100) as f64 * 1000.0));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn git_facts_keep_only_files_that_changed_since_the_chat_started() {
         let d = repo("keep");
@@ -2652,7 +2663,11 @@ mod tests {
         // A worktree whose own `.git` leads somewhere else by now is no worktree of the project's repo.
         let (was, own) = (fs::read(trees[0].join(".git")).unwrap(), trees[0].to_string_lossy().into_owned());
         fs::remove_dir_all(trees[0].join("got")).unwrap(); fs::write(trees[0].join(".git"), "gitdir: //./C:/nowhere\n").unwrap();
-        assert!(gitops::git_far_now(&own).is_some_and(|w| w.why.contains("its .git file") && w.repo.is_empty())); fs::write(trees[0].join(".git"), was).unwrap();
+        assert!(gitops::git_far_now(&own).is_some_and(|w| w.why.contains("its .git file") && w.repo.is_empty()));
+        // (Nor does a stopped chat of the step go on in there, in a terminal either.)
+        let sid = "11111111-2222-4333-8444-777777777777"; chat_meta_set(sid, json!({ "boardStep": 1 }));
+        assert!(b.may_resume_in_terminal(sid, &own).unwrap_err().contains("is not the worktree of branch"));
+        fs::write(trees[0].join(".git"), was).unwrap(); assert_eq!(b.may_resume_in_terminal(sid, &own), Ok(()));
         until("the worktree's goes when its own file is gone", &|| { b.poke(); tree_ran()[0] }); assert!(!tree_ran()[2]);
         // Both passed; their merge into the project folder waits for that one.
         until("they wait, and the board says so", &|| { b.poke(); let s = b.snapshot.read().unwrap(); s.board_auto.trust_waits.get(&tree).is_some_and(|w| w.len() == 3 && w.values().all(Option::is_none)) && [1, 2].iter().all(|id| paused(&tree, *id, crate::board::MERGE_WAITS)) }); assert!(ticked(&tree, 1) && !ticked(&tree, 2), "a follow-up stays done");

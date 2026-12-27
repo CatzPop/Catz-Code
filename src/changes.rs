@@ -609,7 +609,7 @@ fn repo_root(dir: &str) -> Option<String> {
     if dir.is_empty() { return None; }
     // (`F:` alone is the folder this app is in on that drive.)
     let top = if dir.len() == 2 && dir.ends_with(':') { format!("{dir}/") } else { dir.to_string() };
-    Path::new(&top).ancestors().find(|d| d.join(".git").exists()).map(root_text)
+    Path::new(&top).ancestors().find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok()).map(root_text)
 }
 /// A folder as [`repo_root`] writes it: `F:/x`, and `F:/` for the top of a drive.
 fn root_text(d: &Path) -> String {

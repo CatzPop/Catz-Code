@@ -104,11 +104,14 @@ fn job(spans: &[(String, Style)], fsize: f32, strong: bool, base: Color32) -> La
     job
 }
 
+/// Is this link one to open? Web pages only: `file://host/x` would sign in at another PC, and a program can have a scheme of its own.
+fn opens(url: &str) -> bool { ["https://", "http://"].iter().any(|s| url.get(..s.len()).is_some_and(|u| u.eq_ignore_ascii_case(s))) }
+
 /// The hand over a link in the label `r` (drawn from `g`), and its click.
 fn link_click(ui: &egui::Ui, r: &egui::Response, g: &egui::Galley, links: &[(std::ops::Range<usize>, String)]) {
     let Some(p) = r.hover_pos() else { return };
     let at = g.cursor_from_pos(p - r.rect.min).index.0;
-    let Some((_, url)) = links.iter().find(|(span, _)| span.contains(&at)) else { return };
+    let Some((_, url)) = links.iter().find(|(span, url)| span.contains(&at) && opens(url)) else { return };
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     if r.clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(url)); }
 }
@@ -285,6 +288,12 @@ mod tests {
         let w = widths(&[(90.0, 120.0), (90.0, 700.0), (90.0, 500.0)], 520.0).unwrap();
         assert!(w[0] == 120.0 && (w[1] - 200.0).abs() < 0.1 && (w[2] - 200.0).abs() < 0.1, "{w:?}");
         assert!(widths(&[(90.0, 100.0), (170.0, 900.0), (90.0, 90.0)], 349.0).is_none(), "too narrow: stacked rows");
+    }
+
+    #[test]
+    fn only_web_links_open() {
+        for u in ["https://x.y", "http://x.y/a", "HTTPS://X.Y"] { assert!(opens(u), "{u}"); }
+        for u in ["file://host/x", "file:///C:/x", r"\\host\x", "//host/x", "ms-settings:x", "search-ms:query=x", "javascript:1", "https:x", "src/a.rs", "", "é"] { assert!(!opens(u), "{u}"); }
     }
 
     #[test]

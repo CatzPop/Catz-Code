@@ -120,25 +120,37 @@ impl Backend {
         c
     }
 
+    /// `claude` in a console window of its own, where there is no Windows Terminal. The folder is on no command line: with `cmd /c start /D <folder>` one
+    /// named `a&x` ran `x`.
+    fn console(cwd: &str, bin: &str, args: &[String], flags: u32) -> std::process::Command { let mut c = Self::users_program(bin, flags); c.args(args).current_dir(cwd); c }
+
     pub fn open_terminal(&self, cwd: &str, args: &[String], title: &str) {
         let title: String = title.replace([';', '"'], " ");
         let args: Vec<String> = args.iter().map(|a| a.replace(';', ",")).collect();
         let bin = claude_bin().to_string_lossy().into_owned();
         let mut wt = Self::users_program("wt.exe", 0);
         wt.args(["-w", "claude-dash", "nt", "--title", if title.trim().is_empty() { "Claude" } else { &title }, "-d", cwd, &bin]).args(&args);
-        if wt.spawn().is_err() {
-            let mut c = Self::users_program("cmd.exe", 0);
-            c.args(["/c", "start", "\"Claude\"", "/D", cwd, &bin]).args(&args);
-            if let Err(e) = c.spawn() { self.toast(format!("Couldn't open a terminal: {e}"), true); }
+        // (It splits its command line at each `;`, quoted or not: a folder's name could start a command.)
+        if [cwd, bin.as_str()].iter().any(|p| p.contains(';')) || wt.spawn().is_err() {
+            const CREATE_NEW_CONSOLE: u32 = 0x10;
+            if let Err(e) = Self::console(cwd, &bin, &args, CREATE_NEW_CONSOLE).spawn() { self.toast(format!("Couldn't open a terminal: {e}"), true); }
         }
     }
 
     pub fn resume_in_terminal(&self, id: &str, cwd: &str, name: &str) {
-        if self.is_live_elsewhere(id) || self.chats.get(id).is_some_and(|c| c.lock().unwrap().alive) { return self.toast("That session is still running in another window", true); }
-        if !is_dir(cwd) { return self.toast("Folder not found", true); }
-        if self.open_in_app(cwd, &["--resume", id], name) { return; }
-        self.open_terminal(cwd, &["--resume".into(), id.into()], name);
-        self.toast("Resuming in a terminal", false);
+        let (id, cwd, name) = (id.to_string(), cwd.to_string(), name.to_string());
+        // (On the worker: it reads files, and can ask git.)
+        self.job(move |b| {
+            if let Err(e) = b.may_resume_in_terminal(&id, &cwd) { return b.toast(e, true); }
+            if b.open_in_app(&cwd, &["--resume", &id], &name) { return; }
+            b.open_terminal(&cwd, &["--resume".into(), id.clone()], &name);
+            b.toast("Resuming in a terminal", false);
+        });
+    }
+    pub(super) fn may_resume_in_terminal(&self, id: &str, cwd: &str) -> Result<(), String> {
+        if self.is_live_elsewhere(id) || self.chats.get(id).is_some_and(|c| c.lock().unwrap().alive) { return Err("That session is still running in another window".into()); }
+        self.may_resume_in(id, cwd)?; // (first: it knows the way back to a worktree that is gone)
+        if is_dir(cwd) { Ok(()) } else { Err("Folder not found".into()) }
     }
 
     pub fn attach(&self, bg_id: &str, cwd: &str, name: &str) {
@@ -306,4 +318,21 @@ impl Backend {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A folder's name is no part of a command line.
+    #[test]
+    fn a_terminal_runs_nothing_from_a_folders_name() {
+        let base = std::env::temp_dir().join(format!("catz-term-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let d = base.join("a&md,ran;md,ran"); fs::create_dir_all(&d).unwrap();
+        let mut c = Backend::console(&d.to_string_lossy(), "cmd.exe", &["/c".into(), "echo x>here".into()], CREATE_NO_WINDOW);
+        assert!(c.status().unwrap().success());
+        let names = |p: &std::path::Path| fs::read_dir(p).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!((names(&d), names(&base).len()), (vec!["here".to_string()], 1));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

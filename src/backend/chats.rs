@@ -697,7 +697,7 @@ impl Backend {
 
     /// May chat `id` be picked back up in `cwd`? Not in the place of its board step's worktree when something else is there, or nothing while the
     /// step's branch isn't merged (`worktree::own`).
-    fn may_resume_in(&self, id: &str, cwd: &str) -> Result<(), String> {
+    pub(super) fn may_resume_in(&self, id: &str, cwd: &str) -> Result<(), String> {
         let step = chat_meta(id)["boardStep"].as_u64().map(|x| x as u32).or_else(|| self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id)?.board_step);
         let Some((project, step)) = step.and_then(|n| Some((crate::worktree::project_of(std::path::Path::new(cwd), n)?, n))) else { return Ok(()) };
         crate::worktree::own(project, step).map(|_| ())
