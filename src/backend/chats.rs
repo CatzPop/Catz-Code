@@ -690,7 +690,7 @@ impl Backend {
     pub(super) fn is_live_elsewhere(&self, id: &str) -> bool {
         if self.chats.get(id).is_some_and(|c| c.lock().unwrap().alive) { return false; }
         fs::read_dir(sessions_dir()).into_iter().flatten().flatten().any(|e| {
-            read_json(&e.path()).is_some_and(|s| vstr(&s, "sessionId") == Some(id) && pid_alive(s["pid"].as_u64().unwrap_or(0) as u32))
+            read_json(&e.path()).is_some_and(|s| vstr(&s, "sessionId") == Some(id) && super::state::session_runs(&s))
         })
     }
 
@@ -819,9 +819,11 @@ impl Backend {
                     _ => {}
                 }
             }
-            let c = b.chats.get(&id).filter(|c| c.lock().unwrap().alive);
-            match c {
-                None => b.toast(format!("Run on {label} saved: used when this chat starts again"), false),
+            match b.running(&id) {
+                None => {
+                    if let Some(c) = b.resting(&id) { c.lock().unwrap().credit = crate::anthropic::resolve_chat(Some(&pref).filter(|p| !p.is_empty()).map(|p| p.as_str())).credit(); }
+                    b.toast(format!("Run on {label} saved: used when this chat starts again"), false)
+                }
                 Some(c) if !b.billing_stale(&id, &c) => b.toast(format!("Run on {label} saved"), false),
                 Some(c) if !Self::idle_for_restart(&c) => b.toast(format!("Run on {label} saved: Claude is mid-turn, so it applies with your next message after this turn"), false),
                 Some(c) => match b.switch_billing(&id, &c) {
@@ -863,6 +865,11 @@ impl Backend {
             let Some(hc) = h.chat.clone() else { eprintln!("chat host {} runs a chat that can't be identified; left alone", h.host_id); continue };
             if self.chats.get(&hc.session_id).is_some() { continue; }
             let meta = chat_meta(&hc.session_id);
+            if meta["rested"] == true {
+                // Its Claude has ended, the host only lingers: a chat closed for being idle, below.
+                if crate::chathost::read_exit(&dir, &h.host_id).is_some() { continue; }
+                chat_meta_set(&hc.session_id, json!({ "rested": false })); // the kill never got there: it is a running chat again
+            }
             let cwd = vstr(&meta, "cwd").filter(|c| !c.is_empty()).map(String::from).unwrap_or_else(|| hc.cwd.clone());
             let mode = vstr(&meta, "permissionMode").map(String::from).or(hc.permission_mode.clone()).unwrap_or_else(|| "auto".into());
             let model = vstr(&meta, "model").map(String::from).or(hc.model.clone()).filter(|m| !m.is_empty());
@@ -876,7 +883,7 @@ impl Backend {
             let Some(cwd) = vstr(m, "cwd").filter(|c| is_dir(c)) else { continue };
             if self.kept.lock().unwrap().deleted.contains_key(id) { continue; }
             let text = |k: &str| vstr(m, k).filter(|x| !x.is_empty()).map(String::from);
-            let c = crate::chat::Chat::resting(id.clone(), cwd.into(), text("name"), text("permissionMode").unwrap_or_else(|| "auto".into()), text("model"), meta_dirs(m));
+            let c = crate::chat::Chat::resting(id.clone(), cwd.into(), text("name"), text("permissionMode").unwrap_or_else(|| "auto".into()), text("model"), meta_dirs(m), m["startedAt"].as_f64().unwrap_or(0.0), crate::anthropic::resolve_chat(vstr(m, "billing")).credit());
             self.chats.map.lock().unwrap().entry(id.clone()).or_insert(c);
         }
     }
@@ -984,6 +991,20 @@ impl Backend {
         (stale && !is_mid_turn(c)) || (self.billing_stale(id, c) && Self::idle_for_restart(c))
     }
 
+    /// Wait until the process of a chat closed for being idle has ended. Err = its message can't go: the app quits (which waits only 2 s for this
+    /// thread, and keeps the message then), the user closed the chat (`chat_stop`), or the process doesn't end.
+    fn wait_rested(&self, c: &ChatRef) -> Result<(), String> {
+        let t = Instant::now();
+        loop {
+            if self.quitting.load(Ordering::Relaxed) { return Err("Catz Code is quitting".into()); }
+            let (alive, rested) = { let g = c.lock().unwrap(); (g.alive, g.rested) };
+            if !rested { return Err(CLOSED_MEANWHILE.into()); }
+            if !alive { return Ok(()); }
+            if t.elapsed() > Duration::from_secs(10) { return Err("Claude for this chat is still closing. Send again in a moment.".into()); }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// `aside`: a message you typed. To a chat mid-turn it goes in at once with a quick side reply (`Chat::inject`, `start_aside`)
     /// instead of waiting in the queue. Board, link and gate sends pass false: they queue behind the turn as before.
     #[allow(clippy::too_many_arguments)]
@@ -992,7 +1013,8 @@ impl Backend {
         if text.is_empty() && images.is_empty() { return Err("Type a message first".into()); }
         let existing = session_id.and_then(|id| self.chats.get(id));
         // Closed for being idle: a new process takes the message, once the old one has ended (never two on one session).
-        if let Some(c) = &existing { let open = c.lock().unwrap().want(); if !open && !crate::chat::Chats::wait_ended(c, Duration::from_secs(10)) { return Err("Claude for this chat is still closing. Send again in a moment.".into()); } }
+        let rested = existing.clone().filter(|c| !c.lock().unwrap().want());
+        if let Some(c) = &rested { self.wait_rested(c)?; }
         let chat = match (session_id, existing) {
             (Some(id), Some(c)) if c.lock().unwrap().alive => {
                 if self.restart_first(id, &c) { self.switch_billing(id, &c)? } else { c }
@@ -1006,7 +1028,10 @@ impl Backend {
                 if !is_dir(&cwd) { return Err("Folder not found for this session".into()); }
                 let (prev_name, prev_mode) = match &prev { Some(p) => { let g = p.lock().unwrap(); (g.name.clone(), Some(g.permission_mode.clone())) } None => (None, None) };
                 let name = prev_name.or(vstr(&chat_meta(id), "name").map(Into::into)).or(known.map(|k| k.name.clone()));
-                self.start_chat(id, true, &cwd, name, mode.or(prev_mode), None, None)?
+                let c = self.start_chat(id, true, &cwd, name, mode.or(prev_mode), None, None)?;
+                // Closed by the user while it started: it stays closed.
+                if rested.is_some_and(|r| !r.lock().unwrap().rested) { self.chat_close_quiet(id); return Err(CLOSED_MEANWHILE.into()); }
+                c
             }
             (None, _) => {
                 let cwd = cwd.unwrap_or("");
@@ -1217,11 +1242,11 @@ impl Backend {
     fn chat_stop(&self, id: &str) -> Option<ChatRef> {
         let removed = self.chats.map.lock().unwrap().remove(id); // map guard dropped here, before we lock the chat
         let mut entry = None;
-        if let Some(c) = &removed { let mut g = c.lock().unwrap(); entry = Some(json!({ "sessionId": id, "cwd": g.cwd, "name": g.name, "startedAt": g.started_at })); g.kill(); }
+        if let Some(c) = &removed { let mut g = c.lock().unwrap(); entry = Some(json!({ "sessionId": id, "cwd": g.cwd, "name": g.name, "startedAt": g.started_at })); g.rested = false; g.kill(); }
         // Put it straight into the cached closed list instead of forcing a full transcript rescan per close:
         // closing many chats in a row used to rescan every project folder each time and the rows flickered.
         if let Some(e) = entry { self.closed.lock().unwrap().add(e); }
-        if removed.as_ref().is_some_and(|c| c.lock().unwrap().rested) { let id = id.to_string(); self.job(move |_| chat_meta_set(&id, json!({ "rested": false }))); }
+        if removed.is_some() { let id = id.to_string(); self.job(move |_| if chat_meta(&id)["rested"] == true { chat_meta_set(&id, json!({ "rested": false })) }); }
         removed
     }
 
@@ -1248,7 +1273,8 @@ impl Backend {
             if c.lock().unwrap().rest(now_ms(), around, procs).is_some() { continue; }
             eprintln!("chat {id}: idle for an hour, its Claude is closed until the next message");
             // For the next start of the dashboard (`reattach_hosts`), unless the chat runs again or was closed by now.
-            if self.chats.get(&id).is_some_and(|n| Arc::ptr_eq(&n, &c)) { chat_meta_set(&id, json!({ "rested": true })); }
+            let same = || self.chats.get(&id).is_some_and(|n| Arc::ptr_eq(&n, &c));
+            if same() { let at = c.lock().unwrap().started_at; chat_meta_set(&id, json!({ "rested": true, "startedAt": at })); if !same() { chat_meta_set(&id, json!({ "rested": false })); } }
             self.poke();
         }
     }
@@ -1279,6 +1305,11 @@ impl Backend {
         }
     }
 
+    /// Chat `id` if its process runs, and isn't being ended for being idle (`Chat::rest`): then a change counts from its next message, like
+    /// for a closed chat. A restart for it would only start a Claude nobody talks to.
+    fn running(&self, id: &str) -> Option<ChatRef> { self.chats.get(id).filter(|c| { let g = c.lock().unwrap(); g.alive && !g.rested }) }
+    fn resting(&self, id: &str) -> Option<ChatRef> { self.chats.get(id).filter(|c| c.lock().unwrap().rested) }
+
     /// Switch a chat's model ("" = default). A running chat switches from its next turn, without restarting.
     pub fn set_chat_model(&self, id: &str, model: &str) {
         if self.demo_chat(id) { return; }
@@ -1291,7 +1322,9 @@ impl Backend {
             let alive = b.chats.get(&id).is_some_and(|c| {
                 let cwd = c.lock().unwrap().cwd.clone();
                 let want = if model.is_empty() { crate::util::default_model_setting(&cwd) } else { Some(model.clone()) };
-                let mut g = c.lock().unwrap(); g.alive && g.set_model(want.as_deref()).is_ok()
+                let mut g = c.lock().unwrap();
+                if g.rested { g.model = want; return true; } // its next process starts with it
+                g.alive && g.set_model(want.as_deref()).is_ok()
             });
             b.toast(if alive { format!("Switched to {label}: it answers from your next message") } else { format!("{label} saved: used when this chat starts again") }, false);
             b.feed_key.lock().unwrap().clear();
@@ -1307,8 +1340,7 @@ impl Backend {
         self.job(move |b| {
             chat_meta_set(&id, json!({ "effort": effort }));
             let label = if effort.is_empty() { "default".to_string() } else { effort.clone() };
-            let c = b.chats.get(&id).filter(|c| c.lock().unwrap().alive);
-            match c {
+            match b.running(&id) {
                 None => b.toast(format!("Effort {label} saved: used when this chat starts again"), false),
                 Some(c) if is_mid_turn(&c) => b.toast(format!("Effort {label} saved: Claude is mid-turn, so it applies the next time this chat starts"), false),
                 Some(c) => match b.restart_chat(&id, &c) {
@@ -1342,8 +1374,7 @@ impl Backend {
     }
     fn save_chat_dirs(&self, id: &str, dirs: Vec<String>) {
         chat_meta_set(id, json!({ "addDirs": dirs }));
-        let c = self.chats.get(id).filter(|c| c.lock().unwrap().alive);
-        match c {
+        match self.running(id) {
             None => self.toast("Folders saved: used when this chat starts again", false),
             Some(c) if is_mid_turn(&c) => self.toast("Folders saved: Claude is mid-turn, so they apply with your next message after this turn", false),
             Some(c) => match self.restart_chat(id, &c) {
@@ -1369,6 +1400,8 @@ impl Backend {
     }
 
 }
+
+const CLOSED_MEANWHILE: &str = "The chat was closed, so your message wasn't sent. Send it again to open the chat.";
 
 /// What the app knows of chat `id` that keeps its process open (`chat::stay_open`). `asking`: the second look at its "done" isn't through.
 fn around_of(snap: &Snapshot, id: &str, ui: Option<&UiSays>, asking: bool, jobs: usize) -> crate::chat::Around {
@@ -1460,8 +1493,9 @@ mod rest_tests {
         for u in [None, Some(UiSays { close_idle: false, ..says.clone() }), Some(UiSays { unsent: Some(one.clone()), ..says.clone() }), Some(UiSays { on_screen: one, ..says.clone() })] {
             *b.ui_says.lock().unwrap() = u.clone(); b.rest_idle(); assert!(!rested(&c), "{u:?}");
         }
-        *b.ui_says.lock().unwrap() = Some(says); b.rest_idle();
-        assert!(rested(&c), "{:?}", crate::chat::stay_open(&c.lock().unwrap().idle_in(b.around(id), None)));
+        // (Looked at again until it is closed, as the app does every minute: on a busy PC a host can answer too late, and then the chat stays open.)
+        let rest = |c: &ChatRef| { let t = Instant::now(); while !rested(c) { b.rest_idle(); assert!(rested(c) || t.elapsed() < Duration::from_secs(20), "{:?}", crate::chat::stay_open(&c.lock().unwrap().idle_in(b.around(id), None))); } };
+        *b.ui_says.lock().unwrap() = Some(says); rest(&c);
         // Sent while the process ends: a new one gets it, with the feed's side replies.
         assert_eq!(b.chat_send_now(Some(id), "and the roof", &[], None, None, None, vec![], None, false), Ok(id.to_string()));
         let n = b.chats.get(id).unwrap();
@@ -1473,16 +1507,49 @@ mod rest_tests {
         let t = Instant::now(); while n.lock().unwrap().busy { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
         { let mut g = n.lock().unwrap(); g.settled_for_test(now_ms() - 61.0 * 60e3); }
         assert_eq!(row(), open);
-        b.rest_idle();
-        assert!(rested(&n) && crate::chat::Chats::wait_ended(&n, Duration::from_secs(20)));
+        rest(&n);
+        assert!(crate::chat::Chats::wait_ended(&n, Duration::from_secs(20)));
         assert_eq!(row(), open);
+        let began = n.lock().unwrap().started_at;
         b.chats.map.lock().unwrap().clear();
         b.reattach_hosts();
         assert_eq!(row(), open);
-        assert_eq!(b.chats.get(id).unwrap().lock().unwrap().name.as_deref(), Some("Walls"));
-        b.chat_close(id);
+        let c = b.chats.get(id).unwrap();
+        { let g = c.lock().unwrap(); assert_eq!((g.name.as_deref(), g.started_at, g.credit), (Some("Walls"), began, false)); }
+        // An ended background job with its id, or a session file whose process id another program has now, doesn't take its row.
+        b.bg_list.lock().unwrap().push(json!({ "sessionId": id, "id": "job", "kind": "background", "state": "stopped" }));
+        fs::create_dir_all(sessions_dir()).unwrap();
+        let (file, me) = (sessions_dir().join("1.json"), std::process::id());
+        let began = crate::chathost::process_started(me).unwrap();
+        fs::write(&file, json!({ "sessionId": id, "pid": me, "procStart": (began - 1).to_string() }).to_string()).unwrap();
+        assert!(!b.is_live_elsewhere(id)); assert_eq!(row(), open);
+        fs::write(&file, json!({ "sessionId": id, "pid": me, "procStart": began.to_string() }).to_string()).unwrap();
+        assert!(b.is_live_elsewhere(id)); assert_eq!(row().map(|r| r.1), Some(false), "really taken up in a terminal");
+        fs::remove_file(&file).unwrap();
+        // What is picked now counts from the next message; no process starts for it.
+        b.set_chat_effort(id, "high"); b.set_chat_model(id, "claude-made-up"); b.set_chat_dirs(id, vec![]); b.set_chat_billing(id, "plan");
+        assert!(super::super::flush_jobs(&b.jobs, Duration::from_secs(20)));
+        assert!(Arc::ptr_eq(&b.chats.get(id).unwrap(), &c) && rested(&c) && c.lock().unwrap().model.as_deref() == Some("claude-made-up"));
+        // While its process ends: a linked chat's message waits, a change starts nothing, and a message typed goes back when the app quits or the user closes the chat.
+        c.lock().unwrap().alive = true;
+        assert_eq!(b.chat_busy(id), Some(true));
+        b.set_chat_effort(id, "low"); assert!(super::super::flush_jobs(&b.jobs, Duration::from_secs(20)));
+        assert!(Arc::ptr_eq(&b.chats.get(id).unwrap(), &c) && rested(&c));
+        let send = || { let b = b.clone(); let t = std::thread::spawn(move || b.chat_send_now(Some(id), "wait", &[], None, None, None, vec![], None, false)); std::thread::sleep(Duration::from_millis(200)); assert!(!t.is_finished()); t };
+        let t = send(); b.quitting.store(true, Ordering::Relaxed);
+        assert_eq!(t.join().unwrap(), Err("Catz Code is quitting".into())); b.quitting.store(false, Ordering::Relaxed);
+        let t = send(); b.chat_close(id);
+        assert_eq!(t.join().unwrap(), Err(CLOSED_MEANWHILE.into()));
         let t = Instant::now(); while chat_meta(id)["rested"] == true { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
         assert!(b.chats.get(id).is_none());
+        // Marked as closed for being idle, but the app ended before its process was told: it runs, so it is an open chat like any other.
+        let id = "11111111-2222-4333-8444-777777777777";
+        b.start_chat(id, false, &cwd, Some("Roof".into()), None, None, Some(vec![])).unwrap();
+        chat_meta_set(id, json!({ "rested": true }));
+        b.chats.map.lock().unwrap().clear();
+        b.reattach_hosts();
+        { let c = b.chats.get(id).unwrap(); let g = c.lock().unwrap(); assert!(g.alive && !g.rested); }
+        assert_eq!(chat_meta(id)["rested"], false);
     }
 }
 

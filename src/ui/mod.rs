@@ -1462,6 +1462,44 @@ mod tests {
         }
         println!("whole way: ok");
     }
+    /// What the window tells the backend for closing idle chats (`Ui::says`).
+    #[cfg(windows)]
+    #[test]
+    fn the_window_says_what_keeps_a_chat_open() { super::in_a_home_of_its_own("ui::tests::says_in_a_home_of_its_own"); }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by the_window_says_what_keeps_a_chat_open, with a home of its own"]
+    fn says_in_a_home_of_its_own() {
+        use super::*;
+        if own_home().is_none() { return; }
+        crate::backend::PASSIVE.store(true, SeqCst);
+        let b = Backend::new(Arc::new(|| {}));
+        let mut app = Ui::new(b.clone());
+        app.sel_restored = true;
+        let set = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<HashSet<_>>();
+        let s = app.says(); assert_eq!((s.close_idle, s.unsent, s.on_screen), (true, Some(set(&[])), set(&[])));
+        // Text, the inspector's boxes, a picture, a file; an emptied box counts for nothing.
+        app.drafts.insert("text".into(), "half".into()); app.drafts.insert("emptied".into(), String::new());
+        for (k, t) in [("reply:reply", "hi"), ("ask:ask", "why"), ("reply:gone", "")] { app.home.state().drafts.insert(k.into(), t.into()); }
+        app.attach.insert("pic".into(), vec![crate::attach::from_bytes(&crate::attach::test_png([1, 2, 3]), "a.png").unwrap()]); app.attach.insert("sent".into(), vec![]);
+        app.att_paths.insert("file".into(), vec![("x".into(), false)]);
+        assert_eq!(app.says().unsent, Some(set(&["text", "reply", "ask", "pic", "file"])));
+        app.att_busy.store(1, SeqCst); assert_eq!(app.says().unsent, None, "a picture is still being read"); app.att_busy.store(0, SeqCst);
+        // A chat in a pane, one of its tabs, one popped out into its own window, the one picked in the sidebar.
+        app.panes.open_new(Sel::Session("pane".into())); app.panes.open_new(Sel::Tab("tab".into(), crate::home_layout::Tab::Code));
+        let out = app.panes.open_new(Sel::Session("out".into())); app.panes.set_float(out, true);
+        app.home.state().sel_chat = Some("picked".into());
+        assert!(app.panes.is_float(out));
+        assert_eq!(app.says().on_screen, set(&["pane", "tab", "out", "picked"]));
+        // Started in the tray: the panes that will open again count until they have.
+        app.prefs.panes.open_new(Sel::Session("later".into()));
+        assert!(!app.says().on_screen.contains("later")); app.sel_restored = false; assert!(app.says().on_screen.contains("later"));
+        // Off, or not known because the settings couldn't be read. Each poll tells the backend.
+        app.poll(); assert!(b.ui_says.lock().unwrap().as_ref().is_some_and(|u| u.close_idle && u.on_screen.contains("pane")));
+        app.prefs.close_idle = false; assert!(!app.says().close_idle); app.prefs.close_idle = true;
+        app.prefs.late = Some(Arc::new(LatePrefs::new(json!({})))); assert!(!app.says().close_idle);
+        println!("whole way: ok");
+    }
     #[test]
     fn the_bars_buttons_never_need_more_than_the_room() {
         use super::{bar_fit, Fit::{self, *}};

@@ -831,15 +831,20 @@ impl Chat {
     /// A message is about to be sent: from here on the process isn't ended for being idle. false = it was, and the message needs a new one.
     pub fn want(&mut self) -> bool { self.wanted = !self.rested; self.wanted }
     /// A chat that was `rested` when the dashboard closed: no process, its next message resumes it.
-    pub fn resting(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>) -> ChatRef {
-        let mut c = Chat::new(session_id, cwd, name, permission_mode, model, add_dirs, 0.0, None, String::new(), 0);
-        (c.alive, c.rested) = (false, true);
+    /// `credit` = its next message is billed to the API key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resting(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>, started_at: f64, credit: bool) -> ChatRef {
+        let mut c = Chat::new(session_id, cwd, name, permission_mode, model, add_dirs, started_at, None, String::new(), 0);
+        (c.alive, c.rested, c.credit) = (false, true, credit);
         Arc::new(Mutex::new(c))
     }
     /// What the feed shows of the process before this one and no transcript has.
     fn carry_on(&mut self, was: &Chat) {
         (self.asides, self.aside_seq, self.tool_times) = (was.asides.clone(), was.aside_seq, was.tool_times.clone());
-        (self.turn_tokens, self.window, self.window_of) = (TurnTokens { open: false, ..was.turn_tokens }, was.window, was.window_of.clone());
+        self.turn_tokens = TurnTokens { open: false, ..was.turn_tokens };
+        // Switched between a model and its `[1m]` meanwhile: the stream's names don't tell the two apart (`window_streamed`), so the old window would stay.
+        let (a, b) = (&self.window_of, &was.window_of);
+        if bare_model(a) != bare_model(b) || a.ends_with("[1m]") == b.ends_with("[1m]") { (self.window, self.window_of) = (was.window, was.window_of.clone()); }
     }
 
     /// No result comes any more for the file calls that have none.
@@ -1629,6 +1634,16 @@ mod tests {
         assert_eq!(c.rest(ms(69), nothing_around(), Some(its_own())), None);
         assert!(c.rested && c.stopping && !c.want());
         assert_eq!(c.rest(ms(70), nothing_around(), Some(its_own())), Some(StayOpen::Ended));
+    }
+
+    /// The context window goes along to the next process, not to the same model with another window.
+    #[test]
+    fn a_resumed_chat_keeps_its_window_unless_its_size_was_switched() {
+        let of = |model: &str, window: Option<u64>| { let mut c = blank(); c.window_of = model.into(); c.window = window; c };
+        let after = |was: &str, now: &str| { let mut c = of(now, documented_window(now)); c.carry_on(&of(was, Some(1_000_000))); (c.window, c.window_of) };
+        assert_eq!(after("claude-sonnet-4-5[1m]", "claude-sonnet-4-5"), (Some(200_000), "claude-sonnet-4-5".into()));
+        assert_eq!(after("claude-sonnet-4-5", "claude-sonnet-4-5[1m]"), (None, "claude-sonnet-4-5[1m]".into()));
+        for now in ["claude-sonnet-4-5[1m]", "", "sonnet"] { assert_eq!(after("claude-sonnet-4-5[1m]", now), (Some(1_000_000), "claude-sonnet-4-5[1m]".into()), "{now}"); }
     }
 
     /// Each reason in the stream, live and from a replay: the same.

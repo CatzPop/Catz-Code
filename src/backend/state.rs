@@ -17,6 +17,14 @@ fn board_level(shown: Level, live: bool, died: bool, sum: Option<&Summary>) -> (
     (Level::Failed, sum.and_then(|x| x.api_error.as_ref()).is_some_and(|(kind, text)| is_limit_stop(kind, text)))
 }
 
+/// Does the process of a file in `sessions_dir()` still run? One that was ended by force leaves its file, and Windows gives its id to another
+/// program later: `procStart` tells them apart.
+pub(super) fn session_runs(s: &Value) -> bool {
+    let pid = s["pid"].as_u64().unwrap_or(0) as u32;
+    let saved = s["procStart"].as_u64().or_else(|| s["procStart"].as_str()?.parse().ok());
+    pid_alive(pid) && saved.zip(crate::chathost::process_started(pid)).is_none_or(|(a, b)| a == b)
+}
+
 /// Background jobs a chat still has running. The lock is let go between pieces (the first look reads the whole transcript).
 pub(super) fn jobs_running(t: &Mutex<Transcripts>, id: &str) -> usize {
     loop { let (n, more) = t.lock().unwrap().jobs_step(id, crate::transcript::STATS_PIECE); if !more { return n; } }
@@ -650,7 +658,8 @@ impl Backend {
     /// Some(true) while the chat is mid-turn (or has a prompt open / input queued), Some(false) when a message may be handed over
     /// (a stopped chat that is still known counts: sending resumes it), None for a chat the dashboard doesn't know.
     pub(super) fn chat_busy(&self, id: &str) -> Option<bool> {
-        if let Some(c) = self.chats.get(id) { if c.lock().unwrap().alive { return Some(is_mid_turn(&c)); } }
+        // (One that is closing for being idle takes no message until its process has ended.)
+        if let Some(c) = self.chats.get(id) { let (alive, rested) = { let g = c.lock().unwrap(); (g.alive, g.rested) }; if alive { return Some(rested || is_mid_turn(&c)); } }
         self.snapshot.read().unwrap().sessions.iter().any(|s| s.session_id == id).then_some(false)
     }
 
@@ -930,7 +939,7 @@ impl Backend {
             let Some(s) = read_json(&p) else { continue };
             let Some(sid) = vstr(&s, "sessionId") else { continue };
             let pid = s["pid"].as_u64().unwrap_or(0) as u32;
-            if !pid_alive(pid) { continue; }
+            if !session_runs(&s) { continue; }
             let kind = vstr(&s, "kind").unwrap_or("interactive");
             let is_bg = kind == "bg" || kind == "background" || s.get("jobId").is_some_and(|j| !j.is_null());
             put(&mut by_id, Sess {
@@ -964,7 +973,7 @@ impl Backend {
         for c in if hold { vec![] } else { self.chats.all() } {
             let g = c.lock().unwrap();
             // Closed for being idle (`Chat::rest`): its row stays as it was. Taken up in a terminal since: that one is shown.
-            if g.rested && !g.alive && by_id.contains_key(&g.session_id) { continue; }
+            if g.rested && !g.alive && by_id.get(&g.session_id).is_some_and(|s| s.live) { continue; }
             let open = g.alive || g.rested;
             let status = if !g.pending.is_empty() { "needs permission" } else if g.busy { "busy" } else if open { "idle" } else { "closed" };
             let prev = by_id.remove(&g.session_id);
