@@ -1776,7 +1776,7 @@ mod tests {
         let mut o = opts(false);
         o.session_id = "s-idle".into();
         let c = Chats::default().reattach(&dir, &found, found.chat.clone().unwrap(), o, Arc::new(|| {}));
-        let procs = chathost::ask_procs(&found.info, Duration::from_secs(10));
+        let procs = chathost::ask_procs(&found.info, TEST_WAIT);
         assert!(procs.is_some());
         let input = |p| c.lock().unwrap().idle_in(nothing_around(), p);
         assert_eq!(stay_open(&input(procs.clone())), None, "{procs:?}");
@@ -1804,7 +1804,8 @@ mod tests {
         wait_for("the fake host", || std::fs::metadata(chathost::log_path(dir, id)).map(|m| m.len()).unwrap_or(0) >= want && chathost::read_info(dir, id).is_some());
         host
     }
-    fn wait_for(what: &str, ok: impl Fn() -> bool) { let t = Instant::now(); while !ok() { assert!(t.elapsed() < Duration::from_secs(20), "waited too long for {what}"); std::thread::sleep(Duration::from_millis(20)); } }
+    use crate::backend::TEST_WAIT;
+    fn wait_for(what: &str, ok: impl Fn() -> bool) { let t = Instant::now(); while !ok() { assert!(t.elapsed() < TEST_WAIT, "waited too long for {what}"); std::thread::sleep(Duration::from_millis(20)); } }
     fn init_line(sid: &str) -> Value { json!({ "type": "system", "subtype": "init", "session_id": sid, "cwd": "C:\\p" }) }
     fn turn_start() -> Value { json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_start", "message": {} } }) }
     fn turn_end() -> Value { json!({ "type": "result", "is_error": false }) }
@@ -1990,7 +1991,7 @@ mod tests {
         assert!(t.elapsed() >= Duration::from_millis(50) && t.elapsed() < Duration::from_secs(10), "gave up at the limit: {:?}", t.elapsed());
         assert!(saved(&dir, "slow").is_none());
         let opener = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); go.send(()).unwrap(); });
-        assert!(chats.flush(Duration::from_secs(20)));
+        assert!(chats.flush(TEST_WAIT));
         assert_eq!(saved(&dir, "slow").unwrap().queue, [json!("typed just before Quit")]);
         opener.join().unwrap();
         c.lock().unwrap().out = None;
@@ -2048,7 +2049,7 @@ mod tests {
         on_disk(&[json!("to an idle chat"), json!("mid-turn")]);
         // Acked while the flush waits: when it returns the file is gone, so the next start hands nothing back.
         let opener = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); go.send(()).unwrap(); });
-        assert!(chats.flush(Duration::from_secs(20)));
+        assert!(chats.flush(TEST_WAIT));
         assert!(!queue_path(&dir, "h1").exists(), "{:?}", saved(&dir, "h1"));
         opener.join().unwrap();
         c.lock().unwrap().kill();

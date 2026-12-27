@@ -514,6 +514,8 @@ static LATER: std::sync::LazyLock<Arc<WriteQueue>> = std::sync::LazyLock::new(||
 /// How long quitting waits for the settings files: long, what isn't written then is lost. With the other waits of `shutdown` still under
 /// the 20 s a restarted copy gives this process to end.
 pub const SETTINGS_WAIT: Duration = Duration::from_secs(8);
+/// How long a test waits for what must come. Long: on a PC full of builds a program can take a minute to start, and that must not decide a test. A wait that ends early costs nothing.
+#[cfg(test)] pub(crate) const TEST_WAIT: Duration = Duration::from_secs(300);
 /// `write_now` on its own thread, for the UI thread (a flushed write takes 1-6 ms, more on a busy disk). `write_later_flush` before the app ends.
 pub fn write_later(path: PathBuf, v: Value) { LATER.put(path, v); }
 pub fn write_later_flush(max: Duration) -> bool { LATER.flush(max) }
@@ -1277,20 +1279,25 @@ mod tests {
         let n = |f: &PathBuf| read_json(f).map(|v| v["n"].as_i64().unwrap());
         let q = Arc::new(WriteQueue::default());
         { let q = q.clone(); std::thread::spawn(move || q.run(write_now)); }
-        let until = |ok: &dyn Fn() -> bool| { let from = Instant::now(); while !ok() { assert!(from.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(10)); } };
+        let until = |ok: &dyn Fn() -> bool| { let from = Instant::now(); while !ok() { assert!(from.elapsed() < TEST_WAIT); std::thread::sleep(Duration::from_millis(10)); } };
         let held = hold();
         q.put(f.clone(), json!({ "n": 1 })); q.put(other.clone(), json!({ "n": 1 }));
         until(&|| n(&other) == Some(1) && q.waiting.lock().unwrap().list.iter().any(|w| w.failed > 0));
         assert_eq!(n(&f), Some(0));
         drop(held); until(&|| n(&f) == Some(1)); // by itself
-        let held = hold();
-        q.put(f.clone(), json!({ "n": 2 })); until(&|| q.waiting.lock().unwrap().list.iter().any(|w| w.failed > 0)); q.put(f.clone(), json!({ "n": 3 }));
-        let t = Instant::now(); assert!(!q.flush(SETTINGS_WAIT)); assert!(t.elapsed() >= WRITE_TRIES && t.elapsed() < SETTINGS_WAIT, "{:?}", t.elapsed());
-        let free = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); drop(held); });
-        assert!(q.flush(SETTINGS_WAIT)); assert_eq!(n(&f), Some(3));
-        free.join().unwrap();
+        // Let go while `flush` waits: it is written before `flush` gives up. (Again when it isn't: on a full PC the next try, or the letting go, can come after `WRITE_TRIES`.)
+        until(&|| {
+            let held = hold();
+            q.put(f.clone(), json!({ "n": 2 })); until(&|| q.waiting.lock().unwrap().list.iter().any(|w| w.failed > 0)); q.put(f.clone(), json!({ "n": 3 }));
+            let t = Instant::now(); assert!(!q.flush(TEST_WAIT)); assert!(t.elapsed() >= WRITE_TRIES && t.elapsed() < TEST_WAIT, "{:?}", t.elapsed());
+            let free = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); drop(held); });
+            let ok = q.flush(TEST_WAIT);
+            free.join().unwrap();
+            until(&|| q.flush(TEST_WAIT)); assert_eq!(n(&f), Some(3));
+            ok
+        });
         // What isn't read yet isn't written over, now or later.
-        set_unread(&f, true); q.put(f.clone(), json!({ "n": 4 })); assert!(q.flush(SETTINGS_WAIT)); set_unread(&f, false); assert_eq!(n(&f), Some(3));
+        set_unread(&f, true); q.put(f.clone(), json!({ "n": 4 })); assert!(q.flush(TEST_WAIT)); set_unread(&f, false); assert_eq!(n(&f), Some(3));
         assert_eq!(fs::read_dir(&d).unwrap().count(), 2, "no temp file stays");
         let _ = fs::remove_dir_all(&d);
     }

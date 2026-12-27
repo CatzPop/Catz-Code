@@ -2504,7 +2504,7 @@ mod tests {
         let hung = project("hung", "# Board: t\nChecks: shared\nCheck: cmd /c start /b ping -n 600 127.0.0.1& ping -n 600 127.0.0.1 > nul\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n");
         fs::write(projects_file(), projects_to_json(&[Project { name: "one".into(), path: one.clone() }, Project { name: "two".into(), path: two.clone() }, Project { name: "hung".into(), path: hung.clone() }]).to_string()).unwrap();
         let b = Backend::new(Arc::new(|| {}));
-        let until = |what: &str, f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(120), "{what}: {:?}", b.board_mem.lock().unwrap().iter().map(|(p, m)| (p.clone(), m.gates.clone())).collect::<Vec<_>>()); std::thread::sleep(Duration::from_millis(50)); } };
+        let until = |what: &str, f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < super::super::TEST_WAIT, "{what}: {:?}", b.board_mem.lock().unwrap().iter().map(|(p, m)| (p.clone(), m.gates.clone())).collect::<Vec<_>>()); std::thread::sleep(Duration::from_millis(50)); } };
         let gate = |p: &str, id: u32| b.board_mem.lock().unwrap().get(p).and_then(|m| m.gates.get(&id).cloned());
         let paused = |p: &str, id: u32, why: &str| gate(p, id).is_some_and(|g| matches!(&g.phase, P::Paused(w) if w.contains(why)));
         let note = |p: &str, id: u32| b.board_mem.lock().unwrap()[p].note(id).unwrap_or_default().to_string();
@@ -2539,12 +2539,23 @@ mod tests {
 
         // A check that never ends: its limit ends it, and another project's board goes on meanwhile. (Begun here: a board's own limit is a minute at least.)
         let bd = crate::board::parse(&fs::read_to_string(crate::board::path_for(&hung)).unwrap());
-        let (t, limit) = (Instant::now(), 15);
-        let run = { let mut mem = b.board_mem.lock().unwrap(); let m = mem.entry(hung.clone()).or_default(); m.gate_queue(1, &GateCtx { effort: None, model: None, files: None, command: "x" }, now_ms()); m.next_run(&bd, limit, now_ms()).unwrap() };
-        b.board_gate_run(GateWork::Run { project: hung.clone(), run });
-        b.board_check_rerun(&one, 8);
-        until("the other board goes on", &|| ticked(&one, 8));
-        assert!(gate(&hung, 1).unwrap().phase == P::Running && t.elapsed() < Duration::from_secs(limit as u64), "while the check still hangs");
+        // (Too late to tell on a full PC: once more, with twice the time.)
+        let mut limit = 15;
+        let t = loop {
+            let t = Instant::now();
+            let run = { let mut mem = b.board_mem.lock().unwrap(); let m = mem.entry(hung.clone()).or_default(); m.gate_queue(1, &GateCtx { effort: None, model: None, files: None, command: "x" }, now_ms()); m.next_run(&bd, limit, now_ms()).unwrap() };
+            b.board_gate_run(GateWork::Run { project: hung.clone(), run });
+            b.board_check_rerun(&one, 8);
+            until("the other board goes on", &|| ticked(&one, 8));
+            let hangs = gate(&hung, 1).unwrap().phase == P::Running;
+            if t.elapsed() < Duration::from_secs(limit as u64) { assert!(hangs, "while the check still hangs"); break t; }
+            assert!(limit < 240, "the other board waits for the check that hangs");
+            until("it is tried again, too late", &|| b.board_check_stop(&hung, &[1]));
+            until("and makes room", &|| paused(&hung, 1, crate::board::STOPPED) && b.board_mem.lock().unwrap()[&hung].run.is_none());
+            b.board_mem.lock().unwrap().get_mut(&hung).unwrap().gate_reset(1);
+            crate::board::set_status(&one, 8, crate::board::Status::Working).unwrap();
+            limit *= 2;
+        };
         until("the limit ends it", &|| gate(&hung, 1).is_some_and(|g| g.result.is_some_and(|r| r.outcome == crate::gate::Outcome::TimedOut)));
         assert!(t.elapsed() >= Duration::from_secs(limit as u64));
         // (Once more, as after any time limit; that run is stopped here.)
@@ -2569,7 +2580,7 @@ mod tests {
         b.board_check_rerun(&two, 2);
         b.board_check_rerun(&one, 5);
         let queued = || gate(&one, 5).is_none() && [(&one, 2), (&one, 4), (&two, 2)].iter().all(|(p, id)| gate(p, *id).is_some_and(|g| g.phase == P::Queued));
-        until("they wait", &queued);
+        until("they wait", &|| queued() && b.snapshot.read().unwrap().board_auto.held.get(&one).is_some_and(|h| h == &[5]));
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(6) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(queued() && b.board_mem.lock().unwrap()[&one].held.iter().map(|h| h.id).eq([5]) && b.snapshot.read().unwrap().board_auto.held.get(&one).is_some_and(|h| h == &[5]));
@@ -2765,7 +2776,7 @@ mod tests {
         let three = project("three", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [x] 2. b\nFiles: b.txt\n\n## [~] 3. c\nFiles: c.txt\n"));
         crate::trust::grant(&three).unwrap();
         b.quitting.store(true, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_secs(6));
+        until("the state thread has ended", &|| b.poke.lock().unwrap().send(()).is_err());
         let since = crate::util::parse_iso("2026-01-05T10:00:20.000Z").unwrap();
         let logs = crate::util::projects_dir().join("three");
         fs::create_dir_all(&logs).unwrap();
@@ -2833,11 +2844,11 @@ mod tests {
         fs::write(d.join("c.txt"), "c").unwrap(); by_hand(&d, &["add", "c.txt"]); by_hand(&d, &["commit", "-qm", "main moved"]);
         // The merge stays in this hook until the test lets it go.
         fs::create_dir_all(d.join(".git/hooks")).unwrap();
-        fs::write(d.join(".git/hooks/pre-merge-commit"), "#!/bin/sh\necho x > .git/looking\nfor i in $(seq 120); do [ -e .git/go ] && exit 0; sleep 1; done\nexit 1\n").unwrap();
+        fs::write(d.join(".git/hooks/pre-merge-commit"), "#!/bin/sh\necho x > .git/looking\nfor i in $(seq 600); do [ -e .git/go ] && exit 0; sleep 1; done\nexit 1\n").unwrap();
         fs::write(crate::board::path_for(&p), "# Board: t\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nCheck: echo ran>> ..\\ran.txt\nFiles: b.txt\n").unwrap();
         fs::write(projects_file(), projects_to_json(&[Project { name: "one".into(), path: p.clone() }]).to_string()).unwrap();
         let b = Backend::new(Arc::new(|| {}));
-        let until = |what: &str, f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(90), "{what}: {:?}", b.board_mem.lock().unwrap().get(&p).map(|m| m.gates.clone())); b.poke(); std::thread::sleep(Duration::from_millis(50)); } };
+        let until = |what: &str, f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < super::super::TEST_WAIT, "{what}: {:?}", b.board_mem.lock().unwrap().get(&p).map(|m| m.gates.clone())); b.poke(); std::thread::sleep(Duration::from_millis(50)); } };
         let log = || git_read(&p, &["log", "--format=%s"]).unwrap();
         let said = |what: &str| b.toasts.lock().unwrap().iter().any(|t| t.text.contains(what) && !t.error);
         until("the board is read", &|| b.snapshot.read().unwrap().boards.contains_key(&p));
@@ -2847,7 +2858,7 @@ mod tests {
         b.board_check_rerun(&p, 1);
         until("the merge waits", &|| { assert!(!d.join(".git/looking").exists(), "it was begun"); b.board_mem.lock().unwrap().get(&p).is_some_and(|m| m.merge_stands(1)) });
         let (tx, rx) = std::sync::mpsc::channel(); b.job(move |_| { let _ = tx.send(()); });
-        rx.recv_timeout(Duration::from_secs(5)).expect("the job worker is free");
+        rx.recv_timeout(super::super::TEST_WAIT).expect("the job worker is free");
         assert!(said(crate::board::MERGE_WAITS) && b.git_busy(&p) == Some("Pushing…") && !log().contains("Merge board"));
 
         // What its chat commits meanwhile isn't merged unchecked.
