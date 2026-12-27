@@ -6,7 +6,7 @@
 use crate::backend::Level;
 use crate::util::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -48,7 +48,7 @@ pub fn save(s: &Settings) {
 
 /// One thing worth a push.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Alert { /** The chat id; for a board its project's path. */ pub id: String, pub project: String, pub title: String, pub board: bool }
+pub struct Alert { /** The chat id; for a board its project's path. */ pub id: String, pub project: String, /** the chat's name; for a board the error in its file that stopped it ("" = it paused) */ pub title: String, pub board: bool }
 
 /// Pure rule: an alert for every chat whose level just became `You` (it was something else before).
 /// A chat seen for the first time never alerts (so a restart or enabling doesn't flood). Ids that vanished are forgotten.
@@ -86,6 +86,12 @@ pub fn message(alerts: &[Alert], show_names: bool) -> (String, String) {
             chats.iter().map(|a| if a.title.is_empty() { format!("{} needs you", a.project) } else { format!("{}: {} needs you", a.project, a.title) }).collect::<Vec<_>>().join("\n")
         } else if chats.len() == 1 { "A chat needs you".into() } else { format!("{} chats need you", chats.len()) });
     }
+    let (boards, broken): (Vec<&Alert>, Vec<&Alert>) = boards.into_iter().partition(|a| a.title.is_empty());
+    if !broken.is_empty() {
+        parts.push(if show_names {
+            broken.iter().map(|a| format!("Board stopped: {}: {}", a.project, a.title)).collect::<Vec<_>>().join("\n")
+        } else if broken.len() == 1 { "A board is stopped by an error in its file".into() } else { format!("{} boards are stopped by an error in their file", broken.len()) });
+    }
     if !boards.is_empty() {
         parts.push(if show_names {
             boards.iter().map(|a| format!("Board paused: {}", a.project)).collect::<Vec<_>>().join("\n")
@@ -97,7 +103,7 @@ pub fn message(alerts: &[Alert], show_names: bool) -> (String, String) {
 /// Whether a post may go out now (at most one per `MIN_GAP`).
 fn gap_ok(last: Option<Instant>, now: Instant) -> bool { last.is_none_or(|l| now.duration_since(l) >= MIN_GAP) }
 
-struct State { chats: HashMap<String, Level>, boards: HashMap<String, bool>, last_post: Option<Instant>, /** Alerts not sent yet. */ waiting: Vec<Alert>, settings: Settings, loaded: Instant }
+struct State { chats: HashMap<String, Level>, boards: HashMap<String, bool>, /** Boards that an error in their file stops (project paths). */ broken: HashSet<String>, last_post: Option<Instant>, /** Alerts not sent yet. */ waiting: Vec<Alert>, settings: Settings, loaded: Instant }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -111,15 +117,15 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 impl State {
-    fn new(settings: Settings) -> State { State { chats: HashMap::new(), boards: HashMap::new(), last_post: None, waiting: vec![], settings, loaded: Instant::now() } }
+    fn new(settings: Settings) -> State { State { chats: HashMap::new(), boards: HashMap::new(), broken: HashSet::new(), last_post: None, waiting: vec![], settings, loaded: Instant::now() } }
 
     /// Pure rule: what to post now. Inside the gap the new alerts wait; one whose chat no longer needs the user
     /// (or whose board runs again, or that got switched off in the settings) is dropped.
     fn due(&mut self, new: Vec<Alert>, now: Instant) -> Vec<Alert> {
-        for a in new { if !self.waiting.iter().any(|w| w.board == a.board && w.id == a.id) { self.waiting.push(a); } }
-        let State { chats, boards, waiting, settings, .. } = self;
+        for a in new { if !self.waiting.iter().any(|w| w.board == a.board && w.id == a.id && w.title.is_empty() == a.title.is_empty()) { self.waiting.push(a); } }
+        let State { chats, boards, broken, waiting, settings, .. } = self;
         let on = settings.usable();
-        waiting.retain(|a| on && if a.board { settings.boards && boards.get(&a.id) == Some(&true) } else { chats.get(&a.id) == Some(&Level::You) });
+        waiting.retain(|a| on && if a.board { settings.boards && if a.title.is_empty() { boards.get(&a.id) == Some(&true) } else { broken.contains(&a.id) } } else { chats.get(&a.id) == Some(&Level::You) });
         if self.waiting.is_empty() || !gap_ok(self.last_post, now) { return vec![]; }
         self.last_post = Some(now);
         std::mem::take(&mut self.waiting)
@@ -130,8 +136,12 @@ impl State {
         self.due(new, now)
     }
 
-    fn boards_at(&mut self, boards: &[(String, String, bool)], now: Instant) -> Vec<Alert> {
-        let new = board_alerts(&mut self.boards, boards);
+    fn boards_at(&mut self, boards: &[(String, String, bool)], now: Instant) -> Vec<Alert> { self.boards_with(boards, &[], HashSet::new(), now) }
+    /// `stopped` = the boards to tell now, `broken` = all that an error stops.
+    fn boards_with(&mut self, boards: &[(String, String, bool)], stopped: &[(String, String, String)], broken: HashSet<String>, now: Instant) -> Vec<Alert> {
+        self.broken = broken;
+        let mut new = board_alerts(&mut self.boards, boards);
+        new.extend(stopped.iter().map(|(path, project, error)| Alert { id: path.clone(), project: project.clone(), title: error.clone(), board: true }));
         self.due(new, now)
     }
 }
@@ -142,9 +152,10 @@ pub fn tick(chats: &[(String, String, String, Level)]) {
     send(alerts, &s);
 }
 
-/// Call on every snapshot: (project path, project name, board paused). Posts once when a board pauses (only if "boards" is on).
-pub fn tick_boards(boards: &[(String, String, bool)]) {
-    let (alerts, s) = with_state(|st| (st.boards_at(boards, Instant::now()), st.settings.clone()));
+/// Call on every snapshot: (project path, project name, board paused). Posts once when a board pauses (only if "boards" is on), and for each of
+/// `stopped` = (project path, project name, error in its file), told once by the caller. `broken` = every board that an error stops now.
+pub fn tick_boards(boards: &[(String, String, bool)], stopped: &[(String, String, String)], broken: HashSet<String>) {
+    let (alerts, s) = with_state(|st| (st.boards_with(boards, stopped, broken, Instant::now()), st.settings.clone()));
     send(alerts, &s);
 }
 
@@ -270,6 +281,23 @@ mod tests {
             // Turned back on later: the old alert isn't sent.
             (st.settings.enabled, st.settings.boards) = (true, true);
             assert!(st.chats_at(&[row("a", Level::You)], at(40)).is_empty(), "{end}");
+        }
+    }
+    #[test] fn a_board_stopped_by_an_error_is_sent_with_it() {
+        let (mut st, t) = (state(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        let (bad, both) = ([("x".to_string(), "Shop".to_string(), "Step 2 appears twice".to_string())], HashSet::from(["x".to_string()]));
+        // Also one that was paused already, and at the first sight after a start: the caller says when.
+        let got = st.boards_with(&[board("x", true)], &bad, both.clone(), t);
+        assert_eq!(message(&got, true).1, "Board stopped: Shop: Step 2 appears twice");
+        assert_eq!(message(&got, false).1, "A board is stopped by an error in its file");
+        assert!(st.boards_with(&[board("x", true)], &[], both.clone(), at(20)).is_empty(), "sent once");
+        // Inside the gap it waits; right again meanwhile: nothing goes out.
+        for fixed in [false, true] {
+            st.last_post = Some(at(30));
+            assert!(st.boards_with(&[board("x", false)], &bad, both.clone(), at(31)).is_empty());
+            assert!(st.chats_at(&[], at(35)).is_empty());
+            assert_eq!(st.boards_with(&[board("x", false)], &[], if fixed { HashSet::new() } else { both.clone() }, at(41)).len(), !fixed as usize);
         }
     }
     #[test] fn settings_default_off_and_url_check() {

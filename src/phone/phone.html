@@ -133,7 +133,7 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .cl2 { margin:1px 0 0 17px; font-size:12px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } .cl2.mono { font-family:var(--mono); font-size:11.5px; } .cl2.why { color:var(--dim); white-space:normal; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 .ask { margin:7px 0 2px 17px; } .ask pre { font:12px var(--mono); background:rgba(0,0,0,.35); border-radius:7px; padding:7px 9px; margin:0 0 7px; white-space:pre-wrap; overflow-wrap:anywhere; } /* no max-height: Allow sits under it, so nothing may be clipped (the text is 150 characters at most) */
 .ask .row { margin-top:0; }
-.pp { font-size:11.5px; font-weight:700; padding:1px 7px; border-radius:7px; white-space:nowrap; } .pp.y { color:var(--you); background:rgba(245,185,66,.14); } .pp.b { color:var(--busy); background:rgba(90,169,255,.13); }
+.pp { font-size:11.5px; font-weight:700; padding:1px 7px; border-radius:7px; white-space:nowrap; } .pp.y { color:var(--you); background:rgba(245,185,66,.14); } .pp.b { color:var(--busy); background:rgba(90,169,255,.13); } .pp.r { color:var(--bad); background:rgba(255,93,93,.14); }
 .turnend { height:14px; }
 .qchips { display:flex; flex-wrap:wrap; gap:6px; margin:4px 0 0; } .qpair { display:flex; border:1px solid var(--line); border-radius:8px; background:var(--panel); max-width:100%; } .qchip, .qmore { border:0; background:none; color:var(--dim); font-size:13px; padding:6px 4px 6px 10px; } .qchip { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .qmore { padding:6px 9px 6px 5px; color:var(--faint); }
 .more { display:block; width:100%; border:0; background:none; color:var(--dim); font-size:13px; padding:6px 0 8px; text-align:left; padding-left:17px; }
@@ -620,6 +620,7 @@ function chatsTab(top, body, r) {
   if (nClosed) { const c = el("button", "fchip end" + (prefs.closed ? " on" : ""), "Closed"); c.append(el("i", null, String(nClosed))); c.title = "Show closed chats too"; c.onclick = () => { prefs.closed = !prefs.closed; savePrefs(); renderTab(true); }; chips.append(c); }
   const mb = top.querySelector(".minibox"); mb.replaceChildren();
   if (state.stuck) mb.append(el("div", "notice bad", state.stuck));
+  mb.append(...brokenNotes());
   if (state.pause) mb.append(el("div", "notice", "Board starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%."));
   if (state.lowMem) mb.append(el("div", "notice", "Board starts and checks wait for memory: the PC has " + state.lowMem + " left."));
   const cur = r.v === "chat" ? r.id : null, m = body;
@@ -665,7 +666,7 @@ function chatsTab(top, body, r) {
     for (const g of full.concat(idle)) {
       if (g === idle[0]) {
         const q = el("div", "qcap"); q.append(el("span", null, "No chats"), el("span", "n", "· " + idle.length), el("span", "n", prefs.quietFolded ? "▸" : "▾")); q.onclick = () => { prefs.quietFolded = !prefs.quietFolded; savePrefs(); renderTab(true); }; m.append(q);
-        if (!prefs.quietFolded) { const cs = el("div", "qchips"); for (const x of idle) { const c = el("button", "qchip", x.name); c.onclick = () => { newArea = ""; location.hash = "#new:" + encodeURIComponent(x.path); }; const mo = el("button", "qmore", "⋯"); mo.setAttribute("aria-label", "Areas, plan and board of " + x.name); mo.onclick = () => projectSheet(x.path); const p = el("span", "qpair"); p.append(c, mo); cs.append(p); } m.append(cs); }
+        if (!prefs.quietFolded) { const cs = el("div", "qchips"); for (const x of idle) { const c = el("button", "qchip", x.name); if (brokenAt(x.key)) { c.style.color = "var(--bad)"; c.title = BROKEN_SAYS; } c.onclick = () => { newArea = ""; location.hash = "#new:" + encodeURIComponent(x.path); }; const mo = el("button", "qmore", "⋯"); mo.setAttribute("aria-label", "Areas, plan and board of " + x.name); mo.onclick = () => projectSheet(x.path); const p = el("span", "qpair"); p.append(c, mo); cs.append(p); } m.append(cs); }
       }
       if (!g.list.length) continue;
       const cnt = { need: 0, work: 0, wait: 0, done: 0, closed: 0 }; g.list.forEach(s => { cnt[statusOf(s)]++; });
@@ -676,6 +677,7 @@ function chatsTab(top, body, r) {
       // Two labelled pills at most, as on the PC: needs you, working.
       const pc = el("span", "pcnt"); const both = cnt.need && cnt.work; // numbers only when both show: no room for the words
       if (cnt.need) pc.append(el("span", "pp y", cnt.need + (both ? "" : cnt.need === 1 ? " needs you" : " need you"))); if (cnt.work) pc.append(el("span", "pp b", cnt.work + (both ? "" : " working")));
+      if (brokenAt(g.key)) { dot.style.background = "var(--bad)"; const k = el("span", "pp r", both ? "!" : "board error"); k.title = BROKEN_SAYS; pc.prepend(k); }
       const nNew = g.list.filter(s => s.unseen).length;
       if (!isOpen && g.list.length) pc.append(el("span", null, "▸")); ph.append(pc);
       if (nNew) { const k = el("span", "pnew", nNew + " new"); k.title = nNew + " finished chat" + (nNew > 1 ? "s" : "") + " you haven't looked at yet"; ph.append(k); }
@@ -924,6 +926,10 @@ const CHK = { running: "running", queued: "waiting its turn", reviewing: "passed
 const boardCol = {}, boardPick = {}; // board path -> the column opened by hand; the step whose card is open
 let followed = "";
 if (!prefs.plans) prefs.plans = {};
+// Boards that run by themselves and stand still because of an error in their file: one notice each, a tap opens the board.
+const BROKEN_SAYS = "The board stands still because of an error in its BOARD.md";
+function brokenAt(key) { return (state.boards || []).some(b => b.broken && pkey(b.path) === key); }
+function brokenNotes() { return (state.boards || []).filter(b => b.broken).map(b => { const d = el("div", "notice bad", b.project + ": the board stands still, nothing starts until its BOARD.md is fixed: " + b.broken); d.style.cursor = "pointer"; d.onclick = () => { prefs.board = b.path; savePrefs(); setTab("board"); location.hash = "#board"; }; return d; }); }
 function curBoard() { const bs = state.boards || []; return bs.find(x => pkey(x.path) === pkey(prefs.board) && x.total) || bs.find(x => !x.closed && x.done < x.total) || bs.find(x => !x.closed && x.total) || bs[0]; }
 // The plan picked on a board (null = all of them, also once that plan has nothing left in the list).
 function planOf(b) { const n = prefs.plans[pkey(b.path)]; return n != null && b.stages.some(st => st.feature === n) ? n : null; }
@@ -1111,6 +1117,7 @@ function homeTab(m) {
   const open = (id) => () => { location.hash = "#" + encodeURIComponent(id); };
   // On a wide screen these stand on top of the tree beside it.
   if (state.stuck && !wide()) w.append(el("div", "notice bad", state.stuck));
+  if (!wide()) w.append(...brokenNotes());
   const mine = wide() ? [] : yourTurn();
   if (mine.length) { cap1("Your turn"); mine.forEach(s => w.append(row(s, false, { flat: true, where: true }))); }
   const live = (col, on) => (x) => { const s = by[x.id]; return s ? line({ dot: col, live: on, title: s.name, where: s.project, sub: x.text, age: age(s.ts), open: open(x.id) }) : null; };

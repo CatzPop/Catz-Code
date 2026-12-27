@@ -448,9 +448,11 @@ impl Backend {
                 (k.clone(), q)
             })
         }).collect();
+        let errors = b.board_errors.lock().unwrap().to_json();
         write_json(&board_auto_file(), &json!({
             "boards": all.iter().map(|(k, v)| (k.clone(), json!({ "mode": v.0, "model": v.1 }))).collect::<serde_json::Map<String, Value>>(),
             "queue": queue,
+            "errors": errors,
         }));
         });
     }
@@ -501,6 +503,7 @@ impl Backend {
             }),
             (board_auto_file(), |b, v| {
                 { let mut on = b.board_auto.lock().unwrap(); for (k, x) in board_auto_from(v) { on.entry(k).or_insert(x); } }
+                b.board_errors.lock().unwrap().merge_under(board_ops::BoardErrors::from_json(&v["errors"]));
                 { let mut m = b.board_mem.lock().unwrap(); merge_board_mem(&mut m, board_mem_from(&json!({}), v)); set_unread(&board_auto_file(), false); }
                 b.board_auto_save();
             }),

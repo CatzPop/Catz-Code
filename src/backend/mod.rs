@@ -283,6 +283,8 @@ pub struct BoardAuto {
     pub trust_waits: HashMap<String, std::collections::BTreeMap<u32, Option<crate::git::Far>>>,
     /// Wrap-up notes of finished stages (written on the API key, never into BOARD.md): project path -> `board::stage_key` -> note.
     pub wraps: HashMap<String, HashMap<String, String>>,
+    /// Boards that run by themselves and stand still because their file has had an error for over a minute (`BoardErrors`): project path -> the error.
+    pub broken: HashMap<String, String>,
 }
 
 impl BoardAuto {
@@ -606,6 +608,8 @@ pub struct Backend {
     board_auto: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
     /// What the automation remembers per board. In memory only: a restart starts nothing unasked.
     board_mem: BoardLock<HashMap<String, crate::board::AutoMem>>,
+    /// The errors in the files of the boards that run by themselves. The told ones are saved in `board-auto.json`.
+    board_errors: Mutex<board_ops::BoardErrors>,
     /// Goes up with each turn of the state thread's loop, and with each start and end of a job (`Watch`).
     look_beat: AtomicU64,
     job_beat: AtomicU64,
@@ -755,6 +759,7 @@ impl Backend {
             boards: Mutex::new(Default::default()),
             board_auto: Mutex::new(board_auto_from(&auto)),
             board_mem: BoardLock::new(board_mem_from(&checks, &auto)),
+            board_errors: Mutex::new(board_ops::BoardErrors::from_json(&auto["errors"])),
             look_beat: AtomicU64::new(0), job_beat: AtomicU64::new(0), stuck: Mutex::new(None), merging: AtomicBool::new(false), outbox: Default::default(),
             board_override: AtomicU64::new(0),
             low_mem: Mutex::new(None),

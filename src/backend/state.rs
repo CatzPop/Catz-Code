@@ -1250,7 +1250,9 @@ impl Backend {
         let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
         let board_unverified = unverified_steps(&boards, &board_tasks, &all_meta);
         prof.mark("board-tasks");
-        let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, hold || !meta_known || !projects_known || boards_unread());
+        let held_look = hold || !meta_known || !projects_known || boards_unread();
+        let (mut board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, held_look);
+        let stopped = self.board_errors_tick(&boards, &mut board_auto, now, held_look);
         prof.mark("board-auto");
         // A step chat whose check or review is under way shows as working (after the boards read it: they still see it finished).
         for (path, chats) in &board_chats {
@@ -1371,6 +1373,7 @@ impl Backend {
             a.pause.map(|p| ((p.pct * 10.0) as i64, p.weekly, p.until.map(|u| u as i64))).hash(&mut h);
             a.low_mem.map(|l| l.free >> 30).hash(&mut h); // (whole GB: the number moves all the time)
             let mut held: Vec<_> = a.held.iter().collect(); held.sort(); held.hash(&mut h);
+            let mut broken: Vec<_> = a.broken.iter().collect(); broken.sort(); broken.hash(&mut h);
             let mut tw: Vec<_> = a.trust_waits.iter().collect(); tw.sort(); tw.hash(&mut h);
             let mut at: Vec<(&String, u32, i64)> = a.held_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); at.sort(); at.hash(&mut h);
             let mut res: Vec<(&String, u32, i64)> = a.resume_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); res.sort(); res.hash(&mut h);
@@ -1392,6 +1395,8 @@ impl Backend {
         let project_name = |cwd: &str| project_key(&snap.projects, cwd).and_then(|k| snap.projects.iter().find(|p| p.path == k)).map(|p| p.name.clone()).unwrap_or_default();
         let alert_chats: Vec<(String, String, String, Level)> = snap.sessions.iter().filter(|s| s.live).map(|s| (s.session_id.clone(), project_name(&s.cwd), s.name.clone(), s.level)).collect();
         let alert_boards: Vec<(String, String, bool)> = snap.board_auto.on.iter().map(|p| (p.clone(), project_name(p), snap.board_auto.trust_waits.contains_key(p) || snap.board_auto.checks.get(p).is_some_and(|m| m.values().any(|c| matches!(c.phase, crate::board::CheckPhase::Paused(_)))))).collect();
+        let broken_now: HashSet<String> = snap.board_auto.broken.keys().cloned().collect();
+        let stopped: Vec<(String, String, String)> = stopped.into_iter().map(|(p, e)| { let n = project_name(&p); let n = if n.is_empty() { basename(&p) } else { n }; (p, n, e) }).collect();
         let n_shown = snap.sessions.len();
         *self.snapshot.write().unwrap() = Arc::new(snap);
         prof.mark("sig");
@@ -1403,7 +1408,8 @@ impl Backend {
         prof.done("state", &format!("sessions={} looked={n_looked} shown={n_shown} repaint={moved} by={by} notices={notices}", sessions.len()));
         // The automation's decisions, now that the snapshot they were made from is the current one.
         if hold { return; }
-        if !PASSIVE.load(Ordering::Relaxed) { crate::notify::tick(&alert_chats); crate::notify::tick_boards(&alert_boards); }
+        if !PASSIVE.load(Ordering::Relaxed) { crate::notify::tick(&alert_chats); crate::notify::tick_boards(&alert_boards, &stopped, broken_now); }
+        for (_, name, error) in &stopped { self.toast(board_ops::board_stopped_text(name, error), true); }
         for (project, list) in starts { self.board_start_job(&project, list, false); }
         for (project, id) in continues { self.board_retry(&project, id, None, None); }
         for w in gate_work { self.board_gate_run(w); }

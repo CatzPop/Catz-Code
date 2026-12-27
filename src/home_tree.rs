@@ -100,6 +100,9 @@ pub fn summary_pieces(p: &ProjectBox) -> Vec<(String, Status)> {
     v
 }
 
+/// The hover's first line on a project whose board an error stopped.
+fn broken_tip(broken: &Option<String>) -> String { broken.as_ref().map(|e| format!("The board stands still, nothing starts until its BOARD.md is fixed: {e}\n")).unwrap_or_default() }
+
 // ---------- painting helpers
 fn fit(p: &Painter, text: &str, font: FontId, color: Color32, w: f32, rows: usize) -> Arc<Galley> {
     let mut job = LayoutJob::simple(text.to_owned(), font, color, w.max(8.0));
@@ -473,10 +476,10 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let rsp = ui.interact(r, idb.with(("project", &pb.path)), if pb.path.is_empty() || pb.quiet { Sense::click() } else { Sense::click_and_drag() }).on_hover_cursor(CursorIcon::PointingHand);
         let hot = rsp.hovered() || rsp.contains_pointer();
         let cy = r.center().y;
-        let top = if pb.needs > 0 { YOU } else if pb.working > 0 { BUSY } else if pb.waiting > 0 { crate::look::CYAN } else { DONE };
+        let top = if pb.broken.is_some() { BAD } else if pb.needs > 0 { YOU } else if pb.working > 0 { BUSY } else if pb.waiting > 0 { crate::look::CYAN } else { DONE };
         // selected: a soft fill (the alert is the "needs you" pill, not an outline)
         if pb.selected || hot { p.rect_filled(r, 6.0 * k, white(if pb.selected { 0.08 } else { 0.045 })); }
-        if pb.needs > 0 { p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 7.0 * k, alpha(top, 0.14)); }
+        if pb.needs > 0 || pb.broken.is_some() { p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 7.0 * k, alpha(top, 0.14)); }
         p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 4.0 * k, top);
         // right end: the git words, then ("+ chat" while the pointer is on the row, then) the "needs you" / "working" pills right-aligned before them.
         // The git words stay put on hover: moving them would put "+ chat" under a click meant for them.
@@ -486,7 +489,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let name_w = p.layout_no_wrap(name.to_string(), semibold(12.5 * k), *TEXT).size().x + 1.0;
         let pill_font = semibold(PPILL_FONT * k);
         let pills_w = |short: bool| -> (Vec<(Arc<Galley>, Color32)>, f32) {
-            let gs: Vec<(Arc<Galley>, Color32)> = project_pills(pb, short).into_iter().map(|(t, s)| { let c = status_color(s, false); (p.layout_no_wrap(t, pill_font.clone(), c), c) }).collect();
+            let gs: Vec<(Arc<Galley>, Color32)> = project_pills(pb, short).into_iter().map(|(t, s, bad)| { let c = status_color(s, bad); (p.layout_no_wrap(t, pill_font.clone(), c), c) }).collect();
             let w = gs.iter().map(|(g, _)| g.size().x + (2.0 * PPILL_PAD + PPILL_GAP) * k).sum();
             (gs, w)
         };
@@ -535,7 +538,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
                 if bsp.clicked() { if let Some(a) = layout.action_for(&hit) { out.push(a); } }
             }
         }
-        let rsp = if hot { rsp.on_hover_text(format!("{}\n{}", summary_pieces(pb).iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" · "), pb.path)) } else { rsp };
+        let rsp = if hot { rsp.on_hover_text(format!("{}{}\n{}", broken_tip(&pb.broken), summary_pieces(pb).iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" · "), pb.path)) } else { rsp };
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Project(pb.path.clone())) { out.push(a); } }
         if rsp.dragged() { ui.set_cursor_icon(CursorIcon::Grabbing); proj_drag = Some(pb.path.clone()); }
         if rsp.drag_stopped() { proj_drop = ui.input(|i| i.pointer.latest_pos()).map(|q| (pb.path.clone(), q.y - off.y)); }
@@ -775,14 +778,14 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     for q in &layout.quiet {
         let r = rr(q.rect);
         if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("quiet", &q.project)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("No chats here yet. Click to start a chat in this project; right-click for more.");
+        let rsp = ui.interact(r, idb.with(("quiet", &q.project)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{}No chats here yet. Click to start a chat in this project; right-click for more.", broken_tip(&q.broken)));
         // a small chip: grey dot + dim name (chip_w leaves 13 px left of the name, 6 px right)
         let hv = rsp.hovered();
         p.rect_filled(r, 6.0 * k, if hv { white(0.07) } else { white(0.025) });
         p.rect_stroke(r, 6.0 * k, Stroke::new(1.0, white(if hv { 0.16 } else { 0.07 })), StrokeKind::Inside);
-        p.circle_filled(pos2(r.min.x + 7.0 * k, r.center().y), 2.5 * k, if hv { alpha(OK, 0.8) } else { Color32::from_rgb(0x3b, 0x41, 0x50) });
+        p.circle_filled(pos2(r.min.x + 7.0 * k, r.center().y), 2.5 * k, if q.broken.is_some() { BAD } else if hv { alpha(OK, 0.8) } else { Color32::from_rgb(0x3b, 0x41, 0x50) });
         let name = if q.name.is_empty() { "Other" } else { &q.name };
-        line(&p, r.min.x + 13.0 * k, r.center().y, name, FontId::proportional(10.5 * k), if hv { *TEXT } else { alpha(*DIM, 0.9) }, r.width() - 18.0 * k);
+        line(&p, r.min.x + 13.0 * k, r.center().y, name, FontId::proportional(10.5 * k), if q.broken.is_some() { BAD } else if hv { *TEXT } else { alpha(*DIM, 0.9) }, r.width() - 18.0 * k);
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Quiet(q.project.clone())) { out.push(a); } }
         if !q.project.is_empty() { rsp.context_menu(|ui| project_menu(ui, &mut out, &q.project, &q.name, true)); }
     }
@@ -999,7 +1002,7 @@ mod tests {
 
     #[test]
     fn summaries_and_subtitles() {
-        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, bottom: 0.0, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, unseen: 0, quiet: false, selected: false, folded: false, git: None, scale: 1.0 };
+        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, bottom: 0.0, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, unseen: 0, quiet: false, selected: false, folded: false, git: None, broken: None, scale: 1.0 };
         let v: Vec<String> = summary_pieces(&pb).into_iter().map(|x| x.0).collect();
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;
@@ -1030,6 +1033,24 @@ mod tests {
         assert!(g(0).zone_w() >= 8.0 + 4.0 && g(6).zone_w() >= files.zone_w() + 8.0 + GIT_GAP);
     }
 
+    /// The red mark on a project whose board an error stopped: a pill on its row, also a narrow one; a project with no chats is a chip that knows it too.
+    #[test]
+    fn a_board_an_error_stopped_shows_in_the_project_list() {
+        let (mut snap, asks) = crate::home_demo::demo_by_name("home").unwrap();
+        let st = HomeState::default();
+        let before = build(&snap, &asks, &st, 1400.0, 0.0);
+        let (row, chip) = (before.projects[0].path.clone(), before.quiet[0].project.clone());
+        assert!(before.projects.iter().all(|p| p.broken.is_none()) && before.quiet.iter().all(|q| q.broken.is_none()));
+        for p in [&row, &chip] { snap.board_auto.broken.insert(p.clone(), "Step 2 appears twice".into()); }
+        let l = build(&snap, &asks, &st, 1400.0, 0.0);
+        assert_eq!(l.projects.iter().filter(|p| p.broken.is_some()).map(|p| &p.path).collect::<Vec<_>>(), [&row]);
+        assert_eq!(l.quiet.iter().filter(|q| q.broken.is_some()).map(|q| &q.project).collect::<Vec<_>>(), [&chip]);
+        for (short, word) in [(false, "board error"), (true, "!")] {
+            let first = project_pills(&l.projects[0], short).remove(0);
+            assert_eq!((first.0.as_str(), status_color(first.1, first.2)), (word, BAD));
+        }
+        assert!(broken_tip(&l.projects[0].broken).contains("Step 2 appears twice") && broken_tip(&None).is_empty());
+    }
     #[test]
     fn git_words_of_a_folder_that_isnt_trusted() {
         for (far, word) in [(false, "trust?"), (true, "git off")] {

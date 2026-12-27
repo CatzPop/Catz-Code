@@ -196,7 +196,7 @@ pub fn chat_fit(room: f32, name: f32, name_min: f32, rest: f32, files: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
-pub struct ProjectBox { pub path: String, pub name: String, /** the project's row (`P_H` high) */ pub rect: Rect, /** y where its last chat row ends (the project's whole group is `rect.min.y..bottom`) */ pub bottom: f32, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, /** finished chats not looked at yet (`ChatBox.unseen`) */ pub unseen: usize, /** no chats: sits under the "No chats" caption, sorted by last use (not draggable) */ pub quiet: bool, pub selected: bool, /** its areas and chats are folded away (a click on the row) */ pub folded: bool, /** None = not in a git repo (no badges on the row) */ pub git: Option<GitLine>, /** the sidebar's size factor the row was built with (1.0 in status mode) */ pub scale: f32 }
+pub struct ProjectBox { pub path: String, pub name: String, /** the project's row (`P_H` high) */ pub rect: Rect, /** y where its last chat row ends (the project's whole group is `rect.min.y..bottom`) */ pub bottom: f32, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, /** finished chats not looked at yet (`ChatBox.unseen`) */ pub unseen: usize, /** no chats: sits under the "No chats" caption, sorted by last use (not draggable) */ pub quiet: bool, pub selected: bool, /** its areas and chats are folded away (a click on the row) */ pub folded: bool, /** None = not in a git repo (no badges on the row) */ pub git: Option<GitLine>, /** the error in its board's file that stops a board that runs by itself (`BoardAuto::broken`) */ pub broken: Option<String>, /** the sidebar's size factor the row was built with (1.0 in status mode) */ pub scale: f32 }
 impl ProjectBox {
     fn k(&self) -> f32 { if self.scale > 0.0 { self.scale } else { 1.0 } }
     fn git_w(&self) -> f32 { self.git.as_ref().map_or(0.0, |g| g.zone_w() * self.k()) }
@@ -289,11 +289,12 @@ pub const PPILL_FONT: f32 = 10.0;
 pub const PPILL_PAD: f32 = 6.0;
 pub const PPILL_GAP: f32 = 4.0;
 
-/// The labelled pills of a sidebar project row, at most two: needs you, working (the rest is in the row's hover). `short` = numbers only (a narrow row).
-pub fn project_pills(p: &ProjectBox, short: bool) -> Vec<(String, Status)> {
+/// The labelled pills of a sidebar project row: a board that an error stopped (`true` = red), needs you, working (the rest is in the row's hover). `short` = numbers only (a narrow row).
+pub fn project_pills(p: &ProjectBox, short: bool) -> Vec<(String, Status, bool)> {
     let mut v = vec![];
-    if p.needs > 0 { v.push((if short { p.needs.to_string() } else if p.needs == 1 { "1 needs you".into() } else { format!("{} need you", p.needs) }, Status::Need)); }
-    if p.working > 0 { v.push((if short { p.working.to_string() } else { format!("{} working", p.working) }, Status::Work)); }
+    if p.broken.is_some() { v.push((if short { "!".into() } else { "board error".into() }, Status::Need, true)); }
+    if p.needs > 0 { v.push((if short { p.needs.to_string() } else if p.needs == 1 { "1 needs you".into() } else { format!("{} need you", p.needs) }, Status::Need, false)); }
+    if p.working > 0 { v.push((if short { p.working.to_string() } else { format!("{} working", p.working) }, Status::Work, false)); }
     v
 }
 
@@ -377,7 +378,7 @@ pub struct NewBox { pub project: String, pub rect: Rect }
 pub struct QuietBar { pub rect: Rect, pub count: usize, pub folded: bool }
 
 #[derive(Clone, Debug)]
-pub struct QuietChip { pub project: String, pub name: String, pub rect: Rect }
+pub struct QuietChip { pub project: String, pub name: String, /** as `ProjectBox::broken` */ pub broken: Option<String>, pub rect: Rect }
 
 /// A cubic bezier from `from` to `to` (control points already set), for glowing fibres and chat links.
 #[derive(Clone, Debug)]
@@ -906,7 +907,7 @@ pub fn fit_width(l: &Layout, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
     }
     for a in &l.areas { w = w.max(a.rect.min.x + 2.0 * k + measure(&a.label, 10.0 * k, false) + 20.0 * k + SIDE_X * k); }
     for p in &l.projects {
-        let pills: f32 = project_pills(p, false).iter().map(|(t, _)| measure(t, PPILL_FONT * k, true) + (2.0 * PPILL_PAD + PPILL_GAP) * k).sum();
+        let pills: f32 = project_pills(p, false).iter().map(|(t, ..)| measure(t, PPILL_FONT * k, true) + (2.0 * PPILL_PAD + PPILL_GAP) * k).sum();
         let name = if p.name.is_empty() { "Other" } else { &p.name };
         let git = p.git.as_ref().map_or(0.0, |g| (g.zone_w() + 4.0) * k);
         w = w.max(p.rect.min.x + 22.0 * k + measure(name, 12.5 * k, true) + 20.0 * k + pills + git + (6.0 + SIDE_X) * k + 1.0);
@@ -976,7 +977,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         }
         set_row_models(&mut l.chats[first_chat..]);
         let git = c.snap.git.get(key).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream, gone: g.gone, ask: g.ask, far: g.far.is_some() });
-        let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: (y - (C_STEP - C_H) * k).max(prect.max.y), needs, working, waiting, finished, planned: n_planned, quiet: false, unseen: items.iter().filter(|it| c.st.unseen.contains(&it.s.session_id)).count(), selected, folded, git, scale: k };
+        let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: (y - (C_STEP - C_H) * k).max(prect.max.y), needs, working, waiting, finished, planned: n_planned, quiet: false, unseen: items.iter().filter(|it| c.st.unseen.contains(&it.s.session_id)).count(), selected, folded, git, broken: c.snap.board_auto.broken.get(key).cloned(), scale: k };
         if !key.is_empty() { l.news.push(NewBox { project: key.clone(), rect: pb.new_chat_rect() }); }
         l.projects.push(pb);
         y += P_GAP * k;
@@ -993,7 +994,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         for (qk, n) in &quiet {
             let w = chip_w(if n.is_empty() { "Other" } else { n }, k).min(x1 - x0);
             if x > x0 && x + w > x1 { x = x0; y += (QCHIP_H + QCHIP_GAP) * k; }
-            l.quiet.push(QuietChip { project: qk.clone(), name: n.clone(), rect: Rect::from_min_size(pos2(x, y), vec2(w, QCHIP_H * k)) });
+            l.quiet.push(QuietChip { project: qk.clone(), name: n.clone(), broken: c.snap.board_auto.broken.get(qk).cloned(), rect: Rect::from_min_size(pos2(x, y), vec2(w, QCHIP_H * k)) });
             x += w + QCHIP_GAP * k;
         }
         y += (QCHIP_H + QCHIP_GAP) * k;
@@ -1060,7 +1061,7 @@ mod tests {
     fn project_drop_positions() {
         let mut l = Layout::default();
         for (i, n) in ["a", "b", "c"].iter().enumerate() {
-            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), bottom: i as f32 * 100.0 + 80.0, needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, unseen: 0, quiet: false, selected: false, folded: false, git: None, scale: 1.0 });
+            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), bottom: i as f32 * 100.0 + 80.0, needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, unseen: 0, quiet: false, selected: false, folded: false, git: None, broken: None, scale: 1.0 });
         }
         assert_eq!(l.project_drop("a", 140.0).map(|x| x.0), Some(Some("c".into())));
         assert_eq!(l.project_drop("a", 500.0).map(|x| x.0), Some(None));
