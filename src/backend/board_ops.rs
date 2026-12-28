@@ -112,7 +112,12 @@ pub(super) fn clean_run(project: &str, command: &str, links: &[String], r: &crat
             let end: Vec<&str> = c.tail.lines().rev().take(40).collect();
             Clean::Lacks { what, end: end.into_iter().rev().collect::<Vec<_>>().join("\n"), unlinked }
         }
-        None => Clean::Failed(sha, c),
+        None => {
+            // (At the end, which is the part of the output that the chat and the triage get.)
+            let live: Vec<&str> = links.iter().map(String::as_str).filter(|l| dir.join(l).exists()).collect();
+            if !live.is_empty() { c.tail += &format!("\n[not from the commit but as they are in the project folder now, with work that isn't committed: {}]", live.join(", ")); }
+            Clean::Failed(sha, c)
+        }
     }
 }
 
@@ -2531,7 +2536,8 @@ mod tests {
         fs::write(d.join("local/made.txt"), "x").unwrap();
         assert!(matches!(go("echo wrote local/made.txt& echo.& echo.& echo.& echo test two failed& exit 1", &[]).0, Clean::Failed(..)));
         // With the folder there a failure is the commit's, and so is a file that isn't there because nobody committed it.
-        assert!(matches!(go("type local\\engine\\lib.rs & exit 1", &["local/engine"]).0, Clean::Failed(..)));
+        let (c, n) = go("type local\\engine\\lib.rs & exit 1", &["local/engine"]);
+        assert!(matches!(c, Clean::Failed(..)) && n.contains("as they are in the project folder now, with work that isn't committed: local/engine]"), "{n}");
         let (c, n) = go("echo %CD%\\docs\\theirs.txt is missing& exit 1", &["local/engine"]);
         assert!(matches!(c, Clean::Failed(..)) && n.contains("failed on a clean copy"), "{n}");
         let _ = fs::remove_dir_all(&d);
@@ -2756,8 +2762,8 @@ mod tests {
         use crate::board::{CheckPhase as P, GateCtx};
         let Some(home) = std::env::var_os("CATZ_GATE_HOME").map(PathBuf::from) else { return };
         assert_eq!(crate::util::home(), home);
-        // `bad.txt` is step 2's, not committed, and breaks the check of the others.
-        let check = "Check: if exist bad.txt (echo bad.txt:1: broke& exit 1) else echo fine";
+        // `bad.txt` is step 2's, not committed, and breaks the check of the others. Without it the check needs a folder git ignores.
+        let check = "Check: if exist bad.txt (echo bad.txt:1: broke& exit 1) else type dep\\d.txt\nClean-links: dep";
         let project = |name: &str, board: &str| {
             let d = home.join(name);
             fs::create_dir_all(&d).unwrap();
@@ -2765,6 +2771,7 @@ mod tests {
             fs::write(d.join("a.txt"), "a").unwrap();
             git(&["init", "-q"]); git(&["add", "a.txt"]); git(&["commit", "-q", "-m", "a"]);
             fs::write(d.join("bad.txt"), "b").unwrap();
+            fs::create_dir(d.join("dep")).unwrap(); fs::write(d.join("dep/d.txt"), "fine").unwrap(); fs::write(d.join(".git/info/exclude"), "/dep/\n").unwrap();
             fs::write(d.join("BOARD.md"), board).unwrap();
             d.to_string_lossy().into_owned()
         };
