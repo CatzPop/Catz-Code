@@ -224,7 +224,7 @@ impl Ui {
                 let list = egui::Rect::from_min_size(top, Vec2::new(w, q.wait.len() as f32 * LINE_H)).expand2(Vec2::new(0.0, LINE_H));
                 let at = ui.ctx().pointer_latest_pos().filter(|p| list.contains(*p)).map(|p| gap(p.y, top.y, q.wait.len()));
                 if let Some(g) = at { ui.painter().hline(list.x_range(), top.y + g as f32 * LINE_H, Stroke::new(2.0, *TEXT)); }
-                if ui.input(|i| i.pointer.any_released()) {
+                if ui.input(|i| i.pointer.primary_released()) {
                     egui::DragAndDrop::clear_payload(ui.ctx());
                     let keys = q.wait.iter().map(|j| crate::buildq::key(j.pid, j.start)).collect();
                     if let Some(v) = at.and_then(|g| crate::buildq::moved(keys, &held.0, g)) { if !demo(snap) { self.b.set_build_order(v); } }

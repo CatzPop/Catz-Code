@@ -74,8 +74,18 @@ fn tickets(dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> Vec<HashMap<String, 
 }
 /// What `order.txt` calls a waiting build: its process and when that started (numbers get used again).
 pub fn key(pid: u32, start: u64) -> String { format!("{pid}:{start}") }
-/// The order the user put the waiting builds in, a key a line. No file: none.
-fn order(dir: &Path) -> Vec<String> { std::fs::read_to_string(dir.join("order.txt")).map(|t| t.lines().map(|l| l.trim().to_string()).collect()).unwrap_or_default() }
+/// The order the user put the waiting builds in, a key a line. No file: none. Can't be read just now (being replaced): what it said last, or the
+/// list would jump to the arrival order for a moment.
+fn order(dir: &Path) -> Vec<String> {
+    static LAST: LazyLock<Mutex<HashMap<PathBuf, Vec<String>>>> = LazyLock::new(Default::default);
+    for i in 0..3 {
+        if i > 0 { std::thread::sleep(std::time::Duration::from_millis(5)); }
+        let now: Vec<String> = match std::fs::read_to_string(dir.join("order.txt")) { Ok(t) => t.lines().map(|l| l.trim().to_string()).collect(), Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![], Err(_) => continue };
+        LAST.lock().unwrap().insert(dir.into(), now.clone());
+        return now;
+    }
+    LAST.lock().unwrap().get(dir).cloned().unwrap_or_default()
+}
 /// The queue's own order (`shim.cs`): the builds in `order` as listed there, then the rest as they were asked for.
 fn turn(order: &[String], pid: u32, start: u64, at: f64) -> (usize, u64, u32) { let k = key(pid, start); (order.iter().position(|x| *x == k).unwrap_or(usize::MAX), at.max(0.0) as u64, pid) }
 /// `list` with `from` put into the gap before index `to` (`list.len()` = at the end). None = it stays where it is, or it isn't waiting any more.
