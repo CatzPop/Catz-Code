@@ -94,26 +94,35 @@ fn project_of(snap: &Snapshot, root: &str) -> String {
     let r = norm(root);
     snap.projects.iter().filter(|p| { let q = norm(&p.path); !q.is_empty() && (r == q || r.strip_prefix(&q).is_some_and(|x| x.starts_with('\\'))) }).max_by_key(|p| p.path.len()).map_or_else(|| basename(root), |p| p.name.clone())
 }
-/// The projects "Goes first" lists: (folder, name, on). The ones that are on come first, also a folder that is no project of the app (any more).
-fn firsts(snap: &Snapshot, on: &[String]) -> Vec<(String, String, bool)> {
+/// A project in the "Goes first" list. `within` = it goes first because its folder lies in this project's, which is on.
+#[derive(Debug)]
+struct First { folder: String, name: String, on: bool, within: Option<String> }
+/// The projects "Goes first" lists, by name: a click must not move the rows under the pointer. Also a folder that is on and no project of the app (any more).
+fn firsts(snap: &Snapshot, on: &[String]) -> Vec<First> {
     use crate::buildq::norm;
-    let is_on = |p: &str| on.iter().any(|f| norm(f) == norm(p));
-    let mut v: Vec<_> = on.iter().map(|f| (f.clone(), snap.projects.iter().find(|p| norm(&p.path) == norm(f)).map_or_else(|| basename(f), |p| p.name.clone()), true)).collect();
-    v.extend(snap.projects.iter().filter(|p| !p.path.is_empty() && !is_on(&p.path)).map(|p| (p.path.clone(), p.name.clone(), false)));
-    v
+    let mut v: Vec<_> = snap.projects.iter().filter(|p| !p.path.is_empty()).map(|p| (p.path.clone(), p.name.clone())).collect();
+    for f in on { if !v.iter().any(|x| norm(&x.0) == norm(f)) { v.push((f.clone(), basename(f))); } }
+    v.sort_by_cached_key(|x| (x.1.to_lowercase(), norm(&x.0)));
+    let name = |f: &str| v.iter().find(|x| norm(&x.0) == norm(f)).map_or_else(|| basename(f), |x| x.1.clone());
+    v.iter().map(|(folder, n)| {
+        let me = norm(folder);
+        let own = on.iter().any(|f| norm(f) == me);
+        First { folder: folder.clone(), name: n.clone(), on: own, within: on.iter().find(|f| !own && me.starts_with(&format!("{}\\", norm(f)))).map(|f| name(f)) }
+    }).collect()
 }
 /// "Goes first: Beyond ▾", with a switch for each project. Gives back the folder that was switched, and to what.
 fn first_button(ui: &mut egui::Ui, snap: &Snapshot, on: &[String]) -> Option<(String, bool)> {
     let all = firsts(snap, on);
-    let names: Vec<&str> = all.iter().filter(|x| x.2).map(|x| x.1.as_str()).collect();
+    let names: Vec<&str> = all.iter().filter(|x| x.on).map(|x| x.name.as_str()).collect();
     let text = match names[..] { [] => "Goes first: no project ▾".into(), [a] => format!("Goes first: {} ▾", crate::util::clip(a, 30)), [a, ..] => format!("Goes first: {} and {} more ▾", crate::util::clip(a, 24), names.len() - 1) };
     let r = button(ui, &text, Btn::Normal, true);
     let (id, mut act) = (egui::Id::new("builds_first"), None);
     egui::Popup::menu(&r).id(id).align(egui::RectAlign::BOTTOM_START).gap(6.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_width(280.0);
         menu_caption(ui, "THEIR BUILDS GO BEFORE ALL OTHERS");
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| for (folder, name, on) in &all {
-            if ui.push_id(folder, |ui| menu_row(ui, MenuIcon::Folder, &crate::util::clip(name, 28), MenuEnd::Switch(*on))).inner.clicked() { act = Some((folder.clone(), !on)); }
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| for x in &all {
+            let r = ui.push_id(&x.folder, |ui| menu_row(ui, MenuIcon::Folder, &crate::util::clip(&x.name, 28), MenuEnd::Switch(x.on || x.within.is_some()))).inner;
+            match &x.within { Some(p) => { r.on_hover_text(format!("Goes first because its folder is inside {p}'s")); } None => if r.clicked() { act = Some((x.folder.clone(), !x.on)); } }
         });
     });
     if !egui::Popup::is_id_open(ui.ctx(), id) { r.on_hover_text(format!("Waiting builds of these projects start before every other project's. A build that runs is not stopped{}", if names.len() > 1 { format!("\n{}", names.join(", ")) } else { String::new() })); }
@@ -255,12 +264,14 @@ impl Ui {
             if let Some(held) = egui::DragAndDrop::payload::<Held>(ui.ctx()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 let list = egui::Rect::from_min_size(top, Vec2::new(w, q.wait.len() as f32 * LINE_H)).expand2(Vec2::new(0.0, LINE_H));
-                let at = ui.ctx().pointer_latest_pos().filter(|p| list.contains(*p)).map(|p| own_gap(gap(p.y, top.y, q.wait.len()), q.wait.iter().any(|j| j.first && crate::buildq::key(j.pid, j.start) == held.0), q.wait.iter().filter(|j| j.first).count(), q.wait.len()));
+                let key = |j: &Job| crate::buildq::key(j.pid, j.start);
+                let (first, firsts) = (q.wait.iter().any(|j| j.first && key(j) == held.0), q.wait.iter().filter(|j| j.first).count());
+                let at = ui.ctx().pointer_latest_pos().filter(|p| list.contains(*p)).map(|p| own_gap(gap(p.y, top.y, q.wait.len()), first, firsts, q.wait.len()));
                 if let Some(g) = at { ui.painter().hline(list.x_range(), top.y + g as f32 * LINE_H, Stroke::new(2.0, *TEXT)); }
                 if ui.input(|i| i.pointer.primary_released()) {
                     egui::DragAndDrop::clear_payload(ui.ctx());
-                    let keys = q.wait.iter().map(|j| crate::buildq::key(j.pid, j.start)).collect();
-                    if let Some(v) = at.and_then(|g| crate::buildq::moved(keys, &held.0, g)) { if !demo(snap) { self.b.set_build_order(v); } }
+                    let own = q.wait.iter().filter(|j| j.first == first).map(key).collect();
+                    if let Some(v) = at.and_then(|g| crate::buildq::moved(own, &held.0, if first { g } else { g - firsts })) { if !demo(snap) { self.b.set_build_order(crate::buildq::regrouped(&q.plain, &v)); } }
                 }
             }
             caption(ui, "Finished today");
@@ -315,9 +326,17 @@ mod tests {
     #[test]
     fn the_list_of_projects_that_go_first() {
         let s = crate::home_demo::demo_snapshot();
-        let v = firsts(&s, &[r"c:\DEMO\clipper\".into(), r"C:\old\gone".into()]);
-        assert_eq!(v.iter().filter(|x| x.2).map(|x| x.1.as_str()).collect::<Vec<_>>(), ["Clipper", "gone"]);
-        assert!(v[0].2 && v[1].2 && v.len() == s.projects.len() + 1, "{v:?}");
+        let mut s = s;
+        let mut p = s.projects[0].clone();
+        (p.path, p.name) = (r"C:\demo\clipper\tools".into(), "Tools".into());
+        s.projects.push(p);
+        let on = [r"c:\DEMO\clipper\".to_string(), r"C:\old\gone".into()];
+        let v = firsts(&s, &on);
+        assert_eq!(v.iter().filter(|x| x.on).map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Clipper", "gone"]);
+        assert_eq!(v.iter().filter_map(|x| Some((x.name.as_str(), x.within.as_deref()?))).collect::<Vec<_>>(), [("Tools", "Clipper")], "a folder covers what is in it");
+        assert_eq!(v.len(), s.projects.len() + 1);
+        let names = |v: Vec<First>| v.into_iter().map(|x| x.name).collect::<Vec<_>>();
+        assert_eq!(names(firsts(&s, &[])), names(firsts(&s, &on[..1])), "a click moves no row");
     }
 
     #[test]

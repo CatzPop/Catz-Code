@@ -90,6 +90,12 @@ fn order(dir: &Path) -> Vec<String> {
 /// The queue's own order (`shim.cs`): the builds of projects with priority (`first` in their ticket), then the others; in each group the builds in
 /// `order` as listed there, then the rest as they were asked for.
 fn turn(order: &[String], first: bool, pid: u32, start: u64, at: f64) -> Turn { let k = key(pid, start); (!first, order.iter().position(|x| *x == k).unwrap_or(usize::MAX), at.max(0.0) as u64, pid) }
+/// The whole order to save after a drag: `plain` (the order without priorities) with the builds of `group` in the group's new order, on the places
+/// they had. So the other builds keep theirs, and one that is on top only for its project's priority doesn't stay there when that ends.
+pub fn regrouped(plain: &[String], group: &[String]) -> Vec<String> {
+    let mut next = group.iter();
+    plain.iter().map(|k| if group.contains(k) { next.next().unwrap_or(k).clone() } else { k.clone() }).collect()
+}
 type Turn = (bool, usize, u64, u32);
 /// A folder as `priority.txt` is compared, like the queue does it.
 pub fn norm(p: &str) -> String { p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase() }
@@ -151,6 +157,8 @@ pub struct Queue {
     /// auto, here, away or paused; `away_builds`, `away_min`, `long_min` (a build this old lets one more in): what its settings say.
     pub mode: String, pub away_builds: usize, pub away_min: usize, pub long_min: usize,
     pub run: Vec<Job>, pub wait: Vec<Job>, /** newest first, since midnight */ pub past: Vec<Past>,
+    /// The waiting builds' keys in the order they would have without any priority.
+    pub plain: Vec<String>,
     /// The folders of the projects whose builds go before all others.
     pub first: Vec<String>,
     pub threads: usize, /** threads the builds leave to the user */ pub kept: usize, /** processor load in percent */ pub cpu: u32, /** free memory in GB */ pub mem: u32,
@@ -294,6 +302,8 @@ impl Look {
         self.cpu.retain(|p, _| q.run.iter().any(|j| j.pid == *p));
         q.run.sort_by(|a, b| a.run.total_cmp(&b.run));
         let order = order(dir);
+        wait.sort_by_key(|j| turn(&order, false, j.pid, j.start, j.at));
+        q.plain = wait.iter().map(|j| key(j.pid, j.start)).collect();
         wait.sort_by_key(|j| turn(&order, j.first, j.pid, j.start, j.at));
         q.wait = wait;
         match read_first(dir) { Ok(v) => self.first = v, Err(_) => {} } // (being replaced: what it said last)
@@ -705,6 +715,7 @@ mod tests {
         set_order_in(&d, &[key(2, 7), key(4, 7)], false).unwrap();
         assert_eq!(pids(&d), [4, 3, 2, 1], "the dragged order counts within each group");
         assert_eq!(words(&d, &|_, _| true)[3], ("c4".to_string(), "1st in line".to_string()));
+        assert_eq!(Look::default().all(&d, NOW, &|_, _| true).plain, [key(2, 7), key(4, 7), key(1, 7), key(3, 7)], "without priorities");
         // the switches: the same folder written another way is the same project
         let set = |v: &[(&str, bool)], passive| set_first_in(&d, &v.iter().map(|(f, on)| (f.to_string(), *on)).collect::<Vec<_>>(), passive).unwrap();
         let first = || Look::default().all(&d, NOW, &|_, _| true).first;
@@ -731,6 +742,14 @@ mod tests {
         is("b", 1, None);
         is("b", 2, None);
         is("gone", 0, None);
+    }
+
+    #[test]
+    fn a_drag_saves_only_what_the_user_moved() {
+        let l = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // on screen p a b, p for its priority: b goes above a, p stays last
+        assert_eq!(regrouped(&l(&["a", "b", "p"]), &l(&["b", "a"])), l(&["b", "a", "p"]));
+        assert_eq!(regrouped(&l(&["p", "a", "r", "b"]), &l(&["r", "p"])), l(&["r", "a", "p", "b"]));
     }
 
     #[test]
