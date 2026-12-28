@@ -796,6 +796,7 @@ impl Backend {
         let (text, images, lost) = unsent_draft(u);
         let name = vstr(&chat_meta(&u.session_id), "name").map(|n| clip(n, 40)).unwrap_or_else(|| if u.session_id == "new" { "New chat" } else { "A chat" }.into());
         if self.quitting.load(Ordering::Relaxed) { return false; }
+        self.untold(&u.session_id);
         self.give_back(&u.session_id, my_edits::given_back(u.sending.iter().chain(&u.queue)));
         self.failed_sends.lock().unwrap().push((u.session_id.clone(), text, images));
         self.toast(unsent_note(&name, u, lost), true);
@@ -1065,6 +1066,8 @@ impl Backend {
             // Who else is at work in this project, when that is news to this chat.
             let others = if my_edits::is_command(text) { None } else { working::note_for(&snap, &g.cwd, &[session_id.unwrap_or(""), &g.session_id]) };
             let news = others.as_ref().filter(|o| { let told = self.working_told.lock().unwrap(); let old = told.get(&g.session_id); o.1.iter().any(|id| old.is_none_or(|t| !t.contains(id))) });
+            // Nobody else: whoever starts next is news.
+            if others.is_none() && !my_edits::is_command(text) { self.untold(&g.session_id); }
             let content = match news { Some((n, _)) => working::with_note(content, n), None => content };
             g.note_pics(&content, images.iter().map(crate::attach::Image::small).collect());
             let sent = if aside { g.inject(content, text) } else { g.send(content).map(|_| false) };

@@ -26,7 +26,7 @@ mod working;
 pub use state::*;
 pub use store::*;
 pub use chats::closed_text;
-pub use working::{loose, system_note as working_note};
+pub use working::{loose, reads_list, system_note as working_note};
 pub use gitops::{busy_say, GitOp};
 
 /// Backend wakes of the window so far, per call site (file name, line): `main.rs`'s frames log prints the ones of each period.

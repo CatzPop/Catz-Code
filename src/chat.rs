@@ -1144,6 +1144,8 @@ impl Chat {
                         description: vstr(r, "description").map(Into::into),
                         suggestions: r.get("permission_suggestions").filter(|v| !v.is_null()).cloned(),
                     });
+                    // The app's own list of chats at work, which it tells every chat to read.
+                    if !replay && crate::backend::reads_list(vstr(r, "tool_name").unwrap_or(""), &r["input"]) { let _ = self.answer(rid, true, false, None); }
                 }
             }
             "control_response" => {
@@ -1526,6 +1528,13 @@ mod tests {
         assert!(c.lock().unwrap().write(&json!({ "type": "result", "is_error": false })));
         wait_for("the live line", || !c.lock().unwrap().busy);
         assert!(c.lock().unwrap().pending.is_empty());
+        // Reading the app's own list of chats at work is answered by itself; any other file still asks.
+        let read = |rid: &str, p: &str| json!({ "type": "control_request", "request_id": rid, "request": { "subtype": "can_use_tool", "tool_name": "Read", "input": { "file_path": p } } });
+        assert!(c.lock().unwrap().write(&read("r-list", &data_dir().join("working-now.md").to_string_lossy())));
+        assert!(c.lock().unwrap().write(&read("r-other", "C:\\else\\a.txt")));
+        wait_for("the other question", || c.lock().unwrap().pending.iter().any(|p| p.request_id == "r-other"));
+        wait_for("the answer", || std::fs::read_to_string(answered_path(&dir, "h1")).is_ok_and(|t| t.contains("r-list")));
+        assert_eq!(c.lock().unwrap().pending.iter().map(|p| p.request_id.clone()).collect::<Vec<_>>(), ["r-other"]);
         c.lock().unwrap().kill();
         wait_for("the kill", || !c.lock().unwrap().alive);
         assert_eq!(host.join().unwrap(), 0);

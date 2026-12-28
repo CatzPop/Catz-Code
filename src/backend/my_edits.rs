@@ -300,6 +300,7 @@ impl Backend {
     /// Stop the turn. The messages that waited behind it are dropped with it; what they told of the user's changes waits for the next one.
     pub(super) fn stop_turn(&self, c: &ChatRef, only_busy: bool) -> bool {
         let (id, mine) = { let mut g = c.lock().unwrap(); if only_busy && !(g.alive && g.busy) { return false; } let m = given_back(&g.queue); g.interrupt(); (g.session_id.clone(), m) };
+        self.untold(&id);
         self.give_back(&id, mine);
         true
     }

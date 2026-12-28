@@ -11,15 +11,16 @@ pub fn working_file() -> PathBuf { data_dir().join("working-now.md") }
 
 const HEAD: &str = "<system-reminder>\nOther Claude chats are at work in this project right now (told by the dashboard, not by the user):\n";
 const TAIL: &str = "\n</system-reminder>";
-/// Files named per chat.
+/// Files named per chat in a note (the newest) and in the file.
 const FILES: usize = 12;
+const FILES_LISTED: usize = 200;
 /// The file is written at most this often when something changed, and at least this often: an old time in it means that the dashboard is off.
 const SOONEST: Duration = Duration::from_secs(4);
 const LATEST: Duration = Duration::from_secs(60);
 
 /// For the system prompt of every chat.
 pub fn system_note() -> String {
-    format!("Other Claude chats may be working in the same project folder at the same time. The dashboard keeps the list of every chat that is at work now, with its project, what it is about and the files it changed, in `{}` (your own chat is on it too; when the time in its first line is more than 5 minutes ago the dashboard is off and the list is old). \
+    format!("Other Claude chats may be working in the same project folder at the same time. The dashboard keeps the list of every chat that is at work now, with its project, what it is about and the files it changed, in `{}` (your own chat is on it too; when the date and time in its first line is more than 5 minutes ago the dashboard is off and the list is old). \
 Read it before your first edit of a task and again before you commit. When another chat changed or is about to change the same files, work around it: leave its unfinished edits alone, and tell the user when the two tasks collide. \
 The dashboard puts your chat on the Dev board as a card by itself: don't add a step to BOARD.md only to say that you are working.", working_file().display())
 }
@@ -28,12 +29,13 @@ fn at_work<'a>(snap: &'a Snapshot, project: &'a str) -> impl Iterator<Item = &'a
     snap.sessions.iter().filter(move |s| s.live && status_of(s).active() && project_key(&snap.projects, &s.cwd).as_deref() == Some(project))
 }
 
-/// The unfinished step whose card stands for this chat.
+/// The step whose card in Working stands for this chat. (A step still `[ ]` whose chat stopped or waits is "ready" again: its card is in another column.)
 fn step_of(snap: &Snapshot, project: &str, chat: &str) -> Option<u32> {
-    snap.board_tasks.get(project)?.iter().find(|(_, t)| t.state != crate::board::TaskState::Done && t.session.as_deref() == Some(chat)).map(|(id, _)| *id)
+    use crate::board::TaskState as T;
+    snap.board_tasks.get(project)?.iter().find(|(_, t)| !matches!(t.state, T::Done | T::Ready | T::Waiting) && t.session.as_deref() == Some(chat)).map(|(id, _)| *id)
 }
 
-/// The chats at work in `project` that no step's card stands for (also one that goes on after its step was ticked off): the ones that need the user
+/// The chats at work in `project` that no step's card stands for (also one that goes on after its step was ticked off, or that stopped before it marked it): the ones that need the user
 /// first, then the oldest first.
 pub fn loose<'a>(snap: &'a Snapshot, project: &'a str) -> Vec<&'a SessionView> {
     let mut v: Vec<&SessionView> = at_work(snap, project).filter(|s| step_of(snap, project, &s.session_id).is_none()).collect();
@@ -44,16 +46,22 @@ pub fn loose<'a>(snap: &'a Snapshot, project: &'a str) -> Vec<&'a SessionView> {
 /// One line of someone else's words: no line end, and nothing that could end the note.
 fn plain(t: &str, max: usize) -> String { clip(&t.split_whitespace().collect::<Vec<_>>().join(" ").replace('<', "‹"), max) }
 
-fn clock(ts: f64) -> String { let m = ((ts + crate::history::local_offset_ms() as f64) / 60e3).floor() as i64; let m = m.rem_euclid(1440); format!("{:02}:{:02}", m / 60, m % 60) }
+/// "08:33", with the day in front when it isn't today (`now`) or is asked for.
+fn clock(ts: f64, now: Option<f64>) -> String {
+    let off = crate::history::local_offset_ms();
+    let day = |t: f64| crate::history::fmt_day(t, off);
+    let m = ((ts + off) / 60e3).floor() as i64; let m = m.rem_euclid(1440); let hm = format!("{:02}:{:02}", m / 60, m % 60);
+    if now.is_some_and(|n| day(n) == day(ts)) { hm } else { format!("{} {hm}", day(ts)) }
+}
 
-/// The chat's line, here and in a note.
-fn line(snap: &Snapshot, project: &str, s: &SessionView) -> String {
+/// The chat's line in the file and in a note, with at most `most` files, the ones it came to last first.
+fn line(snap: &Snapshot, project: &str, s: &SessionView, most: usize) -> String {
     let state = match status_of(s) { Status::Need => "waits for the user".to_string(), Status::Wait => plain(&s.wait.line(), 80), _ => "working".into() };
     let step = step_of(snap, project, &s.session_id).and_then(|id| Some(format!(", board step {}", snap.boards.get(project)?.step_ref(id)))).unwrap_or_default();
-    let since = if s.started_at > 0.0 { format!(", started {}", clock(s.started_at)) } else { String::new() };
+    let since = if s.started_at > 0.0 { format!(", started {}", clock(s.started_at, Some(now_ms()))) } else { String::new() };
     let touched = snap.changes.get(&s.session_id).map_or(&[][..], |c| &c.touched);
-    let more = touched.len().saturating_sub(FILES);
-    let files = if touched.is_empty() { "no files changed yet".into() } else { format!("changed {}{}", touched.iter().take(FILES).map(|f| plain(f, 160)).collect::<Vec<_>>().join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) };
+    let more = touched.len().saturating_sub(most);
+    let files = if touched.is_empty() { "no files changed yet".into() } else { format!("changed {}{}", touched.iter().rev().take(most).map(|f| plain(f, 160)).collect::<Vec<_>>().join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) };
     format!("- \"{}\"{step}{since}: {state}; {files}", plain(&s.name, 100))
 }
 
@@ -61,7 +69,7 @@ fn line(snap: &Snapshot, project: &str, s: &SessionView) -> String {
 /// when one of them wasn't in the list before.
 pub(super) fn note_for(snap: &Snapshot, cwd: &str, me: &[&str]) -> Option<(String, Vec<String>)> {
     let project = project_key(&snap.projects, cwd)?;
-    let mut rows: Vec<(&str, String)> = at_work(snap, &project).filter(|s| !me.contains(&s.session_id.as_str())).map(|s| (s.session_id.as_str(), line(snap, &project, s))).collect();
+    let mut rows: Vec<(&str, String)> = at_work(snap, &project).filter(|s| !me.contains(&s.session_id.as_str())).map(|s| (s.session_id.as_str(), line(snap, &project, s, FILES))).collect();
     if rows.is_empty() { return None; }
     rows.sort();
     let (ids, lines): (Vec<String>, Vec<String>) = rows.into_iter().map(|(id, l)| (id.to_string(), l)).unzip();
@@ -84,7 +92,7 @@ fn list(snap: &Snapshot) -> String {
         let mut chats: Vec<&SessionView> = at_work(snap, &p.path).collect();
         if chats.is_empty() { continue; }
         chats.sort_by(|a, b| a.started_at.total_cmp(&b.started_at).then_with(|| a.session_id.cmp(&b.session_id)));
-        out += &format!("\n## {}\n{}\n", p.path, chats.iter().map(|s| line(snap, &p.path, s)).collect::<Vec<_>>().join("\n"));
+        out += &format!("\n## {}\n{}\n", p.path, chats.iter().map(|s| line(snap, &p.path, s, FILES_LISTED)).collect::<Vec<_>>().join("\n"));
     }
     if out.is_empty() { out = "\nNo chat is working.\n".into(); }
     out
@@ -97,13 +105,19 @@ impl Written {
     fn due(&self, list: &str, now: Instant) -> bool { self.0.as_ref().is_none_or(|(l, at)| { let ago = now.saturating_duration_since(*at); ago >= LATEST || (l != list && ago >= SOONEST) }) }
 }
 
+/// Does this tool call only read the list? It lies outside the chat's folders, and every chat is told to read it: no question to the user.
+pub fn reads_list(tool: &str, input: &Value) -> bool { tool == "Read" && vstr(input, "file_path").is_some_and(|p| norm_path(p) == norm_path(&working_file().to_string_lossy())) }
+
 impl Backend {
+    /// A message of the chat may not have reached Claude: its next one has the note again.
+    pub(super) fn untold(&self, chat: &str) { self.working_told.lock().unwrap().remove(chat); }
+
     /// Keeps `working_file()` up to date (state thread, never in a read-only copy).
     pub(super) fn working_tick(&self) {
         let list = list(&self.snapshot.read().unwrap().clone());
         let (mut w, now) = (self.working_written.lock().unwrap(), Instant::now());
         if !w.due(&list, now) { return; }
-        if let Err(e) = write_atomic(&working_file(), format!("# Claude chats at work, {}\n{list}", clock(now_ms())).as_bytes()) { eprintln!("working-now.md: {e}"); }
+        if let Err(e) = write_atomic(&working_file(), format!("# Claude chats at work, {}\n{list}", clock(now_ms(), None)).as_bytes()) { eprintln!("working-now.md: {e}"); }
         w.0 = Some((list, now)); // (also when it failed: the next try is a minute away at most)
     }
 }
@@ -132,6 +146,12 @@ mod tests {
         assert_eq!(loose(&s, &s.projects[0].path).iter().map(|x| x.session_id.as_str()).collect::<Vec<_>>(), ["c", "b", "a", "h", "i", "j"]);
         assert_eq!(loose(&s, &s.projects[1].path).len(), 1);
         assert!(loose(&s, &s.projects[2].path).is_empty());
+        // Stopped before it marked its step: the step's card is back in Next up, so the chat has its own.
+        let (mut s, p) = (s.clone(), s.projects[0].path.clone());
+        for (state, own) in [(T::Ready, true), (T::Waiting, true), (T::Failed, false), (T::Paused, false), (T::NeedsYou, false), (T::Check, false)] {
+            s.board_tasks.get_mut(&p).unwrap().get_mut(&1002).unwrap().state = state;
+            assert_eq!(loose(&s, &p).iter().any(|x| x.session_id == "g"), own, "{state:?}");
+        }
     }
 
     #[test]
@@ -141,7 +161,7 @@ mod tests {
         s.changes = Arc::new([("a".to_string(), ChatChanges { touched: (0..14).map(|i| format!("src/f{i}.rs")).collect(), out_of_scope: vec![] })].into());
         let (n, ids) = note_for(&s, &p, &["c"]).unwrap();
         assert_eq!(ids, ["a", "b", "g", "h", "i", "j"], "not itself, not a finished, closed or other project's chat");
-        assert!(n.contains("\"Fix the jump\"") && n.contains("src/f11.rs and 2 more") && n.contains("\"Step chat\", board step 1.2") && n.contains("waiting on the build") && !n.contains("Pick a font"), "{n}");
+        assert!(n.contains("\"Fix the jump\"") && n.contains("changed src/f13.rs, ") && n.contains("src/f2.rs and 2 more") && list(&s).contains("src/f0.rs") && n.contains("\"Step chat\", board step 1.2") && n.contains("waiting on the build") && !n.contains("Pick a font"), "{n}");
         assert_eq!(n.matches("</system-reminder").count(), 1, "a chat's name can't end the note: {n}");
         let c = with_note(json!("hi"), &n);
         assert!(is_note(&c[0]) && !is_note(&c[1]) && c[1]["text"] == "hi");
@@ -156,6 +176,10 @@ mod tests {
         let mut s = snap();
         let l = list(&s);
         assert!(l.contains(&format!("## {}\n- \"", s.projects[0].path)) && l.contains("\"Elsewhere\"") && l.contains("\"Pick a font\"") && !l.contains("Finished") && !l.contains(&s.projects[2].path), "{l}");
+        let (noon, day) = (12.0 * 3600e3 - crate::history::local_offset_ms(), 86400e3);
+        assert_eq!((clock(noon, Some(noon + 60e3)), clock(noon, Some(noon + day)), clock(noon, None)), ("12:00".into(), "Jan 1, 1970 12:00".into(), "Jan 1, 1970 12:00".into()));
+        let f = working_file().to_string_lossy().replace('\\', "/");
+        assert!(reads_list("Read", &json!({ "file_path": f })) && !reads_list("Edit", &json!({ "file_path": f })) && !reads_list("Read", &json!({ "file_path": format!("{f}/../projects.json") })) && !reads_list("Read", &json!({})));
         s.sessions.clear();
         assert_eq!(list(&s), "\nNo chat is working.\n");
         let t = Instant::now();
