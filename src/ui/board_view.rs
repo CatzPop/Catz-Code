@@ -240,8 +240,8 @@ impl Ui {
         let mut hit: Option<(u32, Act)> = None;
         let sect = |id: u32| section(state(id), pending(id), writable && (!auto_on || held.contains(&id)), b.needs_ok(id, today), parts.part_of(id));
         let cols = super::board_kanban::columns(b, &only, &sect);
-        // Chats at work that aren't a step's: with the whole board only, they belong to no plan.
-        let chats = if feat.is_none() { crate::backend::loose(snap, &p.path) } else { vec![] };
+        // Chats at work that aren't a step's: they belong to no plan, so every plan shows them.
+        let chats = crate::backend::loose(snap, &p.path);
         // (Their times move without a new snapshot.)
         if !chats.is_empty() { ui.ctx().request_repaint_after(Duration::from_secs(20)); }
 

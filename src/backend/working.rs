@@ -21,7 +21,7 @@ const LATEST: Duration = Duration::from_secs(60);
 /// For the system prompt of every chat.
 pub fn system_note() -> String {
     format!("Other Claude chats may be working in the same project folder at the same time. The dashboard keeps the list of every chat that is at work now, with its project, what it is about and the files it changed, in `{}` (your own chat is on it too; when the date and time in its first line is more than 5 minutes ago the dashboard is off and the list is old). \
-Read it before your first edit of a task and again before you commit. When another chat changed or is about to change the same files, work around it: leave its unfinished edits alone, and tell the user when the two tasks collide. \
+Read it with the Read tool before your first edit of a task and again before you commit. When another chat changed or is about to change the same files, work around it: leave its unfinished edits alone, and tell the user when the two tasks collide. \
 The dashboard puts your chat on the Dev board as a card by itself: don't add a step to BOARD.md only to say that you are working.", working_file().display())
 }
 

@@ -974,8 +974,8 @@ function boardTab(m) {
   const plan = planOf(b), feat = {}, byId = {}, order = [];
   b.stages.forEach(st => st.steps.forEach(s => { feat[s.id] = st.feature; if (!byId[s.id]) order.push(s); byId[s.id] = s; }));
   const only = (id) => byId[id] && (plan == null || feat[id] === plan), cols = b.view.cols.map(c => c.filter(only));
-  // Chats at work that are no steps: cards of their own in Working, with the whole board only.
-  const chats = plan == null ? b.view.chats || [] : [], chatsIn = (c) => c === 1 ? chats : [], size = (c) => cols[c].length + chatsIn(c).length;
+  // Chats at work that are no steps: cards of their own in Working, whichever plan is picked.
+  const chats = b.view.chats || [], chatsIn = (c) => c === 1 ? chats : [], size = (c) => cols[c].length + chatsIn(c).length;
   const sectOf = (id) => (b.view.cards[id] || {}).sect;
   // Which board and plan (a tap lists every project).
   const head = el("div", "bpickr"), pick = el("button", "bpick"); pick.append(el("b", null, b.project));
