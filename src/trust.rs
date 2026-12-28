@@ -321,7 +321,7 @@ pub(crate) mod tests {
         assert!(git::commit_tracked(&p, "m", &[], &[]).is_err() && git::commit_paths(&p, "m", &files, &[]).is_err() && git::switch(&p, "other", false).is_err() && git::new_branch(&p, "n").is_err() && git::undo_last(&p, false).is_err());
         assert!(git::file_diff(&p, "a.rs").contains(OFF) && git::show(&p, "HEAD").contains(OFF));
         assert_eq!(changes::diff(&p, "HEAD", &files), OFF);
-        off(worktree::create(&d, 1).map(|_| String::new())); off(worktree::merge_as(&d, 1, "1").map(|_| String::new())); off(worktree::clean_copy(&d).map(|_| String::new()));
+        off(worktree::create(&d, 1).map(|_| String::new())); off(worktree::merge_as(&d, 1, "1").map(|_| String::new())); off(worktree::clean_copy(&d, &[]).map(|_| String::new()));
         assert_eq!(worktree::remove_merged(&d, 1), worktree::Cleanup::Nothing);
         assert_eq!(git::took(&ran), "");
         only(&[&d]);
@@ -350,7 +350,7 @@ pub(crate) mod tests {
         assert!(git::commit_tracked(&p, "m", &[], &[]).is_err() && git::commit_paths(&p, "m", &files, &[]).is_err() && git::switch(&p, "other", false).is_err() && git::new_branch(&p, "n").is_err());
         assert!(git::merge_branch(&p, "other", "main", "main", None).is_err() && git::pull(&p).is_err() && git::merge(&p).is_err() && git::undo_last(&p, false).is_err());
         assert!(git::file_diff(&p, "a.rs").contains(OFF) && changes::diff(&p, "HEAD", &files) == OFF);
-        assert!(worktree::create(&dir, 1).is_err() && worktree::merge_as(&dir, 1, "1").is_err() && worktree::clean_copy(&dir).is_err());
+        assert!(worktree::create(&dir, 1).is_err() && worktree::merge_as(&dir, 1, "1").is_err() && worktree::clean_copy(&dir, &[]).is_err());
         assert_eq!(git::took(&ran), "", "{tag}");
         let _ = std::fs::remove_dir_all(&base);
     }

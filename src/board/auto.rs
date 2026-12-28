@@ -1525,6 +1525,12 @@ mod shared_tests {
             ("Context-cap: 0", Some(0)), ("Context-cap: 150", None), ("Context-cap: 0k", None), ("Context-cap: big", None), ("Context-cap:", None), ("Check-timeout: 25m", None)] {
             assert_eq!(context_cap_line(line), want, "{line}");
         }
+        for (line, want) in [("Clean-links: local/engine", Some(vec!["local/engine"])), ("**Clean-links:** `.\\local\\My engine\\`, node_modules, Node_modules/", Some(vec!["local/My engine", "node_modules"])),
+            ("Clean-links:", None), ("Clean-links: C:/x", None), ("Clean-links: /x", None), ("Clean-links: a/../../x", None), ("Clean-links: .", None), ("Clean-links: a, .git", None), ("Clean-links: .worktrees/board-1", None), ("Clean-links: .worktrees./x", None),
+            ("Clean-links: a/*", None), ("Clean-links: a//b", None), ("Links: a", None)] {
+            assert_eq!(clean_links_line(line), want.map(|w| w.into_iter().map(String::from).collect()), "{line}");
+        }
+        assert_eq!((parse("# Board: t\nClean-links: a\n\n## [ ] 1. one\n").clean_links, parse("# Board: t\n\n## [ ] 1. one\nClean-links: a\n").clean_links), (vec!["a".to_string()], vec![]), "only in the notes");
         assert_eq!((b.context_cap, parse("# Board: t\nContext-cap: 80k\n\n## [ ] 1. one\n").context_cap, parse("# Board: t\n\n## [ ] 1. one\nContext-cap: 80k\n").context_cap), (None, Some(80_000), None), "only in the notes");
         for (line, want) in [("Checks: shared", true), ("**Checks:** `shared`", true), ("checks: SHARED", true), ("Checks: each", false), ("Check: shared", false), ("Checks:", false), ("Some Checks: shared", false)] {
             assert_eq!(shared_line(line), want, "{line}");

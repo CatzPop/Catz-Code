@@ -254,6 +254,8 @@ fn merge_commit(project: &Path, step: u32, written: &str, commit: Option<&str>) 
 /// that walks the whole project (jest) finds its tests too, as it does those of a `Worktree: yes` step: there it still has what the folders
 /// above it give (the project's `node_modules`, settings of parent folders), which git ignores and the copy lacks. `drop_old_clean` ends it.
 fn clean_dir(project: &Path) -> PathBuf { project.join(".worktrees").join("check-clean") }
+/// The links in the clean copy (`link_clean`), one path from its root a line: written before they are made.
+fn clean_links(project: &Path) -> PathBuf { project.join(".worktrees").join("check-clean.links") }
 /// Touched each time the clean copy is used (`drop_old_clean`).
 fn clean_stamp(project: &Path) -> PathBuf { project.join(".worktrees").join("check-clean.used") }
 
@@ -265,12 +267,14 @@ pub fn clean_lock(project: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
 }
 
 /// The project as its last commit has it, in a folder of its own: (the folder that stands for `project` there, the commit). What git ignores
-/// (build output) stays from the time before, so a later run builds only what changed. Hold `clean_lock`.
-pub fn clean_copy(project: &Path) -> Result<(PathBuf, String), String> {
+/// (build output) stays from the time before, so a later run builds only what changed. `links` = ignored folders of the project that are in the
+/// copy as links to the real ones (the board's `Clean-links:` line). Hold `clean_lock`.
+pub fn clean_copy(project: &Path, links: &[String]) -> Result<(PathBuf, String), String> {
     let sha = git_ok(project, &["rev-parse", "--verify", "HEAD"])?;
     let prefix = git_ok(project, &["rev-parse", "--show-prefix"])?;
     exclude_worktrees(project)?;
     let wt = clean_dir(project);
+    unlink_clean(project)?;
     if reset_clean(project, &wt, &sha).is_err() {
         // Not there yet, or broken (git was stopped halfway, its record is gone): made anew.
         remove_clean(project)?;
@@ -278,6 +282,7 @@ pub fn clean_copy(project: &Path) -> Result<(PathBuf, String), String> {
         if !ok { return Err(format!("git worktree add failed: {}", if err.is_empty() { out } else { err })); }
     }
     let _ = std::fs::write(clean_stamp(project), "");
+    link_clean(project, &wt, &prefix, links)?;
     Ok((if prefix.is_empty() { wt } else { wt.join(prefix) }, sha.chars().take(7).collect()))
 }
 
@@ -294,8 +299,87 @@ fn reset_clean(project: &Path, wt: &Path, sha: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Put the project's ignored folders `links` in the clean copy, each as a link to the real one. Left out: one the project doesn't have, one git doesn't
+/// ignore (somebody's work that isn't committed: the copy is there to be without it), one git has files in, and one inside another that is linked.
+fn link_clean(project: &Path, wt: &Path, prefix: &str, links: &[String]) -> Result<(), String> {
+    let inside = |a: &str, b: &str| a.to_lowercase().starts_with(&format!("{}/", b.to_lowercase()));
+    let mut put: Vec<(String, PathBuf)> = vec![];
+    for l in links.iter().filter(|l| crate::board::plain_folder(l) && !links.iter().any(|o| inside(l, o))) {
+        let (real, at) = (project.join(l), format!("{prefix}{l}"));
+        if !real.is_dir() || !git(project, &["check-ignore", "-q", "--", l])?.0 || !git_ok(wt, &["ls-files", "--", &format!(":(top,icase,literal){at}")])?.is_empty() { continue; }
+        if !behind_link(wt, &at) { put.push((at, real)); }
+    }
+    if put.is_empty() { return Ok(()); }
+    let list = clean_links(project);
+    std::fs::write(&list, put.iter().map(|p| format!("{}\n", p.0)).collect::<String>()).map_err(|e| format!("can't write {}: {e}", list.display()))?;
+    for (at, real) in put {
+        let at = wt.join(at);
+        // What an earlier run made there itself, before the folder was linked.
+        if is_link(&at) { drop_link(&at)?; }
+        else if at.exists() { std::fs::remove_dir_all(&at).map_err(|e| format!("can't remove {}: {e}", at.display()))?; }
+        if let Some(d) = at.parent() { std::fs::create_dir_all(d).map_err(|e| format!("can't make {}: {e}", d.display()))?; }
+        link_folder(&at, &real)?;
+    }
+    Ok(())
+}
+/// Take the links out of the clean copy, never what they lead to: right after a check there, and before anything there is reset or deleted, so
+/// that nothing (git, this app, somebody who tidies up) can delete the project's own files through one. Hold `clean_lock`.
+pub fn unlink_clean(project: &Path) -> Result<(), String> {
+    let (wt, list) = (clean_dir(project), clean_links(project));
+    let all = match std::fs::read_to_string(&list) { Ok(s) => s, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(format!("can't read {}: {e}", list.display())) };
+    // (One that isn't a link wasn't made, or a run put a folder of its own there.)
+    for l in all.lines().filter(|l| crate::board::plain_folder(l) && !behind_link(&wt, l)) { if is_link(&wt.join(l)) { drop_link(&wt.join(l))?; } }
+    std::fs::remove_file(&list).map_err(|e| format!("can't remove {}: {e}", list.display()))
+}
+fn is_link(p: &Path) -> bool { std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink()) }
+/// A folder on the way to `at` in the clean copy is a link itself (one that is committed, say): what is there lies somewhere else.
+fn behind_link(wt: &Path, at: &str) -> bool { Path::new(at).ancestors().skip(1).any(|a| !a.as_os_str().is_empty() && is_link(&wt.join(a))) }
+/// Takes a link away. (`remove_dir` on Windows: a link goes, a real folder only when it is empty.)
+fn drop_link(at: &Path) -> Result<(), String> {
+    #[cfg(windows)] let gone = std::fs::remove_dir(at);
+    #[cfg(not(windows))] let gone = std::fs::remove_file(at);
+    gone.map_err(|e| format!("can't take the link {} away: {e}", at.display()))
+}
+/// A link at `at` to the folder `to`: a junction on Windows, which needs no special right.
+fn link_folder(at: &Path, to: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // (The paths go in as variables that cmd.exe fills in last: no character in them means anything to it.)
+        let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let mut c = Command::new("cmd");
+        c.raw_arg(r#"/d /v:on /c mklink /J "!CATZ_AT!" "!CATZ_TO!""#).env("CATZ_AT", win(at)).env("CATZ_TO", win(to)).creation_flags(crate::util::CREATE_NO_WINDOW);
+        let (ok, _, err) = crate::util::run_timeout(c, None, 60).ok_or("can't run cmd")?;
+        if ok { Ok(()) } else { Err(format!("can't link {} to {}: {}", at.display(), to.display(), String::from_utf8_lossy(&err).trim())) }
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(to, at).map_err(|e| format!("can't link {} to {}: {e}", at.display(), to.display()))
+}
+
+/// What `text`, the output of a command that failed in the clean copy `dir` of `project`, names there that only the project folder has because git
+/// ignores it (a path from the project folder). Such a run says nothing about the commit.
+pub fn clean_lacks(project: &Path, dir: &Path, text: &str) -> Option<String> {
+    let slash = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
+    let root = format!("{}/", slash(&dir.to_string_lossy()).trim_end_matches('/'));
+    let mut named: Vec<String> = vec![];
+    for line in text.lines() {
+        for (i, _) in slash(line).match_indices(&root) { // (as long as `line`, byte for byte)
+            let rest = &line[i + root.len()..];
+            let rest = &rest[..rest.find(['`', '\'', '"', '<', '>', '|', '*', '?', ':', '(', ')', ',', ';']).unwrap_or(rest.len())];
+            // (A name can have a space in it: the path ends at one of them, or where the text does.)
+            named.extend([rest.len()].into_iter().chain(rest.match_indices(' ').map(|(e, _)| e).take(8)).map(|e| rest[..e].trim_end_matches(['.', '/', '\\', ' ']).replace('\\', "/")));
+        }
+        named.extend(crate::gate::scan_paths(line, &dir.to_string_lossy()));
+    }
+    let mut asked = std::collections::HashSet::new();
+    named.into_iter().filter(|p| !p.is_empty() && !p.split('/').any(|c| c == "..") && project.join(p).exists() && !dir.join(p).exists() && asked.insert(p.clone())).take(20)
+        // (Not ignored: somebody's new file. That one the commit really lacks.)
+        .find(|p| git(project, &["check-ignore", "-q", "--", p]).is_ok_and(|r| r.0))
+}
+
 fn remove_clean(project: &Path) -> Result<(), String> {
     let wt = clean_dir(project);
+    unlink_clean(project)?;
     if wt.exists() {
         let _ = std::fs::remove_file(wt.join(".git"));
         std::fs::remove_dir_all(&wt).map_err(|e| format!("can't remove {}: {e}", wt.display()))?;
@@ -480,18 +564,18 @@ mod tests {
         std::fs::write(p.join("a.txt"), "half\n").unwrap();
         std::fs::write(p.join("new.txt"), "new\n").unwrap();
         let read = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_default().trim().to_string();
-        let (c, sha) = clean_copy(&p).unwrap();
+        let (c, sha) = clean_copy(&p, &[]).unwrap();
         assert!(git_ok(&p, &["rev-parse", "HEAD"]).unwrap().starts_with(&sha) && sha.len() == 7);
         assert_eq!((read(c.join("a.txt")), c.join("new.txt").exists()), ("one".into(), false));
         // A run leaves things behind; the next copy is on the new commit, without them, but with its build folder.
         std::fs::create_dir_all(c.join("out")).unwrap();
         for f in ["out/built", "left.txt", "a.txt"] { std::fs::write(c.join(f), "x").unwrap(); }
         git_ok(&p, &["add", "new.txt"]).unwrap(); git_ok(&p, &["commit", "-q", "-m", "new", "--", "new.txt"]).unwrap();
-        let (c, _) = clean_copy(&p).unwrap();
+        let (c, _) = clean_copy(&p, &[]).unwrap();
         assert_eq!((read(c.join("a.txt")), read(c.join("new.txt")), read(c.join("out/built")), c.join("left.txt").exists()), ("one".into(), "new".into(), "x".into(), false));
         // Its link to the repo is gone: made anew, and the project's own files are never what is reset.
         std::fs::remove_file(c.join(".git")).unwrap();
-        let (c, _) = clean_copy(&p).unwrap();
+        let (c, _) = clean_copy(&p, &[]).unwrap();
         assert!(c.join("a.txt").exists() && !c.join("out").exists());
         assert_eq!(read(p.join("a.txt")), "half");
         assert_eq!(dirty(&p).unwrap(), ["a.txt"]);
@@ -499,15 +583,64 @@ mod tests {
         // Cut off while git was making it: its folder is half there and git's record is locked.
         std::fs::remove_file(c.join(".git")).unwrap();
         git_ok(&p, &["worktree", "lock", &c.to_string_lossy()]).unwrap();
-        assert!(clean_copy(&p).unwrap().0.join("a.txt").exists());
+        assert!(clean_copy(&p, &[]).unwrap().0.join("a.txt").exists());
         // A project that is a folder of its repo.
-        assert_eq!(read(clean_copy(&p.join("sub")).unwrap().0.join("s.txt")), "s");
+        assert_eq!(read(clean_copy(&p.join("sub"), &[]).unwrap().0.join("s.txt")), "s");
         // Unused for long enough: gone, and git has forgotten it.
         drop_old_clean(&p, std::time::Duration::from_secs(3600));
         assert!(c.exists());
         drop_old_clean(&p, std::time::Duration::ZERO);
         drop_old_clean(&p.join("sub"), std::time::Duration::ZERO);
         assert!(!c.exists() && linked(&p).unwrap().len() == 1);
+        cleanup(&p);
+    }
+
+    /// The project's own ignored folder is in the copy as a link. Whatever is done to the copy, the folder stays whole.
+    #[test]
+    fn a_linked_folder_is_whole_after_the_copy_is_reset_and_removed() {
+        let p = repo("links");
+        std::fs::write(p.join(".gitignore"), "/local/\n/out/\n").unwrap();
+        let eng = p.join("local/My 100%PATH% & engine!");
+        for d in [eng.join("deep"), p.join("local/part"), p.join("notes"), p.join("out")] { std::fs::create_dir_all(d).unwrap(); }
+        for f in ["lib.rs", "deep/x.rs"] { std::fs::write(eng.join(f), "mine\n").unwrap(); }
+        git_ok(&p, &["add", "."]).unwrap(); git_ok(&p, &["commit", "-qm", "ignore"]).unwrap();
+        std::fs::write(p.join("notes/n.txt"), "not committed\n").unwrap();
+        std::fs::write(p.join("out/tracked.txt"), "t\n").unwrap(); git_ok(&p, &["add", "-f", "out/tracked.txt"]).unwrap(); git_ok(&p, &["commit", "-qm", "out"]).unwrap();
+        let names: Vec<String> = ["local/My 100%PATH% & engine!", "local/my 100%path% & engine!/deep", "local/part", "notes", "out", "gone", "../x"].map(String::from).into();
+        let whole = |why: &str| for f in ["lib.rs", "deep/x.rs"] { assert_eq!(std::fs::read_to_string(eng.join(f)).unwrap_or_default(), "mine\n", "{why}: {f}"); };
+        // An earlier run made something of its own there.
+        let (c, _) = clean_copy(&p, &[]).unwrap();
+        std::fs::create_dir_all(c.join("local/My 100%PATH% & engine!/old")).unwrap();
+        let at = c.join("local/My 100%PATH% & engine!");
+        let made = |what: &str| {
+            let (c, _) = clean_copy(&p, &names).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(is_link(&at) && at.join("deep/x.rs").exists() && !at.join("old").exists() && is_link(&c.join("local/part")), "{what}");
+            assert!(!c.join("notes").exists() && !is_link(&c.join("out")) && c.join("out/tracked.txt").exists() && !c.join("gone").exists(), "{what}: not ignored, tracked, not there");
+            whole(what);
+        };
+        made("the first time"); made("again");
+        // The next commit doesn't ignore the folder any more, or has files in it itself: neither the clean nor the checkout goes through the link.
+        std::fs::write(p.join(".gitignore"), "/out/\n").unwrap(); git_ok(&p, &["commit", "-qam", "not ignored"]).unwrap();
+        let (c, _) = clean_copy(&p, &names).unwrap(); whole("no longer ignored"); assert!(!c.join("local").exists());
+        std::fs::write(p.join(".gitignore"), "/local/\n/out/\n").unwrap(); git_ok(&p, &["commit", "-qam", "ignored again"]).unwrap();
+        made("ignored again");
+        let blob = { std::fs::write(p.join("out/b"), "theirs\n").unwrap(); git_ok(&p, &["hash-object", "-w", "out/b"]).unwrap() };
+        git_ok(&p, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},local/My 100%PATH% & engine!/lib.rs")]).unwrap(); git_ok(&p, &["commit", "-qm", "has it"]).unwrap();
+        clean_copy(&p, &names).unwrap(); whole("git has a file there"); assert!(!is_link(&at) && std::fs::read_to_string(at.join("lib.rs")).unwrap().trim() == "theirs");
+        git_ok(&p, &["rm", "-q", "--cached", "local/My 100%PATH% & engine!/lib.rs"]).unwrap(); git_ok(&p, &["commit", "-qm", "gone again"]).unwrap();
+        // Its git link is gone (it is made anew), it is removed with the links in it, and removed when the list of them is lost.
+        made("git has none"); std::fs::remove_file(c.join(".git")).unwrap(); made("made anew");
+        remove_clean(&p).unwrap(); whole("removed"); assert!(!c.exists() && !clean_links(&p).exists());
+        made("after that"); std::fs::remove_file(clean_links(&p)).unwrap(); made("the list was lost");
+        std::fs::remove_file(clean_links(&p)).unwrap(); remove_clean(&p).unwrap(); whole("removed without the list");
+        made("last"); unlink_clean(&p).unwrap(); whole("unlinked"); assert!(c.join("a.txt").exists() && !at.exists() && c.join("local").is_dir());
+        // The project is a folder of its repo.
+        let sub = p.join("app"); std::fs::create_dir_all(sub.join("dep")).unwrap(); std::fs::write(sub.join("dep/d.txt"), "d\n").unwrap(); std::fs::write(sub.join(".gitignore"), "dep/\n").unwrap();
+        git_ok(&p, &["add", "app/.gitignore"]).unwrap(); git_ok(&p, &["commit", "-qm", "app"]).unwrap();
+        let (c, _) = clean_copy(&sub, &["dep".into()]).unwrap();
+        assert!(is_link(&c.join("dep")) && c.join("dep/d.txt").exists());
+        drop_old_clean(&sub, std::time::Duration::ZERO);
+        assert!(!c.exists() && sub.join("dep/d.txt").exists());
         cleanup(&p);
     }
 
@@ -687,12 +820,12 @@ mod tests {
         for r in &ran { took(r); }
         assert!(merge(&p, 4).unwrap_err().starts_with("got is a git repository"));
         nothing("a merge of two sides");
-        clean_copy(&p).unwrap(); clean_copy(&p).unwrap();
+        clean_copy(&p, &[]).unwrap(); clean_copy(&p, &[]).unwrap();
         nothing("the clean copy");
         // A partial clone that lacks something: git doesn't go and get it.
         remove_clean(&p).unwrap();
         lose_blob(&p, "a.txt");
-        let e = clean_copy(&p).unwrap_err(); assert!(e.contains("partial clone") && e.contains("git fetch --refetch --no-filter"), "{e}");
+        let e = clean_copy(&p, &[]).unwrap_err(); assert!(e.contains("partial clone") && e.contains("git fetch --refetch --no-filter"), "{e}");
         nothing("a missing object");
         cleanup(&p);
     }

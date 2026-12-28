@@ -30,11 +30,19 @@ pub(super) enum Clean {
     Passed(crate::gate::CheckResult),
     /// It failed there too, on this commit, with this.
     Failed(String, crate::gate::CheckResult),
+    /// It failed there for want of this, which git ignores, so the copy hasn't got it: nothing about the commit.
+    Lacks(String),
 }
 
 impl Clean {
     /// The commit it failed on, and how.
     fn failed(&self) -> Option<(&str, &crate::gate::CheckResult)> { if let Clean::Failed(sha, r) = self { Some((sha, r)) } else { None } }
+    /// What a step's chat is told with a fix prompt: `Loose::note`, and why the clean copy couldn't tell.
+    fn note(&self, l: &crate::gate::Loose) -> Option<String> {
+        let mut s = l.note(self.failed())?;
+        if let Clean::Lacks(what) = self { s += &format!(" A run on a clean copy of the last commit, without those files, couldn't tell more: the copy lacks `{what}`, which git ignores. (A line `Clean-links: <folder>` in the notes at the top of BOARD.md links an ignored folder into the copy: tell the user which one it needs.)"); }
+        Some(s)
+    }
 }
 
 /// How the output of a check starts that passed on a clean copy only.
@@ -44,8 +52,9 @@ const CLEAN_MARK: &str = "[failed in the project folder";
 const CLEAN_KEPT: Duration = Duration::from_secs(3 * 86400);
 
 /// Run a check that failed in `project` once more on a clean copy of the last commit, when `loose` holds a step that can be judged there
-/// (blocks for as long as a whole build takes: the check's thread only).
-pub(super) fn clean_run(project: &str, command: &str, r: &crate::gate::CheckResult, loose: &LooseBy, limit: Duration, cancel: &std::sync::atomic::AtomicBool, turn: &dyn Fn(bool)) -> Clean {
+/// (blocks for as long as a whole build takes: the check's thread only). `links` = the board's `Clean-links:`, in the copy while the check runs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clean_run(project: &str, command: &str, links: &[String], r: &crate::gate::CheckResult, loose: &LooseBy, limit: Duration, cancel: &std::sync::atomic::AtomicBool, turn: &dyn Fn(bool)) -> Clean {
     let mut others: Vec<&str> = loose.values().filter(|l| l.clean_tells()).flat_map(|l| &l.others).map(String::as_str).collect();
     if others.is_empty() || !crate::gate::clean_worth(r, command, project) { return Clean::No; }
     others.sort(); others.dedup();
@@ -72,7 +81,10 @@ pub(super) fn clean_run(project: &str, command: &str, r: &crate::gate::CheckResu
     };
     HELD.lock().unwrap().get_or_insert_default().insert(project.to_string(), std::time::Instant::now() + limit + Duration::from_secs(crate::board::LOST_GRACE_SECS));
     turn(true);
-    let Ok((dir, sha)) = crate::worktree::clean_copy(root) else { return Clean::No };
+    struct Links<'a>(&'a std::path::Path);
+    impl Drop for Links<'_> { fn drop(&mut self) { if let Err(e) = crate::worktree::unlink_clean(self.0) { eprintln!("clean copy: {e}"); } } }
+    let _links = Links(root);
+    let (dir, sha) = match crate::worktree::clean_copy(root, links) { Ok(c) => c, Err(e) => { eprintln!("clean copy: {e}"); return Clean::No } };
     // Several steps failed at once and waited here for each other: the same command on the same commit stands for all of them.
     let same = LAST.lock().unwrap().get_or_insert_default().get(project).filter(|l| l.0 >= asked && l.1 == command && l.2 == sha).map(|l| l.3.clone());
     let mut c = match same {
@@ -88,7 +100,8 @@ pub(super) fn clean_run(project: &str, command: &str, r: &crate::gate::CheckResu
         return Clean::Passed(c);
     }
     // (A program that isn't there: most likely one that git ignores, so it says nothing about the commit.)
-    if matches!(c.outcome, crate::gate::Outcome::Exited(_)) && !crate::gate::not_found(&c.tail) { Clean::Failed(sha, c) } else { Clean::No }
+    if !matches!(c.outcome, crate::gate::Outcome::Exited(_)) || crate::gate::not_found(&c.tail) { return Clean::No; }
+    match crate::worktree::clean_lacks(root, &dir, &c.tail) { Some(what) => Clean::Lacks(what), None => Clean::Failed(sha, c) }
 }
 
 /// A chat's `touched` list names `f` (lower case, `/`), itself or by a folder or wildcard of a shell command. These are paths from the project
@@ -107,7 +120,7 @@ fn clean_split(steps: &[(u32, f64)], loose: &LooseBy, clean: &Clean) -> (Vec<u32
 /// Whose failure it is goes by the files the shared run named, not the clean one's: that one may name files only because something git ignores is missing.
 fn split_parts(rest: &[u32], cleared: &[u32], owners: &[u32], triage: &HashMap<u32, crate::gate::Triage>, loose: &LooseBy, clean: &Clean, review: impl Fn(u32, &crate::gate::CheckResult) -> Option<Option<crate::gate::Verdict>>) -> Vec<RunPart> {
     let mut per = run_parts(rest, owners, triage);
-    for p in &mut per { p.note = loose.get(&p.id).and_then(|l| l.note(clean.failed())); }
+    for p in &mut per { p.note = loose.get(&p.id).and_then(|l| clean.note(l)); }
     if let Clean::Passed(c) = clean {
         per.extend(cleared.iter().filter_map(|&id| Some(RunPart { id, verdict: review(id, c)?, triage: None, waits: false, result: Some(c.clone()), note: None })));
     }
@@ -1014,7 +1027,8 @@ impl Backend {
                     let mut r = if command.trim().is_empty() && dir.is_ok() { crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(0), tail: String::new(), files: vec![] } }
                         else {
                             // The board's `Check-timeout:` line, when it has one.
-                            let limit = board.ok().flatten().and_then(|b| b.check_timeout).map(|s| Duration::from_secs(s as u64)).unwrap_or(crate::gate::CHECK_TIMEOUT);
+                            let board = board.ok().flatten();
+                            let limit = board.as_ref().and_then(|b| b.check_timeout).map(|s| Duration::from_secs(s as u64)).unwrap_or(crate::gate::CHECK_TIMEOUT);
                             let clock = |secs: Duration| if let Some(b) = me.upgrade() { if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.solo_limit(id, &cancel, secs.as_secs() as u32, now_ms()); } };
                             clock(limit);
                             let Some(mut r) = run_there(&dir, &command, limit, &cancel, false) else { if let Some(b) = me.upgrade() { stopped(b); } return };
@@ -1026,9 +1040,9 @@ impl Backend {
                                 if loose.values().any(|l| l.clean_tells()) { clock(more); }
                                 // (Its time counts from when the copy is its own; while it waits for that, it isn't lost.)
                                 let turn = |own: bool| if own { clock(more) } else if let Some(b) = me.upgrade() { if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.solo_waiting(id, &cancel); } };
-                                clean = Some(clean_run(&project, &command, &r, &loose, more, &cancel, &turn));
+                                clean = Some(clean_run(&project, &command, board.as_ref().map_or(&[], |b| &b.clean_links), &r, &loose, more, &cancel, &turn));
                                 if matches!(clean, Some(Clean::Stopped)) { if let Some(b) = me.upgrade() { stopped(b); } return; }
-                                note = loose.get(&id).and_then(|l| l.note(clean.as_ref().and_then(Clean::failed)));
+                                note = loose.get(&id).and_then(|l| clean.as_ref()?.note(l));
                             } else { crate::worktree::drop_old_clean(std::path::Path::new(&project), CLEAN_KEPT); }
                             r
                         };
@@ -1078,7 +1092,8 @@ impl Backend {
                         // (The run goes on, so its clock starts again: `reclaim_lost_run` would take it for lost, and its time is no guide to the usual one.)
                         let Some(l) = me.upgrade().map(|b| { let l = b.board_loose(&project, &ids, dir.as_deref().unwrap_or("")); if l.values().any(|l| l.clean_tells()) { if let Some(x) = b.board_mem.lock().unwrap().get_mut(&project).and_then(|m| m.run.as_mut()).filter(|x| x.seq == run.seq) { x.started = now_ms(); x.limit_secs = more.as_secs() as u32; x.warned = true; } } l }) else { return };
                         loose = l;
-                        clean = clean_run(&project, &run.command, f, &loose, more, &run.cancel, &|_| ());
+                        let links = me.upgrade().and_then(|b| b.board_of_any(&project, &ids)).map(|b| b.clean_links).unwrap_or_default();
+                        clean = clean_run(&project, &run.command, &links, f, &loose, more, &run.cancel, &|_| ());
                     } else if r.is_some() { crate::worktree::drop_old_clean(std::path::Path::new(&project), CLEAN_KEPT); }
                     if matches!(clean, Clean::Stopped) { r = None; }
                     let (cleared, rest) = clean_split(&run.steps, &loose, &clean);
@@ -2384,7 +2399,7 @@ mod tests {
             let r = crate::gate::run(p, check, Duration::from_secs(120));
             assert!(!r.passed(), "{r:?}");
             let loose = LooseBy::from([(1, crate::gate::Loose::of(&uncommitted_in(p), &[], Some(&strs(files))))]);
-            clean_run(p, check, &r, &loose, Duration::from_secs(120), &AtomicBool::new(false), &|_| ())
+            clean_run(p, check, &[], &r, &loose, Duration::from_secs(120), &AtomicBool::new(false), &|_| ())
         };
         fs::write(d.join("src/theirs.txt"), "half\n").unwrap();
         assert_eq!(uncommitted_in(p), ["src/theirs.txt"]);
@@ -2396,7 +2411,7 @@ mod tests {
         let c = go(&["src/mine.txt"]);
         assert!(c.failed().is_some_and(|(s, r)| s.len() == 7 && r.code() == Some(1)));
         assert_eq!(fs::read_to_string(d.join("src/theirs.txt")).unwrap(), "half\n", "the other chat's file is untouched");
-        let stop = clean_run(p, "ping -n 600 127.0.0.1 > nul", &crate::gate::run(p, "exit 1", Duration::from_secs(60)), &LooseBy::from([(1, crate::gate::Loose::of(&strs(&["x"]), &[], Some(&[])))]), Duration::from_secs(120), &AtomicBool::new(true), &|_| ());
+        let stop = clean_run(p, "ping -n 600 127.0.0.1 > nul", &[], &crate::gate::run(p, "exit 1", Duration::from_secs(60)), &LooseBy::from([(1, crate::gate::Loose::of(&strs(&["x"]), &[], Some(&[])))]), Duration::from_secs(120), &AtomicBool::new(true), &|_| ());
         assert!(matches!(stop, Clean::Stopped));
         let _ = fs::remove_dir_all(&d);
     }
@@ -2419,7 +2434,7 @@ mod tests {
         let ctx = |f: Option<&'static [String]>| crate::board::GateCtx { effort: None, model: None, files: f, command: check };
         for id in [1, 2] { m.gate_queue(id, &ctx(None), id as f64); }
         let run = m.next_run(&b, 600, 1e3).unwrap();
-        let go = |loose: &LooseBy| { let r = crate::gate::run(p, check, Duration::from_secs(120)); assert!(!r.passed(), "{r:?}"); let c = clean_run(p, check, &r, loose, Duration::from_secs(120), &AtomicBool::new(false), &|_| ()); (r, c) };
+        let go = |loose: &LooseBy| { let r = crate::gate::run(p, check, Duration::from_secs(120)); assert!(!r.passed(), "{r:?}"); let c = clean_run(p, check, &[], &r, loose, Duration::from_secs(120), &AtomicBool::new(false), &|_| ()); (r, c) };
         let loose = loose_now();
         let (r, clean) = go(&loose);
         let (cleared, rest) = clean_split(&run.steps, &loose, &clean);
@@ -2459,7 +2474,46 @@ mod tests {
         assert_eq!(r.code(), Some(1), "{r:?}");
         let loose = LooseBy::from([(1, crate::gate::Loose::of(&uncommitted_in(p), &[], Some(&[])))]);
         assert!(loose[&1].clean_tells());
-        assert!(matches!(clean_run(p, ".\\check.cmd", &r, &loose, Duration::from_secs(120), &AtomicBool::new(false), &|_| ()), Clean::No));
+        assert!(matches!(clean_run(p, ".\\check.cmd", &[], &r, &loose, Duration::from_secs(120), &AtomicBool::new(false), &|_| ()), Clean::No));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The check needs a folder git ignores (an engine's source, say). Named on the board it is in the copy while the check runs; not named, the run
+    /// there says nothing about the commit, and isn't told as a failure of it.
+    #[test]
+    fn a_check_that_needs_an_ignored_folder_runs_on_the_clean_copy() {
+        let d = repo("ignored-dep");
+        let p = d.to_str().unwrap();
+        for f in ["game", "local/engine", "docs"] { fs::create_dir_all(d.join(f)).unwrap(); }
+        fs::write(d.join(".gitignore"), "/local\ntarget/\n").unwrap();
+        fs::write(d.join("game/Cargo.toml"), "[package]\nname = \"game\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\nengine = { path = \"../local/engine\" }\n[workspace]\n").unwrap();
+        fs::write(d.join("game/lib.rs"), "pub fn two() -> i32 { engine::one() + 1 }\n").unwrap();
+        fs::write(d.join("game/Cargo.lock"), "version = 4\n\n[[package]]\nname = \"engine\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"game\"\nversion = \"0.1.0\"\ndependencies = [\n \"engine\",\n]\n").unwrap();
+        fs::write(d.join("local/engine/Cargo.toml"), "[package]\nname = \"engine\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n").unwrap();
+        fs::write(d.join("local/engine/lib.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+        commit(&d, OLD, "init");
+        // (`metadata` reads every manifest, as each cargo command does first, and builds nothing.)
+        let check = "cargo metadata --offline --locked --format-version 1 --manifest-path game/Cargo.toml > nul";
+        let ok = crate::gate::run(p, check, Duration::from_secs(300)); assert!(ok.passed(), "{ok:?}");
+        let go = |check: &str, links: &[&str]| {
+            let r = crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(1), tail: "theirs".into(), files: vec![] };
+            let loose = LooseBy::from([(1, crate::gate::Loose::of(&uncommitted_in(p), &[], Some(&strs(&["game"]))))]);
+            assert!(loose[&1].clean_tells());
+            let c = clean_run(p, check, &strs(links), &r, &loose, Duration::from_secs(300), &AtomicBool::new(false), &|_| ());
+            let n = c.note(&loose[&1]).unwrap();
+            assert!(!d.join(".worktrees/check-clean/local/engine").exists() && !d.join(".worktrees/check-clean.links").exists(), "no link is left behind");
+            assert!(fs::read_to_string(d.join("local/engine/lib.rs")).unwrap().contains("one()"));
+            (c, n)
+        };
+        fs::write(d.join("docs/theirs.txt"), "half\n").unwrap();
+        let (c, n) = go(check, &[]);
+        assert!(matches!(&c, Clean::Lacks(w) if w.eq_ignore_ascii_case("local/engine/Cargo.toml")) && c.failed().is_none(), "{n}");
+        assert!(n.contains("the copy lacks `local/engine/") && n.contains("Clean-links:") && !n.contains("failed on a clean copy"), "{n}");
+        assert!(matches!(go(check, &["local/engine"]).0, Clean::Passed(_)));
+        // With the folder there a failure is the commit's, and so is a file that isn't there because nobody committed it.
+        assert!(matches!(go("type local\\engine\\lib.rs & exit 1", &["local/engine"]).0, Clean::Failed(..)));
+        let (c, n) = go("echo %CD%\\docs\\theirs.txt is missing& exit 1", &["local/engine"]);
+        assert!(matches!(c, Clean::Failed(..)) && n.contains("failed on a clean copy"), "{n}");
         let _ = fs::remove_dir_all(&d);
     }
 

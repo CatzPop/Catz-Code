@@ -158,6 +158,26 @@ pub(super) fn timeout_line(line: &str) -> Option<u32> {
     (1..=180).contains(&mins).then_some(mins * 60)
 }
 
+/// `Clean-links: local/engine, node_modules` (also bold, items in backticks) in the board's notes: folders git ignores that a check on the clean copy
+/// needs (`worktree::clean_copy`). None = not such a line, or an item that isn't a plain folder in the project (`plain_folder`).
+pub(super) fn clean_links_line(line: &str) -> Option<Vec<String>> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    if !l.get(..12)?.eq_ignore_ascii_case("clean-links:") { return None; }
+    let mut out: Vec<String> = vec![];
+    for t in l[12..].trim_start_matches(['*', '_']).trim().split(',') {
+        let t = t.trim().trim_matches('`').replace('\\', "/");
+        let t = t.trim_start_matches("./").trim_end_matches('/').to_string();
+        if !plain_folder(&t) { return None; }
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(&t)) { out.push(t); }
+    }
+    Some(out)
+}
+/// A folder below the project folder, written plainly: no drive, no way up, no wildcard, and nothing of git's or the dashboard's own.
+pub fn plain_folder(p: &str) -> bool {
+    p.split('/').all(|c| !c.is_empty() && !c.starts_with(' ') && !c.ends_with(['.', ' ']) && !c.eq_ignore_ascii_case(".git") && !c.eq_ignore_ascii_case(".worktrees"))
+        && !p.contains(|c: char| c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\\'))
+}
+
 /// `Context-cap: 200k` (also `1m`, backticks, bold) in the board's notes: how much context one step should fit in, in tokens. `off` (also `none`, `0`) = Some(0).
 /// None = not such a line, or a size that can't be read.
 pub(super) fn context_cap_line(line: &str) -> Option<u64> {
@@ -443,6 +463,7 @@ pub fn parse(raw: &str) -> Board {
     b.check = intro.iter().find_map(|l| check_line(l));
     b.shared_checks = intro.iter().any(|l| shared_line(l));
     b.check_timeout = intro.iter().find_map(|l| timeout_line(l));
+    b.clean_links = intro.iter().find_map(|l| clean_links_line(l)).unwrap_or_default();
     b.context_cap = intro.iter().find_map(|l| context_cap_line(l));
     b.intro = intro.iter().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect::<Vec<_>>().join("\n").trim().to_string();
     b

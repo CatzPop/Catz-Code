@@ -1854,7 +1854,7 @@ pub(crate) mod tests {
             assert!(locate(&d).is_none() && status(&d, &repo).is_none() && links(&dir).is_err(), "{what}");
             assert!(commit_tracked(&d, "m", &[], &[]).is_err() && switch(&d, "main", false).is_err() && fetch(&d, true).is_err(), "{what}");
             assert_eq!(changes::diff(&d, "HEAD", &["a.rs".into()]), why);
-            assert_eq!(worktree::create(&dir, 1).unwrap_err(), why); assert_eq!(worktree::merge_as(&dir, 1, "1").unwrap_err(), why); assert_eq!(worktree::clean_copy(&dir).unwrap_err(), why);
+            assert_eq!(worktree::create(&dir, 1).unwrap_err(), why); assert_eq!(worktree::merge_as(&dir, 1, "1").unwrap_err(), why); assert_eq!(worktree::clean_copy(&dir, &[]).unwrap_err(), why);
         };
         let nested = |at: &str| { let s = dir.join(at); put(&s, "f", "1\n"); by_hand(&s, &["init", "-q", "-b", "main"]); by_hand(&s, &["add", "."]); by_hand(&s, &["commit", "-qm", "n"]); s };
         let gone = |at: &str| { let s = dir.join(at); if s.join(".git").is_file() { std::fs::remove_file(s.join(".git")).unwrap(); } remove_tree(&s); };
