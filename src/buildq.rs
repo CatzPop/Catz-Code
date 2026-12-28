@@ -3,8 +3,9 @@
 //! other): one ticket per build, `jobs/<pid>.txt`, lines `key=value`, `chat` = the session id. A ticket counts only with its last line `end=1`
 //! and its process alive. No queue on this PC = no tickets, and the words come from the chat's running command alone.
 //! IO only in `tick` (the console thread); the state thread hands in the rest (`set_acts`), the sidebar reads both with `now`.
-//! The Builds button and view (`ui/builds_view.rs`) read the whole queue through `queue` (a thread of its own). The app writes two things: the
-//! mode (`write_mode`) and the order the user dragged the waiting builds into (`write_order`, the queue's `order.txt`).
+//! The Builds button and view (`ui/builds_view.rs`) read the whole queue through `queue` (a thread of its own). The app writes three things: the
+//! mode (`write_mode`), the order the user dragged the waiting builds into (`write_order`, the queue's `order.txt`), and the projects whose builds
+//! go before all others (`write_first`, its `priority.txt`).
 use crate::home_layout::Status;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -86,8 +87,12 @@ fn order(dir: &Path) -> Vec<String> {
     }
     LAST.lock().unwrap().get(dir).cloned().unwrap_or_default()
 }
-/// The queue's own order (`shim.cs`): the builds in `order` as listed there, then the rest as they were asked for.
-fn turn(order: &[String], pid: u32, start: u64, at: f64) -> (usize, u64, u32) { let k = key(pid, start); (order.iter().position(|x| *x == k).unwrap_or(usize::MAX), at.max(0.0) as u64, pid) }
+/// The queue's own order (`shim.cs`): the builds of projects with priority (`first` in their ticket), then the others; in each group the builds in
+/// `order` as listed there, then the rest as they were asked for.
+fn turn(order: &[String], first: bool, pid: u32, start: u64, at: f64) -> Turn { let k = key(pid, start); (!first, order.iter().position(|x| *x == k).unwrap_or(usize::MAX), at.max(0.0) as u64, pid) }
+type Turn = (bool, usize, u64, u32);
+/// A folder as `priority.txt` is compared, like the queue does it.
+pub fn norm(p: &str) -> String { p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase() }
 /// `list` with `from` put into the gap before index `to` (`list.len()` = at the end). None = it stays where it is, or it isn't waiting any more.
 pub fn moved(mut list: Vec<String>, from: &str, to: usize) -> Option<Vec<String>> {
     let i = list.iter().position(|x| x == from)?;
@@ -101,7 +106,7 @@ pub fn moved(mut list: Vec<String>, from: &str, to: usize) -> Option<Vec<String>
 /// The builds in the queue's folder `dir`, by the chat that started them. `alive(pid, its start time)`. A missing or unreadable folder: none.
 fn read(dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> HashMap<String, Build> {
     let mut run = HashMap::new();
-    let mut wait: Vec<((usize, u64, u32), String, Build)> = vec![];
+    let mut wait: Vec<(Turn, String, Build)> = vec![];
     let order = order(dir);
     for t in tickets(dir, alive) {
         let s = |k: &str| t.get(k).map_or("", String::as_str);
@@ -110,7 +115,7 @@ fn read(dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> HashMap<String, Build> 
         let waits = s("state") == "wait";
         let b = Build { place: 0, testing: matches!(s("cmd"), "test" | "t" | "bench" | "nextest") && s("phase") == "running", app: s("state") == "app", at: n("at"), run: n("run"), last: n("last"), args: s("args").into(), why: s("why").into() };
         let chat = s("chat").to_string();
-        if waits { wait.push((turn(&order, pid, s("start").parse().unwrap_or(0), b.at), chat, b)); }
+        if waits { wait.push((turn(&order, s("first") == "1", pid, s("start").parse().unwrap_or(0), b.at), chat, b)); }
         // two at once: the one that started last, a build before a program that only runs
         else if !chat.is_empty() { let old = run.get(&chat); if old.is_none_or(|o: &Build| (!b.app, b.run) > (!o.app, o.run)) { run.insert(chat, b); } }
     }
@@ -129,7 +134,7 @@ fn alive(pid: u32, start: u64) -> bool { crate::util::pid_alive(pid) && (start =
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Job {
     pub pid: u32, /** when its process started, for `key` */ pub start: u64, pub chat: String, /** who asked: "chat", "check" (a board check) or "you" (a terminal) */ pub from: String, pub root: String, pub args: String, pub why: String,
-    pub at: f64, pub run: f64, pub last: f64,
+    pub at: f64, pub run: f64, pub last: f64, /** its project has priority */ pub first: bool,
     /// The parts it compiles right now (the queue names 12 at most), how many threads it may use, and how many it uses.
     pub now: Vec<String>, pub limit: usize, pub used: usize,
     /// Processor time so far.
@@ -146,6 +151,8 @@ pub struct Queue {
     /// auto, here, away or paused; `away_builds`, `away_min`, `long_min` (a build this old lets one more in): what its settings say.
     pub mode: String, pub away_builds: usize, pub away_min: usize, pub long_min: usize,
     pub run: Vec<Job>, pub wait: Vec<Job>, /** newest first, since midnight */ pub past: Vec<Past>,
+    /// The folders of the projects whose builds go before all others.
+    pub first: Vec<String>,
     pub threads: usize, /** threads the builds leave to the user */ pub kept: usize, /** processor load in percent */ pub cpu: u32, /** free memory in GB */ pub mem: u32,
     /// The view's part has been read.
     pub full: bool,
@@ -216,9 +223,43 @@ fn set_order_in(dir: &Path, keys: &[String], passive: bool) -> std::io::Result<(
     }
 }
 
+/// The projects given priority or not that aren't written yet, in the order they were clicked.
+static FIRSTS: Mutex<Vec<(String, bool)>> = Mutex::new(vec![]);
+/// The user switched "Goes first" for the project in this folder: written by `write_first`, which a worker thread runs after this.
+pub fn pick_first(folder: String, on: bool) { FIRSTS.lock().unwrap().push((folder, on)); }
+/// Write the switches clicked since the last time, one at a time like `write_mode`. IO: worker thread only (`Backend::set_build_first`).
+pub fn write_first() -> std::io::Result<()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let picks = std::mem::take(&mut *FIRSTS.lock().unwrap());
+    if picks.is_empty() { return Ok(()); }
+    set_first_in(&dir(), &picks, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed))?;
+    wake();
+    Ok(())
+}
+/// The folders in `priority.txt`. No file: none.
+fn read_first(dir: &Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read_to_string(dir.join("priority.txt")) { Ok(t) => Ok(t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]), Err(e) => Err(e) }
+}
+/// `passive`: a read-only copy of the app, which writes nothing.
+fn set_first_in(dir: &Path, picks: &[(String, bool)], passive: bool) -> std::io::Result<()> {
+    if passive { return Ok(()); }
+    // a waiting build may have the file open just then
+    let mut tries = 0;
+    loop {
+        let done = read_first(dir).and_then(|mut v| {
+            for (f, on) in picks { v.retain(|x| norm(x) != norm(f)); if *on { v.push(f.clone()); } }
+            crate::util::write_atomic(&dir.join("priority.txt"), v.iter().map(|f| format!("{f}\n")).collect::<String>().as_bytes())
+        });
+        tries += 1;
+        if done.is_ok() || tries > 40 { return done; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// What a thread that reads the queue keeps between two looks.
 #[derive(Default)]
-struct Look { settings: String, /** each build's processor time over the last seconds */ cpu: HashMap<u32, Vec<(f64, f64)>>, past: Vec<Past>, past_at: Option<(u64, std::time::SystemTime)>, idle: Option<(u64, u64)> }
+struct Look { settings: String, first: Vec<String>, /** each build's processor time over the last seconds */ cpu: HashMap<u32, Vec<(f64, f64)>>, past: Vec<Past>, past_at: Option<(u64, std::time::SystemTime)>, idle: Option<(u64, u64)> }
 impl Look {
     fn head(&mut self, dir: &Path) -> Queue {
         if !dir.join("jobs").is_dir() { return Queue::default(); }
@@ -239,7 +280,7 @@ impl Look {
         for t in tickets(dir, alive) {
             let s = |k: &str| t.get(k).cloned().unwrap_or_default();
             let n = |k: &str| t.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-            let mut j = Job { pid: n("pid") as u32, start: s("start").parse().unwrap_or(0), chat: s("chat"), from: s("from"), root: s("root"), args: s("args"), why: s("why"), at: n("at"), run: n("run"), last: n("last"), now: s("now").split(',').filter(|x| !x.is_empty()).map(String::from).collect(), limit: n("threads") as usize, used: 0, cpu: n("cpu") };
+            let mut j = Job { pid: n("pid") as u32, start: s("start").parse().unwrap_or(0), chat: s("chat"), from: s("from"), root: s("root"), args: s("args"), why: s("why"), at: n("at"), run: n("run"), last: n("last"), first: s("first") == "1", now: s("now").split(',').filter(|x| !x.is_empty()).map(String::from).collect(), limit: n("threads") as usize, used: 0, cpu: n("cpu") };
             match s("state").as_str() {
                 "wait" => wait.push(j),
                 "run" => {
@@ -253,8 +294,10 @@ impl Look {
         self.cpu.retain(|p, _| q.run.iter().any(|j| j.pid == *p));
         q.run.sort_by(|a, b| a.run.total_cmp(&b.run));
         let order = order(dir);
-        wait.sort_by_key(|j| turn(&order, j.pid, j.start, j.at));
+        wait.sort_by_key(|j| turn(&order, j.first, j.pid, j.start, j.at));
         q.wait = wait;
+        match read_first(dir) { Ok(v) => self.first = v, Err(_) => {} } // (being replaced: what it said last)
+        q.first = self.first.clone();
         let free = if q.mode == "away" { self.num("away_free_threads", 0) } else { self.num("here_free_threads", 4) };
         let may = q.run.iter().map(|j| j.limit).max().unwrap_or(q.threads.saturating_sub(free)).clamp(1, q.threads);
         q.kept = q.threads - may;
@@ -353,7 +396,8 @@ fn demo_queue() -> Queue {
     let p = |ago: f64, from: &str, name: &str, root: &String, args: &str, ran: f64, code| Past { end: t - ago, root: root.clone(), from: from.into(), chat: id(name), ran, code, args: args.into() };
     Queue { there: true, mode: "auto".into(), away_builds: 3, away_min: 10, long_min: 3, threads: 16, kept: 4, cpu: 71, mem: 13, full: true,
         run: vec![j(1, "Erosion pass", &beyond, "build --release", 560_000.0, 541_500.0, 1_320_000.0, &["world_gen", "noise_fields", "wgpu_core", "naga", "heightmap", "render_graph", "mesh_tools"]), j(2, "Wall jump", &beyond, "test movement", 50_000.0, 40_000.0, 66_000.0, &["movement", "physics"])],
-        wait: vec![j(3, "", &clipper, "test --locked", 120_000.0, 0.0, 60_000.0, &[]), j(4, "Patrol + chase", &beyond, "test ai::", 90_000.0, 0.0, 60_000.0, &[])],
+        wait: vec![Job { first: true, ..j(3, "", &clipper, "test --locked", 80_000.0, 0.0, 60_000.0, &[]) }, j(4, "Patrol + chase", &beyond, "test ai::", 90_000.0, 0.0, 60_000.0, &[])],
+        first: vec![clipper.clone()],
         past: vec![p(60e3, "chat", "Biome map", &beyond, "test biomes", 48e3, 0), p(200e3, "check", "", &clipper, "check", 35e3, 0), p(420e3, "chat", "Patrol + chase", &beyond, "test ai::", 60e3, 101), p(600e3, "chat", "Pause menu", &beyond, "build", 180e3, 0), p(900e3, "you", "", &clipper, "run", 22e3, 0)],
         ..Default::default() }
 }
@@ -648,6 +692,32 @@ mod tests {
         assert_eq!(pids(&d), [1, 2, 3], "another process that got the number isn't the one listed");
         set_order_in(&d, &[key(2, 7)], true).unwrap();
         assert_eq!(pids(&d), [1, 2, 3], "a read-only copy writes nothing");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_project_with_priority_goes_before_the_others() {
+        let wait = |pid: u32, ago: f64, more: &str| (format!("{pid}.txt"), t(pid, &format!("c{pid}"), "wait", NOW - ago, &format!("{more}end=1")));
+        let files = [wait(1, 9_000.0, ""), wait(2, 5_000.0, "first=0\n"), wait(3, 4_000.0, "first=1\n"), wait(4, 3_000.0, "first=1\n")];
+        let d = queue("first", &files.iter().map(|(f, t)| (f.as_str(), t.clone())).collect::<Vec<_>>());
+        let pids = |d: &Path| Look::default().all(d, NOW, &|_, _| true).wait.iter().map(|j| j.pid).collect::<Vec<_>>();
+        assert_eq!(pids(&d), [3, 4, 1, 2]);
+        set_order_in(&d, &[key(2, 7), key(4, 7)], false).unwrap();
+        assert_eq!(pids(&d), [4, 3, 2, 1], "the dragged order counts within each group");
+        assert_eq!(words(&d, &|_, _| true)[3], ("c4".to_string(), "1st in line".to_string()));
+        // the switches: the same folder written another way is the same project
+        let set = |v: &[(&str, bool)], passive| set_first_in(&d, &v.iter().map(|(f, on)| (f.to_string(), *on)).collect::<Vec<_>>(), passive).unwrap();
+        let first = || Look::default().all(&d, NOW, &|_, _| true).first;
+        assert!(first().is_empty());
+        set(&[(r"C:\demo\a", true), (r"C:\demo\b", true)], false);
+        set(&[("c:/demo/A/", false), (r"C:\demo\b", true)], false);
+        assert_eq!(first(), [r"C:\demo\b"]);
+        set(&[(r"C:\demo\c", true)], true);
+        assert_eq!(first(), [r"C:\demo\b"], "a read-only copy writes nothing");
+        // a file that isn't text is left alone
+        std::fs::write(d.join("priority.txt"), [0xff, 0xfe, 0x00]).unwrap();
+        assert!(set_first_in(&d, &[(r"C:\demo\c".into(), true)], false).is_err());
+        assert_eq!(std::fs::read(d.join("priority.txt")).unwrap(), [0xff, 0xfe, 0x00]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

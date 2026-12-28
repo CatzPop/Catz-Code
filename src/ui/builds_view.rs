@@ -11,6 +11,10 @@ const LINE_H: f32 = 31.0;
 /// The gap between the waiting rows (0 = above the first) that is nearest to `y`, `top` being where the first row starts.
 fn gap(y: f32, top: f32, rows: usize) -> usize { ((y - top) / LINE_H).round().clamp(0.0, rows as f32) as usize }
 
+/// The gap a dragged row lands in: projects with priority stay before the others, so a row stays among its own kind. `firsts` = how many of the
+/// `rows` have priority (they are on top), `first` = the dragged one does.
+fn own_gap(gap: usize, first: bool, firsts: usize, rows: usize) -> usize { if first { gap.min(firsts) } else { gap.clamp(firsts, rows) } }
+
 /// The colour of each running build, on its card and its threads. (Amber is "your turn" only.)
 const COLS: [Color32; 4] = [BUSY, MAYBE, OK, PEACH];
 
@@ -86,9 +90,34 @@ fn mode_row(ui: &mut egui::Ui, name: &str, what: &str, on: bool) -> egui::Respon
 
 /// The project a build's folder belongs to: the deepest one around it, else the folder's own name.
 fn project_of(snap: &Snapshot, root: &str) -> String {
-    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    use crate::buildq::norm;
     let r = norm(root);
     snap.projects.iter().filter(|p| { let q = norm(&p.path); !q.is_empty() && (r == q || r.strip_prefix(&q).is_some_and(|x| x.starts_with('\\'))) }).max_by_key(|p| p.path.len()).map_or_else(|| basename(root), |p| p.name.clone())
+}
+/// The projects "Goes first" lists: (folder, name, on). The ones that are on come first, also a folder that is no project of the app (any more).
+fn firsts(snap: &Snapshot, on: &[String]) -> Vec<(String, String, bool)> {
+    use crate::buildq::norm;
+    let is_on = |p: &str| on.iter().any(|f| norm(f) == norm(p));
+    let mut v: Vec<_> = on.iter().map(|f| (f.clone(), snap.projects.iter().find(|p| norm(&p.path) == norm(f)).map_or_else(|| basename(f), |p| p.name.clone()), true)).collect();
+    v.extend(snap.projects.iter().filter(|p| !p.path.is_empty() && !is_on(&p.path)).map(|p| (p.path.clone(), p.name.clone(), false)));
+    v
+}
+/// "Goes first: Beyond ▾", with a switch for each project. Gives back the folder that was switched, and to what.
+fn first_button(ui: &mut egui::Ui, snap: &Snapshot, on: &[String]) -> Option<(String, bool)> {
+    let all = firsts(snap, on);
+    let names: Vec<&str> = all.iter().filter(|x| x.2).map(|x| x.1.as_str()).collect();
+    let text = match names[..] { [] => "Goes first: no project ▾".into(), [a] => format!("Goes first: {} ▾", crate::util::clip(a, 30)), [a, ..] => format!("Goes first: {} and {} more ▾", crate::util::clip(a, 24), names.len() - 1) };
+    let r = button(ui, &text, Btn::Normal, true);
+    let (id, mut act) = (egui::Id::new("builds_first"), None);
+    egui::Popup::menu(&r).id(id).align(egui::RectAlign::BOTTOM_START).gap(6.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_width(280.0);
+        menu_caption(ui, "THEIR BUILDS GO BEFORE ALL OTHERS");
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| for (folder, name, on) in &all {
+            if ui.push_id(folder, |ui| menu_row(ui, MenuIcon::Folder, &crate::util::clip(name, 28), MenuEnd::Switch(*on))).inner.clicked() { act = Some((folder.clone(), !on)); }
+        });
+    });
+    if !egui::Popup::is_id_open(ui.ctx(), id) { r.on_hover_text(format!("Waiting builds of these projects start before every other project's. A build that runs is not stopped{}", if names.len() > 1 { format!("\n{}", names.join(", ")) } else { String::new() })); }
+    act
 }
 /// Who asked for a build, and the chat a click on it opens (one the app still knows).
 fn who(snap: &Snapshot, from: &str, chat: &str) -> (String, Option<String>) {
@@ -193,7 +222,7 @@ impl Ui {
             }
             // One line per build: number or tick, who, project, command, time.
             // `grab`: a waiting build's key, its row can be dragged.
-            let mut line = |ui: &mut egui::Ui, id: (&str, u64), first: (String, Color32), from: &str, chat: &str, root: &str, args: &str, end: String, tip: &str, grab: Option<String>| {
+            let mut line = |ui: &mut egui::Ui, id: (&str, u64), first: (String, Color32), from: &str, chat: &str, root: &str, args: &str, end: String, tip: &str, grab: Option<String>, first_too: bool| {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(w, LINE_H), Sense::hover());
                 let (name, chat) = who(snap, from, chat);
                 let args = crate::buildq::command(args);
@@ -210,19 +239,23 @@ impl Ui {
                 let at = |x: f32, w: f32| egui::Rect::from_min_size(r.min + Vec2::new(x, 0.0), Vec2::new(w.max(0.0), 30.0));
                 text_in(ui, at(4.0, 22.0), RichText::new(first.0).size(12.5).color(first.1), false);
                 text_in(ui, at(28.0, nw), RichText::new(name).size(13.0).color(TEXT), false);
-                text_in(ui, at(28.0 + nw + 8.0, pw), RichText::new(project_of(snap, root)).size(12.5).color(DIM), false);
+                text_in(ui, at(28.0 + nw + 8.0, pw), RichText::new(project_of(snap, root)).size(12.5).color(if first_too { *TEXT } else { *DIM }), false);
                 let x = 28.0 + nw + pw + 16.0;
                 if wide { text_in(ui, at(x, w - x - ew - 8.0), RichText::new(args).size(12.0).monospace().color(DIM), false); }
                 text_in(ui, at(w - ew - 2.0, ew), RichText::new(end).size(12.5).color(DIM), true);
             };
-            if !q.off { caption(ui, if q.wait.len() > 1 { "Waiting, next one first  ·  drag to change the order" } else { "Waiting, next one first" }); if q.wait.is_empty() { note(ui, "Nobody is waiting."); } }
+            if !q.off { caption(ui, if q.wait.len() > 1 { "Waiting, next one first  ·  drag to change the order" } else { "Waiting, next one first" }); 
+                if let Some((f, on)) = first_button(ui, snap, &q.first) { if !demo(snap) { self.b.set_build_first(f, on); } }
+                ui.add_space(6.0);
+                if q.wait.is_empty() { note(ui, "Nobody is waiting."); }
+            }
             let top = ui.cursor().min;
-            for (i, j) in q.wait.iter().enumerate() { line(ui, ("wait", j.pid as u64), ((i + 1).to_string(), *DIM), &j.from, &j.chat, &j.root, &j.args, dur(now - j.at), &j.why, Some(crate::buildq::key(j.pid, j.start))); }
+            for (i, j) in q.wait.iter().enumerate() { line(ui, ("wait", j.pid as u64), ((i + 1).to_string(), *DIM), &j.from, &j.chat, &j.root, &j.args, dur(now - j.at), &j.why, Some(crate::buildq::key(j.pid, j.start)), j.first); }
             // A row is being dragged: a line shows where it lands; let go over the list to put it there.
             if let Some(held) = egui::DragAndDrop::payload::<Held>(ui.ctx()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 let list = egui::Rect::from_min_size(top, Vec2::new(w, q.wait.len() as f32 * LINE_H)).expand2(Vec2::new(0.0, LINE_H));
-                let at = ui.ctx().pointer_latest_pos().filter(|p| list.contains(*p)).map(|p| gap(p.y, top.y, q.wait.len()));
+                let at = ui.ctx().pointer_latest_pos().filter(|p| list.contains(*p)).map(|p| own_gap(gap(p.y, top.y, q.wait.len()), q.wait.iter().any(|j| j.first && crate::buildq::key(j.pid, j.start) == held.0), q.wait.iter().filter(|j| j.first).count(), q.wait.len()));
                 if let Some(g) = at { ui.painter().hline(list.x_range(), top.y + g as f32 * LINE_H, Stroke::new(2.0, *TEXT)); }
                 if ui.input(|i| i.pointer.primary_released()) {
                     egui::DragAndDrop::clear_payload(ui.ctx());
@@ -234,7 +267,7 @@ impl Ui {
             if q.past.is_empty() { note(ui, "No builds yet today."); }
             for (i, p) in q.past.iter().enumerate() {
                 let (mark, end) = match p.code { 0 => (("✓".to_string(), *DIM), format!("took {}", dur(p.ran))), -1 => (("–".to_string(), *DIM), if p.ran > 0.0 { "stopped".into() } else { "gave up waiting".into() }), _ => (("✕".to_string(), BAD), format!("failed, {}", dur(p.ran))) };
-                line(ui, ("past", (p.end as u64) << 6 | i as u64), mark, &p.from, &p.chat, &p.root, &p.args, end, "", None);
+                line(ui, ("past", (p.end as u64) << 6 | i as u64), mark, &p.from, &p.chat, &p.root, &p.args, end, "", None, false);
             }
             ui.add_space(12.0);
         }));
@@ -271,6 +304,20 @@ mod tests {
     #[test]
     fn a_drop_takes_the_nearest_gap() {
         assert_eq!([gap(100.0, 100.0, 3), gap(114.0, 100.0, 3), gap(117.0, 100.0, 3), gap(60.0, 100.0, 3), gap(400.0, 100.0, 3)], [0, 0, 1, 0, 3]);
+    }
+
+    #[test]
+    fn a_dragged_row_stays_among_its_own_kind() {
+        assert_eq!([own_gap(0, true, 2, 5), own_gap(4, true, 2, 5)], [0, 2]);
+        assert_eq!([own_gap(0, false, 2, 5), own_gap(4, false, 2, 5), own_gap(0, false, 0, 5)], [2, 4, 0]);
+    }
+
+    #[test]
+    fn the_list_of_projects_that_go_first() {
+        let s = crate::home_demo::demo_snapshot();
+        let v = firsts(&s, &[r"c:\DEMO\clipper\".into(), r"C:\old\gone".into()]);
+        assert_eq!(v.iter().filter(|x| x.2).map(|x| x.1.as_str()).collect::<Vec<_>>(), ["Clipper", "gone"]);
+        assert!(v[0].2 && v[1].2 && v.len() == s.projects.len() + 1, "{v:?}");
     }
 
     #[test]
