@@ -23,6 +23,14 @@ impl Backend {
         std::thread::spawn(move || if let Err(e) = crate::buildq::write_mode() { if let Some(b) = me.upgrade() { b.toast(format!("The build queue's mode couldn't be changed: {e}"), true); } });
     }
 
+    /// The Builds view: the user dragged the waiting builds into this order (`buildq::key` each).
+    pub fn set_build_order(&self, keys: Vec<String>) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let me = self.me.clone();
+        crate::buildq::pick_order(keys);
+        std::thread::spawn(move || if let Err(e) = crate::buildq::write_order() { if let Some(b) = me.upgrade() { b.toast(format!("The build queue's order couldn't be changed: {e}"), true); } });
+    }
+
     // ---------- Fable weekly limit ----------
     pub(super) fn maybe_check_fable(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }

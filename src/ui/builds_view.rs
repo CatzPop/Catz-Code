@@ -4,6 +4,13 @@ use super::*;
 use crate::buildq::{Job, Queue, MODES as Q_MODES};
 use crate::home_layout::HomeAction;
 
+/// A waiting build's row the user is dragging (`buildq::key`).
+struct Held(String);
+/// The height of a line in the lists.
+const LINE_H: f32 = 31.0;
+/// The gap between the waiting rows (0 = above the first) that is nearest to `y`, `top` being where the first row starts.
+fn gap(y: f32, top: f32, rows: usize) -> usize { ((y - top) / LINE_H).round().clamp(0.0, rows as f32) as usize }
+
 /// The colour of each running build, on its card and its threads. (Amber is "your turn" only.)
 const COLS: [Color32; 4] = [BUSY, MAYBE, OK, PEACH];
 
@@ -185,13 +192,17 @@ impl Ui {
 
             }
             // One line per build: number or tick, who, project, command, time.
-            let mut line = |ui: &mut egui::Ui, id: (&str, u64), first: (String, Color32), from: &str, chat: &str, root: &str, args: &str, end: String, tip: &str| {
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 31.0), Sense::hover());
+            // `grab`: a waiting build's key, its row can be dragged.
+            let mut line = |ui: &mut egui::Ui, id: (&str, u64), first: (String, Color32), from: &str, chat: &str, root: &str, args: &str, end: String, tip: &str, grab: Option<String>| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, LINE_H), Sense::hover());
                 let (name, chat) = who(snap, from, chat);
                 let args = crate::buildq::command(args);
                 let tip = if tip.is_empty() { args.clone() } else { format!("{args}\n{tip}") };
-                let resp = if chat.is_some() { ui.interact(r, ui.id().with(id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-                if chat.is_some() && resp.hovered() { ui.painter().rect_filled(r, 5.0, white(0.05)); }
+                let resp = if grab.is_some() { ui.interact(r, ui.id().with(id), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Grab) }
+                    else if chat.is_some() { ui.interact(r, ui.id().with(id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+                let held = grab.as_ref().is_some_and(|k| egui::DragAndDrop::payload::<Held>(ui.ctx()).is_some_and(|h| h.0 == *k));
+                if held { ui.painter().rect_filled(r, 5.0, white(0.1)); } else if (chat.is_some() || grab.is_some()) && resp.hovered() { ui.painter().rect_filled(r, 5.0, white(0.05)); }
+                if resp.drag_started_by(egui::PointerButton::Primary) { if let Some(k) = grab { egui::DragAndDrop::set_payload(ui.ctx(), Held(k)); } }
                 ui.painter().hline(r.x_range(), r.max.y, Stroke::new(1.0, LINE));
                 if resp.on_hover_text(tip).clicked() { open = chat; }
                 let wide = w >= 560.0;
@@ -204,13 +215,26 @@ impl Ui {
                 if wide { text_in(ui, at(x, w - x - ew - 8.0), RichText::new(args).size(12.0).monospace().color(DIM), false); }
                 text_in(ui, at(w - ew - 2.0, ew), RichText::new(end).size(12.5).color(DIM), true);
             };
-            if !q.off { caption(ui, "Waiting, next one first"); if q.wait.is_empty() { note(ui, "Nobody is waiting."); } }
-            for (i, j) in q.wait.iter().enumerate() { line(ui, ("wait", j.pid as u64), ((i + 1).to_string(), *DIM), &j.from, &j.chat, &j.root, &j.args, dur(now - j.at), &j.why); }
+            if !q.off { caption(ui, if q.wait.len() > 1 { "Waiting, next one first  ·  drag to change the order" } else { "Waiting, next one first" }); if q.wait.is_empty() { note(ui, "Nobody is waiting."); } }
+            let top = ui.cursor().min;
+            for (i, j) in q.wait.iter().enumerate() { line(ui, ("wait", j.pid as u64), ((i + 1).to_string(), *DIM), &j.from, &j.chat, &j.root, &j.args, dur(now - j.at), &j.why, Some(crate::buildq::key(j.pid, j.start))); }
+            // A row is being dragged: a line shows where it lands; let go over the list to put it there.
+            if let Some(held) = egui::DragAndDrop::payload::<Held>(ui.ctx()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                let list = egui::Rect::from_min_size(top, Vec2::new(w, q.wait.len() as f32 * LINE_H)).expand2(Vec2::new(0.0, LINE_H));
+                let at = ui.ctx().pointer_latest_pos().filter(|p| list.contains(*p)).map(|p| gap(p.y, top.y, q.wait.len()));
+                if let Some(g) = at { ui.painter().hline(list.x_range(), top.y + g as f32 * LINE_H, Stroke::new(2.0, *TEXT)); }
+                if ui.input(|i| i.pointer.any_released()) {
+                    egui::DragAndDrop::clear_payload(ui.ctx());
+                    let keys = q.wait.iter().map(|j| crate::buildq::key(j.pid, j.start)).collect();
+                    if let Some(v) = at.and_then(|g| crate::buildq::moved(keys, &held.0, g)) { if !demo(snap) { self.b.set_build_order(v); } }
+                }
+            }
             caption(ui, "Finished today");
             if q.past.is_empty() { note(ui, "No builds yet today."); }
             for (i, p) in q.past.iter().enumerate() {
                 let (mark, end) = match p.code { 0 => (("✓".to_string(), *DIM), format!("took {}", dur(p.ran))), -1 => (("–".to_string(), *DIM), if p.ran > 0.0 { "stopped".into() } else { "gave up waiting".into() }), _ => (("✕".to_string(), BAD), format!("failed, {}", dur(p.ran))) };
-                line(ui, ("past", (p.end as u64) << 6 | i as u64), mark, &p.from, &p.chat, &p.root, &p.args, end, "");
+                line(ui, ("past", (p.end as u64) << 6 | i as u64), mark, &p.from, &p.chat, &p.root, &p.args, end, "", None);
             }
             ui.add_space(12.0);
         }));
@@ -242,6 +266,11 @@ mod tests {
         is(q("paused", false), 12, 18.0, "Clear · 12", "Paused ▾");
         is(q("paused", true), 0, 50.0, "Clear done", "Builds: off ▾");
         is(q("auto", false), 5, 3.0, "Clear · 5", "▾");
+    }
+
+    #[test]
+    fn a_drop_takes_the_nearest_gap() {
+        assert_eq!([gap(100.0, 100.0, 3), gap(114.0, 100.0, 3), gap(117.0, 100.0, 3), gap(60.0, 100.0, 3), gap(400.0, 100.0, 3)], [0, 0, 1, 0, 3]);
     }
 
     #[test]

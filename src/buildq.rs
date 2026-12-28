@@ -3,7 +3,8 @@
 //! other): one ticket per build, `jobs/<pid>.txt`, lines `key=value`, `chat` = the session id. A ticket counts only with its last line `end=1`
 //! and its process alive. No queue on this PC = no tickets, and the words come from the chat's running command alone.
 //! IO only in `tick` (the console thread); the state thread hands in the rest (`set_acts`), the sidebar reads both with `now`.
-//! The Builds button and view (`ui/builds_view.rs`) read the whole queue through `queue` (a thread of its own); `set_mode` writes its one setting.
+//! The Builds button and view (`ui/builds_view.rs`) read the whole queue through `queue` (a thread of its own). The app writes two things: the
+//! mode (`write_mode`) and the order the user dragged the waiting builds into (`write_order`, the queue's `order.txt`).
 use crate::home_layout::Status;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -71,13 +72,27 @@ fn tickets(dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> Vec<HashMap<String, 
         alive(n("pid") as u32, n("start")).then(|| t.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
     }).collect()
 }
-/// The queue's own order: a chat (2) that waited ten minutes counts like a check (1).
-fn rank(prio: u32, at: f64, now: f64) -> u32 { if prio == 2 && now - at > 600_000.0 { 1 } else { prio } }
+/// What `order.txt` calls a waiting build: its process and when that started (numbers get used again).
+pub fn key(pid: u32, start: u64) -> String { format!("{pid}:{start}") }
+/// The order the user put the waiting builds in, a key a line. No file: none.
+fn order(dir: &Path) -> Vec<String> { std::fs::read_to_string(dir.join("order.txt")).map(|t| t.lines().map(|l| l.trim().to_string()).collect()).unwrap_or_default() }
+/// The queue's own order (`shim.cs`): the builds in `order` as listed there, then the rest as they were asked for.
+fn turn(order: &[String], pid: u32, start: u64, at: f64) -> (usize, u64, u32) { let k = key(pid, start); (order.iter().position(|x| *x == k).unwrap_or(usize::MAX), at.max(0.0) as u64, pid) }
+/// `list` with `from` put into the gap before index `to` (`list.len()` = at the end). None = it stays where it is, or it isn't waiting any more.
+pub fn moved(mut list: Vec<String>, from: &str, to: usize) -> Option<Vec<String>> {
+    let i = list.iter().position(|x| x == from)?;
+    let to = to.min(list.len());
+    if to == i || to == i + 1 { return None; }
+    let x = list.remove(i);
+    list.insert(if to > i { to - 1 } else { to }, x);
+    Some(list)
+}
 
 /// The builds in the queue's folder `dir`, by the chat that started them. `alive(pid, its start time)`. A missing or unreadable folder: none.
-fn read(dir: &Path, now: f64, alive: &dyn Fn(u32, u64) -> bool) -> HashMap<String, Build> {
+fn read(dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> HashMap<String, Build> {
     let mut run = HashMap::new();
-    let mut wait: Vec<(u32, f64, u32, String, Build)> = vec![];
+    let mut wait: Vec<((usize, u64, u32), String, Build)> = vec![];
+    let order = order(dir);
     for t in tickets(dir, alive) {
         let s = |k: &str| t.get(k).map_or("", String::as_str);
         let n = |k: &str| s(k).parse::<f64>().unwrap_or(0.0);
@@ -85,12 +100,12 @@ fn read(dir: &Path, now: f64, alive: &dyn Fn(u32, u64) -> bool) -> HashMap<Strin
         let waits = s("state") == "wait";
         let b = Build { place: 0, testing: matches!(s("cmd"), "test" | "t" | "bench" | "nextest") && s("phase") == "running", app: s("state") == "app", at: n("at"), run: n("run"), last: n("last"), args: s("args").into(), why: s("why").into() };
         let chat = s("chat").to_string();
-        if waits { wait.push((rank(s("prio").parse().unwrap_or(2), b.at, now), b.at, pid, chat, b)); }
+        if waits { wait.push((turn(&order, pid, s("start").parse().unwrap_or(0), b.at), chat, b)); }
         // two at once: the one that started last, a build before a program that only runs
         else if !chat.is_empty() { let old = run.get(&chat); if old.is_none_or(|o: &Build| (!b.app, b.run) > (!o.app, o.run)) { run.insert(chat, b); } }
     }
-    wait.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
-    for (i, (.., chat, mut b)) in wait.into_iter().enumerate() {
+    wait.sort_by_key(|x| x.0);
+    for (i, (_, chat, mut b)) in wait.into_iter().enumerate() {
         b.place = i + 1;
         if !chat.is_empty() && run.get(&chat).is_none_or(|o: &Build| o.app) { run.insert(chat, b); }
     }
@@ -103,7 +118,7 @@ fn alive(pid: u32, start: u64) -> bool { crate::util::pid_alive(pid) && (start =
 /// A build as the Builds view shows it (`Queue`). Times in ms.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Job {
-    pub pid: u32, pub chat: String, /** who asked: "chat", "check" (a board check) or "you" (a terminal) */ pub from: String, pub root: String, pub args: String, pub why: String,
+    pub pid: u32, /** when its process started, for `key` */ pub start: u64, pub chat: String, /** who asked: "chat", "check" (a board check) or "you" (a terminal) */ pub from: String, pub root: String, pub args: String, pub why: String,
     pub at: f64, pub run: f64, pub last: f64,
     /// The parts it compiles right now (the queue names 12 at most), how many threads it may use, and how many it uses.
     pub now: Vec<String>, pub limit: usize, pub used: usize,
@@ -164,6 +179,33 @@ fn set_mode_in(dir: &Path, mode: &str, passive: bool) -> std::io::Result<()> {
     }
 }
 
+/// The order the user dragged last and that isn't written yet.
+static ARRANGED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// The user put the waiting builds in this order: written by `write_order`, which a worker thread runs after this.
+pub fn pick_order(keys: Vec<String>) { *ARRANGED.lock().unwrap() = Some(keys); }
+/// Write the order dragged last, one at a time like `write_mode`. IO: worker thread only (`Backend::set_build_order`).
+pub fn write_order() -> std::io::Result<()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(keys) = ARRANGED.lock().unwrap().take() else { return Ok(()) };
+    set_order_in(&dir(), &keys, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed))?;
+    wake();
+    Ok(())
+}
+/// `passive`: a read-only copy of the app, which writes nothing.
+fn set_order_in(dir: &Path, keys: &[String], passive: bool) -> std::io::Result<()> {
+    if passive { return Ok(()); }
+    let text: String = keys.iter().map(|k| format!("{k}\n")).collect();
+    // a waiting build may have the file open just then
+    let mut tries = 0;
+    loop {
+        let done = crate::util::write_atomic(&dir.join("order.txt"), text.as_bytes());
+        tries += 1;
+        if done.is_ok() || tries > 40 { return done; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// What a thread that reads the queue keeps between two looks.
 #[derive(Default)]
 struct Look { settings: String, /** each build's processor time over the last seconds */ cpu: HashMap<u32, Vec<(f64, f64)>>, past: Vec<Past>, past_at: Option<(u64, std::time::SystemTime)>, idle: Option<(u64, u64)> }
@@ -183,13 +225,13 @@ impl Look {
         q.full = true;
         if !q.there { return q; }
         q.threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let mut wait: Vec<(u32, Job)> = vec![];
+        let mut wait: Vec<Job> = vec![];
         for t in tickets(dir, alive) {
             let s = |k: &str| t.get(k).cloned().unwrap_or_default();
             let n = |k: &str| t.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-            let mut j = Job { pid: n("pid") as u32, chat: s("chat"), from: s("from"), root: s("root"), args: s("args"), why: s("why"), at: n("at"), run: n("run"), last: n("last"), now: s("now").split(',').filter(|x| !x.is_empty()).map(String::from).collect(), limit: n("threads") as usize, used: 0, cpu: n("cpu") };
+            let mut j = Job { pid: n("pid") as u32, start: s("start").parse().unwrap_or(0), chat: s("chat"), from: s("from"), root: s("root"), args: s("args"), why: s("why"), at: n("at"), run: n("run"), last: n("last"), now: s("now").split(',').filter(|x| !x.is_empty()).map(String::from).collect(), limit: n("threads") as usize, used: 0, cpu: n("cpu") };
             match s("state").as_str() {
-                "wait" => wait.push((rank(n("prio") as u32, j.at, now), j)),
+                "wait" => wait.push(j),
                 "run" => {
                     if j.limit == 0 { j.limit = q.threads; }
                     j.used = self.used(&j, s("phase") == "compile", now);
@@ -200,8 +242,9 @@ impl Look {
         }
         self.cpu.retain(|p, _| q.run.iter().any(|j| j.pid == *p));
         q.run.sort_by(|a, b| a.run.total_cmp(&b.run));
-        wait.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.at.total_cmp(&b.1.at)).then(a.1.pid.cmp(&b.1.pid)));
-        q.wait = wait.into_iter().map(|x| x.1).collect();
+        let order = order(dir);
+        wait.sort_by_key(|j| turn(&order, j.pid, j.start, j.at));
+        q.wait = wait;
         let free = if q.mode == "away" { self.num("away_free_threads", 0) } else { self.num("here_free_threads", 4) };
         let may = q.run.iter().map(|j| j.limit).max().unwrap_or(q.threads.saturating_sub(free)).clamp(1, q.threads);
         q.kept = q.threads - may;
@@ -392,7 +435,7 @@ pub fn set_acts(acts: HashMap<String, &'static str>) { SAID.lock().unwrap().acts
 /// Read the queue again while a chat works (`working`), else forget it. IO: backend thread only. True when a row's word changed.
 pub fn tick(working: bool) -> bool {
     let t = crate::util::now_ms();
-    let new = if working { read(&dir(), t, &alive) } else { HashMap::new() };
+    let new = if working { read(&dir(), &alive) } else { HashMap::new() };
     static SHOWN: Mutex<Vec<(String, String)>> = Mutex::new(vec![]);
     let mut words: Vec<(String, String)> = new.iter().map(|(k, b)| (k.clone(), b.word(t))).collect();
     words.sort();
@@ -442,7 +485,7 @@ mod tests {
     }
     fn t(pid: u32, chat: &str, state: &str, at: f64, more: &str) -> String { format!("pid={pid}\nstart=7\nat={at}\nstate={state}\ncmd=build\nargs=build --release\nchat={chat}\nprio=2\n{more}") }
     fn words(d: &Path, alive: &dyn Fn(u32, u64) -> bool) -> Vec<(String, String)> {
-        let mut v: Vec<_> = read(d, NOW, alive).into_iter().map(|(k, b)| (k, b.word(NOW))).collect();
+        let mut v: Vec<_> = read(d, alive).into_iter().map(|(k, b)| (k, b.word(NOW))).collect();
         v.sort(); v
     }
     fn is(v: &[(&str, &str)]) -> Vec<(String, String)> { v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() }
@@ -456,12 +499,12 @@ mod tests {
             ("3.txt", t(3, "c", "run", NOW, &run(500.0, 100_000.0))),
             ("4.txt", t(4, "d", "wait", NOW - 5000.0, "end=1")),
             ("5.txt", t(5, "e", "wait", NOW - 9000.0, "end=1")),
-            ("6.txt", t(6, "", "wait", NOW - 1000.0, "prio=1\nend=1")), // a board check: no chat, but first in line
+            ("6.txt", t(6, "", "wait", NOW - 1000.0, "from=check\nend=1")), // a board check, asked for last: no chat, no jumping
             ("7.txt", t(7, "f", "run", NOW, &format!("cmd=test\nphase=running\n{}", run(1.0, 100_000.0)))),
             ("8.txt", t(8, "g", "app", NOW, &run(1.0, 100_000.0))),
             ("9.txt.tmp", t(9, "h", "run", NOW, &run(1.0, 0.0))),
         ]);
-        assert_eq!(words(&d, &|_, start| start == 7), is(&[("a", "building 41%"), ("b", "building"), ("c", "building"), ("d", "3rd in line"), ("e", "2nd in line"), ("f", "testing"), ("g", "running")]));
+        assert_eq!(words(&d, &|_, start| start == 7), is(&[("a", "building 41%"), ("b", "building"), ("c", "building"), ("d", "2nd in line"), ("e", "1st in line"), ("f", "testing"), ("g", "running")]));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -486,9 +529,9 @@ mod tests {
     #[test]
     fn no_queue_on_this_pc() {
         let d = std::env::temp_dir().join("catz-buildq-not-there");
-        assert!(read(&d, NOW, &|_, _| true).is_empty());
+        assert!(read(&d, &|_, _| true).is_empty());
         std::fs::create_dir_all(&d).unwrap(); // the folder without its `jobs`
-        assert!(read(&d, NOW, &|_, _| true).is_empty());
+        assert!(read(&d, &|_, _| true).is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -551,7 +594,7 @@ mod tests {
         let d = queue("view", &[
             ("1.txt", t(1, "a", "run", NOW - 90_000.0, &format!("run={}\nlast=180000\nfrom=chat\nnow=naga,wgpu\nphase=compile\nthreads=3\ncpu=5000\nend=1", NOW - 60_000.0))),
             ("2.txt", t(2, "b", "wait", NOW - 5_000.0, "from=chat\nend=1")),
-            ("3.txt", t(3, "", "wait", NOW - 1_000.0, "from=check\nprio=1\nend=1")),
+            ("3.txt", t(3, "", "wait", NOW - 1_000.0, "from=check\nend=1")),
             ("4.txt", t(4, "c", "run", NOW, "from=chat")), // half written
             ("5.txt", t(5, "c", "run", NOW, "end=1")), // its process is gone
             ("6.txt", t(6, "c", "app", NOW, "end=1")),
@@ -562,7 +605,7 @@ mod tests {
         let q = look.all(&d, NOW, &live);
         assert_eq!((q.there, q.off, q.mode.as_str(), q.away_builds, q.away_min), (true, false, "here", 2, 10));
         assert_eq!(q.run.iter().map(|j| (j.pid, j.used)).collect::<Vec<_>>(), [(1, 2)]);
-        assert_eq!(q.wait.iter().map(|j| j.pid).collect::<Vec<_>>(), [3, 2], "a check goes before a chat");
+        assert_eq!(q.wait.iter().map(|j| j.pid).collect::<Vec<_>>(), [2, 3], "as they were asked for, a check too");
         assert_eq!(q.past.first().map(|p| (p.from.as_str(), p.code)), Some(("you", 0)));
         assert!(q.past.len() <= 2, "an older day's build stays out");
         // two seconds later it used six seconds of processor time: three threads, its limit
@@ -579,6 +622,35 @@ mod tests {
         assert!(look.head(&d).off);
         assert_eq!(look.all(&d.join("none"), NOW, &live), Queue { full: true, ..Default::default() }, "no queue on this PC");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_waiting_builds_keep_the_order_the_user_gave_them() {
+        let wait = |pid: u32, ago: f64| (format!("{pid}.txt"), t(pid, &format!("c{pid}"), "wait", NOW - ago, "from=chat\nend=1"));
+        let files = [wait(1, 900_000.0), wait(2, 5_000.0), wait(3, 4_000.0)];
+        let d = queue("order", &files.iter().map(|(f, t)| (f.as_str(), t.clone())).collect::<Vec<_>>());
+        let pids = |d: &Path| Look::default().all(d, NOW, &|_, _| true).wait.iter().map(|j| j.pid).collect::<Vec<_>>();
+        assert_eq!(pids(&d), [1, 2, 3]);
+        set_order_in(&d, &[key(3, 7), key(1, 7)], false).unwrap();
+        assert_eq!(pids(&d), [3, 1, 2], "one that isn't listed comes after the listed ones");
+        assert_eq!(words(&d, &|_, _| true), is(&[("c1", "2nd in line"), ("c2", "3rd in line"), ("c3", "1st in line")]));
+        set_order_in(&d, &[key(2, 8)], false).unwrap();
+        assert_eq!(pids(&d), [1, 2, 3], "another process that got the number isn't the one listed");
+        set_order_in(&d, &[key(2, 7)], true).unwrap();
+        assert_eq!(pids(&d), [1, 2, 3], "a read-only copy writes nothing");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_dragged_build_lands_in_the_gap_it_is_dropped_on() {
+        let l = || vec!["a".to_string(), "b".into(), "c".into()];
+        let is = |from: &str, to, want: Option<[&str; 3]>| assert_eq!(moved(l(), from, to), want.map(|w| w.map(String::from).to_vec()), "{from} to {to}");
+        is("c", 0, Some(["c", "a", "b"]));
+        is("a", 3, Some(["b", "c", "a"]));
+        is("a", 2, Some(["b", "a", "c"]));
+        is("b", 1, None);
+        is("b", 2, None);
+        is("gone", 0, None);
     }
 
     #[test]
