@@ -799,7 +799,7 @@ Claude already knows how to read and edit Markdown, so planning needs no special
 <tr><td><code>Not-before: 2027-01-10</code></td><td>doesn't start before that day; <code>2099-01-01</code> means "held until you say so"</td></tr>
 <tr><td><code>Area:</code></td><td>where its chat is filed in the sidebar</td></tr>
 </table>
-<p>In the notes at the top, for the whole board: <code>Check:</code>, <code>Checks: shared</code> (one check at a time for everybody), <code>Check-timeout: 25m</code>, and <code>Context-cap: 200k</code>.</p>
+<p>In the notes at the top, for the whole board: <code>Check:</code>, <code>Checks: shared</code> (one check at a time for everybody), <code>Check-timeout: 25m</code>, <code>Clean-links: local/engine</code> (ignored folders a check on the <a href="#/t/checks">clean copy</a> needs), and <code>Context-cap: 200k</code>.</p>
 
 <h2>What a step waits for</h2>
 <p>Two different things can hold a step back:</p>
@@ -951,6 +951,7 @@ A chat that failed twice is usually sure of a wrong idea, and its long history k
 
 <h2>The clean copy</h2>
 <p>Several chats often work in one folder, so a check there also tests their half-written files. If a check fails while others have uncommitted changes, the board runs it again on a <b>clean copy</b>: the last commit, in a folder of its own (<code>.worktrees/check-clean</code>). If it passes there, the step's own committed work is fine and the step passes.</p>
+<p>The copy has nothing that git ignores. A check that needs such a folder finds it when the board's notes name it: <code>Clean-links: local/engine</code>. It is in the copy as a link to the real folder, only while the check runs, so nothing that tidies up the copy can reach the real files. When the run there fails and says that an ignored file is missing, the board doesn't take that as a failure of the commit.</p>
 
 <h2>Shared checks</h2>
 <p>A check that builds the whole project may take 20 minutes. Ten steps running it side by side would never finish. With <code>Checks: shared</code> in the board's notes:</p>

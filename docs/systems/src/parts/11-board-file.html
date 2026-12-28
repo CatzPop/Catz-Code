@@ -43,7 +43,7 @@ Claude already knows how to read and edit Markdown, so planning needs no special
 <tr><td><code>Not-before: 2027-01-10</code></td><td>doesn't start before that day; <code>2099-01-01</code> means "held until you say so"</td></tr>
 <tr><td><code>Area:</code></td><td>where its chat is filed in the sidebar</td></tr>
 </table>
-<p>In the notes at the top, for the whole board: <code>Check:</code>, <code>Checks: shared</code> (one check at a time for everybody), <code>Check-timeout: 25m</code>, and <code>Context-cap: 200k</code>.</p>
+<p>In the notes at the top, for the whole board: <code>Check:</code>, <code>Checks: shared</code> (one check at a time for everybody), <code>Check-timeout: 25m</code>, <code>Clean-links: local/engine</code> (ignored folders a check on the <a href="#/t/checks">clean copy</a> needs), and <code>Context-cap: 200k</code>.</p>
 
 <h2>What a step waits for</h2>
 <p>Two different things can hold a step back:</p>

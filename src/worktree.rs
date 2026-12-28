@@ -299,16 +299,12 @@ fn reset_clean(project: &Path, wt: &Path, sha: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Put the project's ignored folders `links` in the clean copy, each as a link to the real one. Left out: one the project doesn't have, one git doesn't
-/// ignore (somebody's work that isn't committed: the copy is there to be without it), one git has files in, and one inside another that is linked.
+/// Put the project's ignored folders `links` in the clean copy, each as a link to the real one, but not those that `cant_link` names, nor one inside
+/// another that is linked.
 fn link_clean(project: &Path, wt: &Path, prefix: &str, links: &[String]) -> Result<(), String> {
-    let inside = |a: &str, b: &str| a.to_lowercase().starts_with(&format!("{}/", b.to_lowercase()));
-    let mut put: Vec<(String, PathBuf)> = vec![];
-    for l in links.iter().filter(|l| crate::board::plain_folder(l) && !links.iter().any(|o| inside(l, o))) {
-        let (real, at) = (project.join(l), format!("{prefix}{l}"));
-        if !real.is_dir() || !git(project, &["check-ignore", "-q", "--", l])?.0 || !git_ok(wt, &["ls-files", "--", &format!(":(top,icase,literal){at}")])?.is_empty() { continue; }
-        if !behind_link(wt, &at) { put.push((at, real)); }
-    }
+    let mut fit: Vec<&String> = vec![];
+    for l in links { if cant_link(project, &wt.join(prefix), l)?.is_none() { fit.push(l); } }
+    let put: Vec<(String, PathBuf)> = fit.iter().filter(|l| !fit.iter().any(|o| *o != **l && within(l, o))).map(|l| (format!("{prefix}{l}"), project.join(l))).collect();
     if put.is_empty() { return Ok(()); }
     let list = clean_links(project);
     std::fs::write(&list, put.iter().map(|p| format!("{}\n", p.0)).collect::<String>()).map_err(|e| format!("can't write {}: {e}", list.display()))?;
@@ -321,6 +317,16 @@ fn link_clean(project: &Path, wt: &Path, prefix: &str, links: &[String]) -> Resu
         link_folder(&at, &real)?;
     }
     Ok(())
+}
+/// `a` is folder `b` or in it (both from the project folder, `/`).
+pub fn within(a: &str, b: &str) -> bool { let (a, b) = (a.to_lowercase(), b.to_lowercase()); a.strip_prefix(&b).is_some_and(|r| r.is_empty() || r.starts_with('/')) }
+/// Why folder `l` of the project can't be linked into its clean copy (`dir` = what stands for the project there). None = it can.
+pub fn cant_link(project: &Path, dir: &Path, l: &str) -> Result<Option<&'static str>, String> {
+    if !crate::board::plain_folder(l) || !project.join(l).is_dir() { return Ok(Some("the project has no such folder")); }
+    if !git_ok(dir, &["ls-files", "--", &format!(":(icase,literal){l}")])?.is_empty() { return Ok(Some("git has files in it: name the folders in it that git ignores whole")); }
+    // (Ignored itself, or all that is in it. Else it is somebody's work that isn't committed: the copy is there to be without it.)
+    if !git(project, &["check-ignore", "-q", "--", l])?.0 && !git_ok(project, &["ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "--", &format!(":(icase,literal){l}")])?.is_empty() { return Ok(Some("git doesn't ignore it")); }
+    Ok(behind_link(dir, l).then_some("a folder above it is a link in the last commit"))
 }
 /// Take the links out of the clean copy, never what they lead to: right after a check there, and before anything there is reset or deleted, so
 /// that nothing (git, this app, somebody who tidies up) can delete the project's own files through one. Hold `clean_lock`.
@@ -356,13 +362,19 @@ fn link_folder(at: &Path, to: &Path) -> Result<(), String> {
     std::os::unix::fs::symlink(to, at).map_err(|e| format!("can't link {} to {}: {e}", at.display(), to.display()))
 }
 
-/// What `text`, the output of a command that failed in the clean copy `dir` of `project`, names there that only the project folder has because git
-/// ignores it (a path from the project folder). Such a run says nothing about the commit.
+/// What `text`, the output of a command that failed in the clean copy `dir` of `project`, says is missing that only the project folder has, because
+/// git ignores it (a path from the project folder). Such a run says nothing about the commit.
 pub fn clean_lacks(project: &Path, dir: &Path, text: &str) -> Option<String> {
     let slash = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
     let root = format!("{}/", slash(&dir.to_string_lossy()).trim_end_matches('/'));
+    // (`os error 2` and `3`: Windows says the rest in its own language.)
+    const MISSING: [&str; 13] = ["os error 2)", "os error 3)", "no such file", "cannot find", "can't find", "could not find", "couldn't find", "unable to find", "not found", "does not exist", "doesn't exist", "enoent", "missing"];
+    let all: Vec<&str> = text.lines().collect();
+    let low: Vec<String> = all.iter().map(|l| l.to_lowercase()).collect();
     let mut named: Vec<String> = vec![];
-    for line in text.lines() {
+    for (n, line) in all.iter().enumerate() {
+        // (On its line or right after it: cargo names the file, then "Caused by:", then what was wrong with it.)
+        if !low[n..].iter().take(4).any(|l| MISSING.iter().any(|m| l.contains(m))) { continue; }
         for (i, _) in slash(line).match_indices(&root) { // (as long as `line`, byte for byte)
             let rest = &line[i + root.len()..];
             let rest = &rest[..rest.find(['`', '\'', '"', '<', '>', '|', '*', '?', ':', '(', ')', ',', ';']).unwrap_or(rest.len())];
@@ -604,7 +616,7 @@ mod tests {
         for d in [eng.join("deep"), p.join("local/part"), p.join("notes"), p.join("out")] { std::fs::create_dir_all(d).unwrap(); }
         for f in ["lib.rs", "deep/x.rs"] { std::fs::write(eng.join(f), "mine\n").unwrap(); }
         git_ok(&p, &["add", "."]).unwrap(); git_ok(&p, &["commit", "-qm", "ignore"]).unwrap();
-        std::fs::write(p.join("notes/n.txt"), "not committed\n").unwrap();
+        std::fs::write(p.join("notes/n.txt"), "not committed\n").unwrap(); std::fs::write(p.join("local/part/p.txt"), "p\n").unwrap();
         std::fs::write(p.join("out/tracked.txt"), "t\n").unwrap(); git_ok(&p, &["add", "-f", "out/tracked.txt"]).unwrap(); git_ok(&p, &["commit", "-qm", "out"]).unwrap();
         let names: Vec<String> = ["local/My 100%PATH% & engine!", "local/my 100%path% & engine!/deep", "local/part", "notes", "out", "gone", "../x"].map(String::from).into();
         let whole = |why: &str| for f in ["lib.rs", "deep/x.rs"] { assert_eq!(std::fs::read_to_string(eng.join(f)).unwrap_or_default(), "mine\n", "{why}: {f}"); };
@@ -634,6 +646,12 @@ mod tests {
         made("after that"); std::fs::remove_file(clean_links(&p)).unwrap(); made("the list was lost");
         std::fs::remove_file(clean_links(&p)).unwrap(); remove_clean(&p).unwrap(); whole("removed without the list");
         made("last"); unlink_clean(&p).unwrap(); whole("unlinked"); assert!(c.join("a.txt").exists() && !at.exists() && c.join("local").is_dir());
+        // One inside another that can't be linked is; all that is in a folder is ignored, but not the folder.
+        for f in ["mix/a.txt", "mix/dep/d.txt", "all/x.txt"] { std::fs::create_dir_all(p.join(f).parent().unwrap()).unwrap(); std::fs::write(p.join(f), "x\n").unwrap(); }
+        std::fs::write(p.join(".gitignore"), "/local/\n/out/\n/mix/dep/\n/all/*\n").unwrap(); git_ok(&p, &["add", ".gitignore", "mix"]).unwrap(); git_ok(&p, &["commit", "-qm", "mix"]).unwrap();
+        let (c, _) = clean_copy(&p, &["mix".into(), "mix/dep".into(), "all".into()]).unwrap();
+        assert!(!is_link(&c.join("mix")) && is_link(&c.join("mix/dep")) && is_link(&c.join("all")) && c.join("mix/a.txt").exists());
+        clean_copy(&p, &[]).unwrap(); assert!(p.join("mix/dep/d.txt").exists() && p.join("all/x.txt").exists() && !c.join("all").exists());
         // The project is a folder of its repo.
         let sub = p.join("app"); std::fs::create_dir_all(sub.join("dep")).unwrap(); std::fs::write(sub.join("dep/d.txt"), "d\n").unwrap(); std::fs::write(sub.join(".gitignore"), "dep/\n").unwrap();
         git_ok(&p, &["add", "app/.gitignore"]).unwrap(); git_ok(&p, &["commit", "-qm", "app"]).unwrap();

@@ -30,8 +30,9 @@ pub(super) enum Clean {
     Passed(crate::gate::CheckResult),
     /// It failed there too, on this commit, with this.
     Failed(String, crate::gate::CheckResult),
-    /// It failed there for want of this, which git ignores, so the copy hasn't got it: nothing about the commit.
-    Lacks(String),
+    /// It failed there and misses this, which git ignores, so the copy hasn't got it: most likely nothing about the commit. How it ended, and why
+    /// the board's `Clean-links:` line doesn't give it (None = no such line names it).
+    Lacks { what: String, end: String, unlinked: Option<String> },
 }
 
 impl Clean {
@@ -40,7 +41,10 @@ impl Clean {
     /// What a step's chat is told with a fix prompt: `Loose::note`, and why the clean copy couldn't tell.
     fn note(&self, l: &crate::gate::Loose) -> Option<String> {
         let mut s = l.note(self.failed())?;
-        if let Clean::Lacks(what) = self { s += &format!(" A run on a clean copy of the last commit, without those files, couldn't tell more: the copy lacks `{what}`, which git ignores. (A line `Clean-links: <folder>` in the notes at the top of BOARD.md links an ignored folder into the copy: tell the user which one it needs.)"); }
+        if let Clean::Lacks { what, end, unlinked } = self {
+            let how = unlinked.clone().unwrap_or_else(|| "a line `Clean-links: <folder>` in the notes at the top of BOARD.md links an ignored folder into the copy: tell the user which one it needs".into());
+            s += &format!(" A run on a clean copy of the last commit, without those files, most likely couldn't tell more: the copy lacks `{what}`, which git ignores ({how}). Its last output:\n```\n{end}\n```");
+        }
         Some(s)
     }
 }
@@ -101,7 +105,15 @@ pub(super) fn clean_run(project: &str, command: &str, links: &[String], r: &crat
     }
     // (A program that isn't there: most likely one that git ignores, so it says nothing about the commit.)
     if !matches!(c.outcome, crate::gate::Outcome::Exited(_)) || crate::gate::not_found(&c.tail) { return Clean::No; }
-    match crate::worktree::clean_lacks(root, &dir, &c.tail) { Some(what) => Clean::Lacks(what), None => Clean::Failed(sha, c) }
+    match crate::worktree::clean_lacks(root, &dir, &c.tail) {
+        Some(what) => {
+            let named = links.iter().find(|l| crate::worktree::within(&what, l));
+            let unlinked = named.map(|l| format!("the board's `Clean-links:` line names `{l}`, but it wasn't linked: {}; tell the user", crate::worktree::cant_link(root, &dir, l).ok().flatten().unwrap_or("git gave no answer")));
+            let end: Vec<&str> = c.tail.lines().rev().take(40).collect();
+            Clean::Lacks { what, end: end.into_iter().rev().collect::<Vec<_>>().join("\n"), unlinked }
+        }
+        None => Clean::Failed(sha, c),
+    }
 }
 
 /// A chat's `touched` list names `f` (lower case, `/`), itself or by a folder or wildcard of a shell command. These are paths from the project
@@ -2507,9 +2519,17 @@ mod tests {
         };
         fs::write(d.join("docs/theirs.txt"), "half\n").unwrap();
         let (c, n) = go(check, &[]);
-        assert!(matches!(&c, Clean::Lacks(w) if w.eq_ignore_ascii_case("local/engine/Cargo.toml")) && c.failed().is_none(), "{n}");
+        assert!(matches!(&c, Clean::Lacks { what: w, .. } if w.eq_ignore_ascii_case("local/engine/Cargo.toml")) && c.failed().is_none(), "{n}");
         assert!(n.contains("the copy lacks `local/engine/") && n.contains("Clean-links:") && !n.contains("failed on a clean copy"), "{n}");
+        assert!(n.contains("failed to load manifest"), "how it ended: {n}");
         assert!(matches!(go(check, &["local/engine"]).0, Clean::Passed(_)));
+        // Named, but it can't be linked: the note says why, not to name it.
+        fs::write(d.join(".gitignore"), "local/engine/*\n!local/engine/lib.rs\ntarget/\n").unwrap();
+        let (_, n) = go(check, &["local/engine"]); assert!(n.contains("names `local/engine`, but it wasn't linked: git doesn't ignore it"), "{n}");
+        fs::write(d.join(".gitignore"), "/local\ntarget/\n").unwrap();
+        // A failure that names an ignored file and doesn't miss it.
+        fs::write(d.join("local/made.txt"), "x").unwrap();
+        assert!(matches!(go("echo wrote local/made.txt& echo.& echo.& echo.& echo test two failed& exit 1", &[]).0, Clean::Failed(..)));
         // With the folder there a failure is the commit's, and so is a file that isn't there because nobody committed it.
         assert!(matches!(go("type local\\engine\\lib.rs & exit 1", &["local/engine"]).0, Clean::Failed(..)));
         let (c, n) = go("echo %CD%\\docs\\theirs.txt is missing& exit 1", &["local/engine"]);
