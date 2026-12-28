@@ -16,7 +16,7 @@ fn unsent_draft(u: &Unsent) -> (String, Vec<crate::attach::Image>, usize) {
     let (mut texts, mut images, mut lost) = (vec![], vec![], 0);
     for m in u.sending.iter().chain(&u.queue) {
         if let Some(t) = m.as_str() { texts.push(t); }
-        for b in m.as_array().into_iter().flatten().filter(|b| my_edits::note_of(b).is_none()) {
+        for b in m.as_array().into_iter().flatten().filter(|b| my_edits::note_of(b).is_none() && !working::is_note(b)) {
             match vstr(b, "type") {
                 Some("text") => texts.push(vstr(b, "text").unwrap_or("")),
                 Some("image") => match vstr(&b["source"], "data").and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()).and_then(|d| crate::attach::from_bytes(&d, "image").ok()) { Some(i) => images.push(i), None => lost += 1 },
@@ -1051,6 +1051,7 @@ impl Backend {
         };
         // Linked chats learn once how to reach their peer: the note rides on the next prompt.
         let (note, told) = session_id.map(|id| self.link_note(id)).unwrap_or_default();
+        let snap = self.snapshot.read().unwrap().clone();
         let (id, first_name, injected) = {
             let mut g = chat.lock().unwrap();
             // Like the Claude app: an unnamed chat takes its title from your first message.
@@ -1061,9 +1062,14 @@ impl Backend {
             // What the user changed in this chat's files. (Not with a command, which has to stand alone: the next message takes it.)
             let mine = if my_edits::is_command(text) { vec![] } else { self.with_my_edits(|m| m.take(&[session_id.unwrap_or(""), &g.session_id])) };
             let content = my_edits::with_note(crate::attach::content(&format!("{note}{text}"), images), &mine);
+            // Who else is at work in this project, when that is news to this chat.
+            let others = if my_edits::is_command(text) { None } else { working::note_for(&snap, &g.cwd, &[session_id.unwrap_or(""), &g.session_id]) };
+            let news = others.as_ref().filter(|o| { let told = self.working_told.lock().unwrap(); let old = told.get(&g.session_id); o.1.iter().any(|id| old.is_none_or(|t| !t.contains(id))) });
+            let content = match news { Some((n, _)) => working::with_note(content, n), None => content };
             g.note_pics(&content, images.iter().map(crate::attach::Image::small).collect());
             let sent = if aside { g.inject(content, text) } else { g.send(content).map(|_| false) };
             let injected = match sent { Ok(i) => i, Err(e) => { self.give_back(&g.session_id, mine); return Err(e); } };
+            if let Some((_, ids)) = others { self.working_told.lock().unwrap().insert(g.session_id.clone(), ids); }
             // Queue a new chat for selection under its lock: a remap swaps the id under this lock too,
             // so either we read the new id or on_remap rewrites our queued old one.
             if session_id.is_none() && select { self.select_queue.lock().unwrap().push(g.session_id.clone()); }

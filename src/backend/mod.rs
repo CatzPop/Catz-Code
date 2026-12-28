@@ -22,9 +22,11 @@ mod my_edits;
 mod state;
 mod store;
 mod terms;
+mod working;
 pub use state::*;
 pub use store::*;
 pub use chats::closed_text;
+pub use working::{loose, system_note as working_note};
 pub use gitops::{busy_say, GitOp};
 
 /// Backend wakes of the window so far, per call site (file name, line): `main.rs`'s frames log prints the ones of each period.
@@ -601,6 +603,9 @@ pub struct Backend {
     state_sig: Mutex<u64>,
     /// The parts of the last `state_sig` (`CATZ_PROF` names the ones that moved).
     state_sig_parts: Mutex<Vec<(&'static str, u64)>>,
+    /// `working-now.md` as written last, and which chats at work each chat was told of last (`working.rs`).
+    working_written: Mutex<working::Written>,
+    working_told: Mutex<HashMap<String, Vec<String>>>,
     /// What the UI reads from the chats directly (busy count, first pending requests), at the fast lane's last look (`live_tick`).
     chats_seen: AtomicU64,
     boards: Mutex<crate::board::Cache>,
@@ -757,6 +762,8 @@ impl Backend {
             pics: Default::default(),
             state_sig: Mutex::new(0),
             state_sig_parts: Mutex::new(vec![]),
+            working_written: Default::default(),
+            working_told: Default::default(),
             chats_seen: AtomicU64::new(0),
             boards: Mutex::new(Default::default()),
             board_auto: Mutex::new(board_auto_from(&auto)),

@@ -230,6 +230,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     // Every step stands in exactly one of the PC's four columns and has a card.
     let placed = |bd: &Value, s: &Value| bd["view"]["cols"].as_array().is_some_and(|c| c.len() == 4 && c.iter().flat_map(|c| c.as_array().cloned().unwrap_or_default()).filter(|x| *x == s["id"]).count() == 1);
     check("board steps are in one of the four columns", all.iter().all(|(bd, s)| !bd["bad"].is_null() || (placed(bd, s) && bd["view"]["cards"][s["id"].to_string()]["sect"].is_string())), format!("{} steps", all.len()));
+    check("boards list the chats at work without a step", v["boards"].as_array().is_some_and(|a| a.iter().all(|bd| bd["view"]["chats"].is_array())), String::new());
     check("state has the Home lists", ["work", "wait", "pick", "ready", "git"].iter().all(|k| v["home"][*k].is_array()), String::new());
     if let Some((bd, s)) = all.iter().find(|(bd, s)| bd["bad"].is_null() && s["ref"].as_str().is_some_and(|r| r.contains('.'))).or(all.iter().find(|(bd, _)| bd["bad"].is_null())) {
         // A bogus status stops the request right after the step lookup: "Unknown status" proves the ref found the step, and nothing changes.

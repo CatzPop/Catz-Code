@@ -58,6 +58,17 @@ impl Ui {
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("No board in {pname} yet. Describe what you want to build below and Claude writes the steps into {pname}\\BOARD.md.")).size(13.0).color(DIM));
                 }
+                // No board to put them on: the chats at work in this project all the same.
+                if !snap.boards.contains_key(&cur) {
+                    let chats = crate::backend::loose(snap, &cur);
+                    if !chats.is_empty() {
+                        ui.add_space(14.0);
+                        caps(ui, "Working now", *DIM);
+                        ui.add_space(4.0);
+                        self.chat_cards(ui, snap, &chats);
+                        ui.ctx().request_repaint_after(Duration::from_secs(20));
+                    }
+                }
                 // No board yet: the plan box is the screen. A board has it behind "+ Plan steps". (Not over one that can't be read: nobody sees what it holds.)
                 if why.is_none() && !with.iter().any(|x| x.1.path == cur) {
                     ui.add_space(18.0);
@@ -74,6 +85,17 @@ impl Ui {
             }
             None => {}
         }
+    }
+
+    /// The cards of chats at work under each other, where there are no columns.
+    fn chat_cards(&mut self, ui: &mut egui::Ui, snap: &Snapshot, chats: &[&SessionView]) {
+        if chats.is_empty() { return; }
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
+            let w = ui.available_width().min(560.0);
+            for s in chats { if super::board_kanban::chat_card(ui, snap, s, w) { self.select(Sel::Session(s.session_id.clone())); } }
+        });
+        ui.add_space(8.0);
     }
 
     /// "Plan more steps" / "Plan with Claude": the goal box and "Plan it". `cur` "" = no board picked (a project picker shows).
@@ -218,6 +240,10 @@ impl Ui {
         let mut hit: Option<(u32, Act)> = None;
         let sect = |id: u32| section(state(id), pending(id), writable && (!auto_on || held.contains(&id)), b.needs_ok(id, today), parts.part_of(id));
         let cols = super::board_kanban::columns(b, &only, &sect);
+        // Chats at work that aren't a step's: with the whole board only, they belong to no plan.
+        let chats = if feat.is_none() { crate::backend::loose(snap, &p.path) } else { vec![] };
+        // (Their times move without a new snapshot.)
+        if !chats.is_empty() { ui.ctx().request_repaint_after(Duration::from_secs(20)); }
 
         // One row: what goes on ("2 need you · 3 working …") and the controls: "+ Plan steps", the run switch and "•••" (map, help,
         // Clear done, Clear all, Open file, Close board). Narrow: "+ Plan steps" goes into "•••" too.
@@ -232,7 +258,7 @@ impl Ui {
         let file = crate::board::path_for(&p.path).to_string_lossy().to_string();
         let plan_id = egui::Id::unique(("board_plan_open", &p.path));
         let mut plan_open = ui.data(|d| d.get_temp::<bool>(plan_id).unwrap_or(false));
-        const HELP: &str = "Each card is a step: one piece of work that one chat does. Click it to read it.\nWorking: a chat is on it. With a yellow or red edge it stopped and waits for you.\nNext up: it starts next. Future: it waits for other steps, or for your OK.\nClick a folded column to open it. Drag a card to Working to start it, to Done to tick it off.\n\"Show as a map\" draws the same steps with lines for what waits for what.\nTip: in any dashboard chat in a project you can also just say \"do step 3\".";
+        const HELP: &str = "Each card is a step: one piece of work that one chat does. Click it to read it.\nWorking: a chat is on it. With a yellow or red edge it stopped and waits for you. A card marked \"chat\" is a chat at work that isn't a step; it leaves the board when it is finished.\nNext up: it starts next. Future: it waits for other steps, or for your OK.\nClick a folded column to open it. Drag a card to Working to start it, to Done to tick it off.\n\"Show as a map\" draws the same steps with lines for what waits for what.\nTip: in any dashboard chat in a project you can also just say \"do step 3\".";
         let mut tool: Option<&str> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -269,7 +295,7 @@ impl Ui {
                 if wide && !old && button(ui, "+ Plan steps", if plan_open { Btn::Normal } else { Btn::Ghost }, true).on_hover_text("Describe more work; Claude adds the steps to this board (it won't start them)").clicked() { plan_open = !plan_open; }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let mut job = egui::text::LayoutJob::default();
-                    for (i, (t, col)) in super::board_kanban::summary(&cols).into_iter().enumerate() {
+                    for (i, (t, col)) in super::board_kanban::summary(&cols, &chats).into_iter().enumerate() {
                         if i > 0 { job.append("  ·  ", 0.0, egui::TextFormat { font_id: egui::FontId::proportional(13.5), color: *DIM2, ..Default::default() }); }
                         job.append(&t, 0.0, egui::TextFormat { font_id: if col == *DIM { egui::FontId::proportional(13.5) } else { semibold(13.5) }, color: col, ..Default::default() });
                     }
@@ -426,7 +452,7 @@ impl Ui {
         }
         if lists {
             let h = view_h - (ui.cursor().top() - top) - 2.0;
-            self.kanban_view(ui, snap, p, b, feat.is_none(), &cols, &state, &info, &parts, lit_pick, h, &mut hit);
+            self.kanban_view(ui, snap, p, b, feat.is_none(), &cols, &chats, &state, &info, &parts, lit_pick, h, &mut hit);
         } else {
             // "Your turn": every step that waits for a click, with that click (the map itself has no buttons). "Ready to start": the
             // ready steps while nothing starts them by itself. A click on the name picks the step.
@@ -462,6 +488,8 @@ impl Ui {
                 });
                 ui.add_space(6.0);
             }
+            // The map has stations for steps only: the other chats at work stand above it.
+            self.chat_cards(ui, snap, &chats);
             self.metro_view(ui, p, b, &only, &state, &parts, pick, lit_pick, snap);
             if let Some(st) = pick.and_then(|id| b.step(id)) {
                 let ts = state(st.id);

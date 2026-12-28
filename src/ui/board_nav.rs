@@ -29,6 +29,14 @@ pub(super) fn end_of(snap: &Snapshot, path: &str, b: &Board, only: &dyn Fn(u32) 
     if you > 0 { End::You(you) } else if run > 0 { End::Busy(run) } else if left > 0 { End::Left(left) } else if steps().next().is_some() { End::AllDone } else { End::None }
 }
 
+/// The end of a project's row: its steps, and its chats at work that are no step's (`backend::loose`), also without a board.
+pub(super) fn end_of_all(snap: &Snapshot, path: &str, b: Option<&Board>) -> End {
+    let chats = crate::backend::loose(snap, path);
+    let you = chats.iter().filter(|s| super::board_kanban::chat_needs(s)).count();
+    let busy = chats.len() - you;
+    match b.map_or(End::None, |b| end_of(snap, path, b, &|_| true)) { End::You(n) => End::You(n + you), _ if you > 0 => End::You(you), End::Busy(n) => End::Busy(n + busy), _ if busy > 0 => End::Busy(busy), e => e }
+}
+
 /// The plans in the list: the ones with work left, and the picked one. None when there would be nothing to choose between.
 pub(super) fn feature_tabs(b: &Board, picked: Option<u32>) -> Vec<&crate::board::Feature> {
     let open = |s: &&crate::board::Step| s.status != Status::Done;
@@ -77,7 +85,7 @@ fn nav_row(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, name
 }
 
 fn end_tip(end: End) -> &'static str {
-    match end { End::You(_) => "\nYellow: steps that wait for you", End::Busy(_) => "\nBlue: steps being worked on", _ => "" }
+    match end { End::You(_) => "\nYellow: steps and chats that wait for you", End::Busy(_) => "\nBlue: steps being worked on, and other chats at work", _ => "" }
 }
 
 impl Ui {
@@ -96,8 +104,8 @@ impl Ui {
         }).collect();
         rows.sort_by_key(|(_, b)| b.is_some_and(|b| !b.steps.is_empty() && b.done() >= b.steps.len()));
         for (p, b) in rows {
-            let Some(b) = b else { nav_row(ui, &p.path, &p.name, 0.0, true, true, End::None).on_hover_text(&p.path); continue };
-            let (open, end) = (p.path == cur, end_of(snap, &p.path, b, &|_| true));
+            let Some(b) = b else { nav_row(ui, &p.path, &p.name, 0.0, true, true, end_of_all(snap, &p.path, None)).on_hover_text(&p.path); continue };
+            let (open, end) = (p.path == cur, end_of_all(snap, &p.path, Some(b)));
             let feat = self.board_plan_of(&p.path, b);
             let plans = if open { feature_tabs(b, feat) } else { vec![] };
             let tip = format!("{} of {} steps done{}\n{}", b.done(), b.steps.len(), end_tip(end), p.path);
@@ -118,7 +126,7 @@ impl Ui {
         let without: Vec<&Project> = snap.projects.iter().filter(|p| p.path != cur && snap.boards.get(&p.path).is_none_or(|b| b.steps.is_empty() && !closed(self, p))).collect();
         let shut: Vec<&Project> = snap.projects.iter().filter(|p| snap.boards.contains_key(&p.path) && closed(self, p)).collect();
         if !without.is_empty() { cap(ui, "No steps yet"); }
-        for p in without { if nav_row(ui, ("new", &p.path), &p.name, 0.0, false, false, End::None).on_hover_text(format!("Plan a board for {}\n{}", p.name, p.path)).clicked() { go = Some(Nav::Board(p.path.clone())); } }
+        for p in without { if nav_row(ui, ("new", &p.path), &p.name, 0.0, false, false, end_of_all(snap, &p.path, None)).on_hover_text(format!("Plan a board for {}\n{}", p.name, p.path)).clicked() { go = Some(Nav::Board(p.path.clone())); } }
         if !shut.is_empty() { cap(ui, "Closed boards"); }
         for p in shut { if nav_row(ui, ("shut", &p.path), &p.name, 0.0, false, false, End::None).on_hover_text(format!("Open the board again\n{}", p.path)).clicked() {
             self.prefs.closed_boards.remove(&p.path); self.prefs.save();
@@ -184,5 +192,18 @@ mod tests {
         // Your turn wins over running, for the plan it is in and for the whole board.
         assert_eq!([0, 1, 2, 3].map(|n| end(&snap, n)), [End::You(1), End::Busy(1), End::You(1), End::AllDone]);
         assert_eq!(end_of(&snap, "p", &b, &|_| false), End::None);
+        // A project's row counts its chats that are no steps too, also when it has no board.
+        let mut s = Snapshot::default();
+        demo_phone_board(&mut s, "board");
+        let (p, one) = (s.projects[0].path.clone(), s.sessions[1].clone());
+        s.sessions = [Level::Busy, Level::Busy, Level::You].iter().enumerate().map(|(i, l)| SessionView { session_id: format!("c{i}"), cwd: p.clone(), live: true, level: *l, wait: Wait::None, ..one.clone() }).collect();
+        s.board_tasks.clear();
+        assert_eq!((end_of_all(&s, &p, Some(&b)), end_of_all(&s, &p, None)), (End::You(1), End::You(1)));
+        s.sessions.pop();
+        assert_eq!((end_of_all(&s, &p, Some(&b)), end_of_all(&s, &p, None)), (End::Busy(2), End::Busy(2)));
+        s.board_tasks.insert(p.clone(), [(1002, t(T::Running))].into());
+        assert_eq!(end_of_all(&s, &p, Some(&b)), End::Busy(3));
+        s.sessions.clear(); s.board_tasks.clear();
+        assert_eq!((end_of_all(&s, &p, Some(&b)), end_of_all(&s, &p, None)), (End::Left(3), End::None));
     }
 }

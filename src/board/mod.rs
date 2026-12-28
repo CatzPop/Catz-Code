@@ -328,10 +328,12 @@ When asked to plan work that will take several sessions, write the steps to the 
 pub const UNFINISHED: &str = "If you can't finish a step and need nothing from the user: commit what works; then, in ONE write to BOARD.md (re-read it right before), add what is left as a new step (next unused number of this step's feature, or of the steps above the feature headings for a step there; a duplicate number blocks the whole board) under a new `# Stage <n>: <title>` heading placed right after this step's stage (in the same feature), written so a fresh chat can start from it, with a `Files:` line listing the files it will still edit and a `Needs: <this step's number as written in its heading>` line (so it doesn't hold up the steps after it); in every other step that isn't [x] yet, whose `Needs:` lists this step and which uses the unfinished part, put the new step's number in its place (otherwise it starts with nothing built; a step that uses only the finished part keeps its line); AND change this step's heading to [x] with a short \"Done:\" / \"Left:\" note. Never mark [x] before the new stage and the changed `Needs:` lines are in the file. Leave it [~] only when you are blocked on a decision only the user can make: then end your message with that one question. Otherwise never end a message with a question mark.";
 
 /// `system_note()` saved under the app's data folder, for `--append-system-prompt-file`. None if it can't be written.
-/// `board` = the chat's folder has a BOARD.md: the board note comes first. Every chat gets `transcript::STATE_NOTE` (how it tells the dashboard what its turn ended on).
+/// `board` = the chat's folder has a BOARD.md: the board note comes first. Every chat gets `backend::working_note` (who else is at work)
+/// and `transcript::STATE_NOTE` (how it tells the dashboard what its turn ended on).
 pub fn note_file(board: bool) -> Option<PathBuf> {
     let p = crate::util::data_dir().join(if board { "board-note.md" } else { "chat-note.md" });
-    let note = if board { format!("{}\n\n{}", system_note(), crate::transcript::STATE_NOTE) } else { crate::transcript::STATE_NOTE.to_string() };
+    let rest = format!("{}\n\n{}", crate::backend::working_note(), crate::transcript::STATE_NOTE);
+    let note = if board { format!("{}\n\n{rest}", system_note()) } else { rest };
     if std::fs::read_to_string(&p).ok().as_deref() != Some(note.as_str()) { std::fs::write(&p, &note).ok()?; }
     Some(p)
 }

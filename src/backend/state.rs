@@ -1408,7 +1408,7 @@ impl Backend {
         prof.done("state", &format!("sessions={} looked={n_looked} shown={n_shown} repaint={moved} by={by} notices={notices}", sessions.len()));
         // The automation's decisions, now that the snapshot they were made from is the current one.
         if hold { return; }
-        if !PASSIVE.load(Ordering::Relaxed) { crate::notify::tick(&alert_chats); crate::notify::tick_boards(&alert_boards, &stopped, broken_now.clone()); }
+        if !PASSIVE.load(Ordering::Relaxed) { self.working_tick(); crate::notify::tick(&alert_chats); crate::notify::tick_boards(&alert_boards, &stopped, broken_now.clone()); }
         let says = { let mut w = self.board_says.lock().unwrap(); board_ops::says_now(&mut w, stopped, &broken_now, self.visible.load(Ordering::Relaxed)) };
         for text in says { self.toast(text, true); }
         for (project, list) in starts { self.board_start_job(&project, list, false); }

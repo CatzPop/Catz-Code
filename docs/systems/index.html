@@ -861,6 +861,7 @@ A chat started an hour ago knows its step as 7.2, and other steps say <code>Need
 <tr><td>Done</td><td>marked <code>[x]</code></td></tr>
 </table>
 <p>The board view shows four columns: Done, Working, Next up, Future. The other view draws the same steps as a metro map.</p>
+<p>A chat that works, waits or needs you without being a step gets a card of its own in Working, marked "chat", and leaves when it is finished. Nothing of it is written to <code>BOARD.md</code>. Other chats hear of it too: a message takes a note along on who else is at work in the project when that is news, and <code>working-now.md</code> in the data folder always has the list with the files each one changed (<code>src/backend/working.rs</code>).</p>
 
 <h2>What one look decides</h2>
 <p>The decision is made by one function, <code>auto_step</code>, that only gets facts and returns what to do. It reads no file and starts nothing itself, so every rule here has a test.</p>

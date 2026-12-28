@@ -50,10 +50,11 @@ fn drop_act(from: Sect, acts: &[StepAct], to: usize) -> Option<(BoardAct, &'stat
     }
 }
 
-/// "2 need you", "3 working", "4 next", "1 needs your OK": what goes on, for the line above the columns.
-pub(super) fn summary(cols: &[Vec<(Sect, usize)>; 4]) -> Vec<(String, Color32)> {
-    let you = cols[WORKING].iter().filter(|x| x.0 == Sect::Turn).count();
-    let busy = cols[WORKING].len() - you;
+/// "2 need you", "3 working", "4 next", "1 needs your OK": what goes on, for the line above the columns. `chats` = the cards that are no steps.
+pub(super) fn summary(cols: &[Vec<(Sect, usize)>; 4], chats: &[&SessionView]) -> Vec<(String, Color32)> {
+    let need = chats.iter().filter(|s| chat_needs(s)).count();
+    let you = cols[WORKING].iter().filter(|x| x.0 == Sect::Turn).count() + need;
+    let busy = cols[WORKING].len() + chats.len() - you;
     let mut out = vec![];
     if you > 0 { out.push((format!("{you} need{} you", if you == 1 { "s" } else { "" }), YOU)); }
     if busy > 0 { out.push((format!("{busy} working"), BUSY)); }
@@ -76,13 +77,13 @@ impl Ui {
     /// The columns, `h` high together with the clicked step's card, which opens under them over the whole width (its ✕ or a second click
     /// on the step closes it). A click on a folded column opens it, in place of the one that was open. A card can be dragged (`drop_act`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn kanban_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, b: &Board, with_plan: bool, cols: &[Vec<(Sect, usize)>; 4], state: &dyn Fn(u32) -> TaskState, info: &dyn Fn(u32, TaskState) -> (String, Color32, Vec<StepAct>), parts: &Parts, lit_pick: Option<u32>, h: f32, hit: &mut Option<(u32, BoardAct)>) {
+    pub(super) fn kanban_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, b: &Board, with_plan: bool, cols: &[Vec<(Sect, usize)>; 4], chats: &[&SessionView], state: &dyn Fn(u32) -> TaskState, info: &dyn Fn(u32, TaskState) -> (String, Color32, Vec<StepAct>), parts: &Parts, lit_pick: Option<u32>, h: f32, hit: &mut Option<(u32, BoardAct)>) {
         use egui::{pos2, vec2, Rect};
         let writable = b.errors.is_empty();
         let w = ui.available_width();
         let pick_id = egui::Id::unique(("board_col", &p.path));
         let picked = ui.data(|d| d.get_temp::<usize>(pick_id));
-        let open = open_cols([0, 1, 2, 3].map(|c| cols[c].len()), picked, room(w));
+        let open = open_cols([0, 1, 2, 3].map(|c| cols[c].len() + if c == WORKING { chats.len() } else { 0 }), picked, room(w));
         let n_open = open.iter().filter(|o| **o).count() as f32;
         let open_w = (w - (4.0 - n_open) * STRIP - 3.0 * GAP) / n_open;
         // The step's card takes what it needs (measured the frame before), at most a bit over half.
@@ -99,9 +100,10 @@ impl Ui {
             let rect = Rect::from_min_size(pos2(x, area.top()), vec2(if open[c] { open_w } else { STRIP }, cols_h));
             x = rect.right() + GAP;
             ui.painter().rect(rect, 11.0, white(0.028), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+            let mine: &[&SessionView] = if c == WORKING { chats } else { &[] };
             if open[c] {
-                self.kanban_col(ui, snap, p, b, with_plan, c, &cols[c], rect, state, info, parts, lit_pick, hit);
-            } else if strip(ui, &p.path, c, &cols[c], rect, &|ix| { let id = b.steps[ix].id; card_col(state(id), c, pending(snap, p, state(id), id)) }) {
+                self.kanban_col(ui, snap, p, b, with_plan, c, &cols[c], mine, rect, state, info, parts, lit_pick, hit);
+            } else if strip(ui, &p.path, c, &cols[c], mine, rect, &|ix| { let id = b.steps[ix].id; card_col(state(id), c, pending(snap, p, state(id), id)) }) {
                 ui.data_mut(|d| d.insert_temp(pick_id, c));
             }
             if let Some((d, (act, say))) = held.as_ref().and_then(|d| Some((d, drop_act(d.from, &info(d.id, state(d.id)).2, c)?))) {
@@ -149,21 +151,23 @@ impl Ui {
         }
     }
 
-    /// An open column: its name and count, then a card per step.
+    /// An open column: its name and count, then a card per step, and in "Working" one per chat at work without a step.
     #[allow(clippy::too_many_arguments)]
-    fn kanban_col(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, b: &Board, with_plan: bool, c: usize, steps: &[(Sect, usize)], rect: egui::Rect, state: &dyn Fn(u32) -> TaskState, info: &dyn Fn(u32, TaskState) -> (String, Color32, Vec<StepAct>), parts: &Parts, lit_pick: Option<u32>, hit: &mut Option<(u32, BoardAct)>) {
+    fn kanban_col(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, b: &Board, with_plan: bool, c: usize, steps: &[(Sect, usize)], chats: &[&SessionView], rect: egui::Rect, state: &dyn Fn(u32) -> TaskState, info: &dyn Fn(u32, TaskState) -> (String, Color32, Vec<StepAct>), parts: &Parts, lit_pick: Option<u32>, hit: &mut Option<(u32, BoardAct)>) {
         use egui::{pos2, vec2};
         let y = rect.top() + 20.0;
         ui.painter().rect_filled(egui::Rect::from_center_size(pos2(rect.left() + 18.0, y), vec2(10.0, 10.0)), 3.0, col_color(c));
         ui.painter().text(pos2(rect.left() + 31.0, y), egui::Align2::LEFT_CENTER, COLS[c], bold(15.0), *TEXT);
-        ui.painter().text(pos2(rect.right() - 14.0, y), egui::Align2::RIGHT_CENTER, steps.len().to_string(), semibold(14.0), *DIM);
+        ui.painter().text(pos2(rect.right() - 14.0, y), egui::Align2::RIGHT_CENTER, (steps.len() + chats.len()).to_string(), semibold(14.0), *DIM);
         let list = egui::Rect::from_min_max(pos2(rect.left() + 8.0, rect.top() + 38.0), pos2(rect.right() - 4.0, rect.bottom() - 4.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list).id_salt(("board_col", &p.path, c)));
         let (today, now, writable) = (crate::board::local_today(), now_ms(), b.errors.is_empty());
         egui::ScrollArea::vertical().id_salt("cards").auto_shrink([false, false]).max_height(list.height()).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 7.0;
             let w = ui.available_width() - 4.0;
-            if steps.is_empty() { ui.label(RichText::new(["Nothing finished yet", "No chat is working", "Nothing is waiting to start", "Nothing planned after this"][c]).size(13.0).color(DIM)); }
+            let (need, rest): (Vec<&SessionView>, Vec<&SessionView>) = chats.iter().copied().partition(|s| chat_needs(s));
+            for s in need { if chat_card(ui, snap, s, w) { self.select(Sel::Session(s.session_id.clone())); } }
+            if steps.is_empty() && chats.is_empty() { ui.label(RichText::new(["Nothing finished yet", "No chat is working", "Nothing is waiting to start", "Nothing planned after this"][c]).size(13.0).color(DIM)); }
             for &(which, ix) in steps {
                 let st = &b.steps[ix];
                 // A file with a problem can have the same number twice: the second one gets an id of its own.
@@ -214,8 +218,49 @@ impl Ui {
                     None => { ui.painter().galley(pos2(r.right() - 10.0 - ng.size().x, r.top() + 9.0), ng, *DIM2); }
                 }
             }
+            for s in rest { if chat_card(ui, snap, s, w) { self.select(Sel::Session(s.session_id.clone())); } }
         });
     }
+}
+
+/// A chat's card that has no step stands with what needs the user.
+pub(super) fn chat_needs(s: &SessionView) -> bool { crate::home_layout::status_of(s) == crate::home_layout::Status::Need }
+
+/// The line under the name of such a card, its colour and the card's edge, here and on the phone. (How long it has been going is added where it is drawn.)
+pub(super) fn chat_say(snap: &Snapshot, s: &SessionView) -> (String, Color32, Color32) {
+    use crate::home_layout::Status as S;
+    let up = |t: String| { let mut c = t.chars(); cut(&c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect()), 80) };
+    match crate::home_layout::status_of(s) {
+        S::Need if s.level == Level::Failed => (cut(&s.label, 80), BAD, BAD),
+        S::Need => { let w = s.wait.line(); (if w.is_empty() { "Needs you".into() } else { up(w) }, YOU, YOU) }
+        S::Wait => (up(s.wait.line()), *DIM, BUSY),
+        _ => (snap.last_action.get(&s.session_id).map(|a| cut(a, 60)).unwrap_or_default(), state_say(TaskState::Running, false, false, false).1, BUSY),
+    }
+}
+
+/// The card of a chat at work that no step stands for (`backend::loose`). True = clicked: the chat opens.
+pub(super) fn chat_card(ui: &mut egui::Ui, snap: &Snapshot, s: &SessionView, w: f32) -> bool {
+    use egui::{pos2, vec2};
+    let (say, col, edge) = chat_say(snap, s);
+    let now = now_ms();
+    let time = (crate::home_layout::status_of(s) == crate::home_layout::Status::Work && s.started_at > 0.0 && now > s.started_at).then(|| since((now - s.started_at) / 1000.0));
+    let line = [Some(say).filter(|t| !t.is_empty()), time].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let tag = ui.painter().layout_no_wrap("chat".into(), egui::FontId::proportional(12.0), *DIM2);
+    let text_w = w - 34.0 - tag.size().x;
+    let tg = wrapped(ui, &s.name, semibold(14.5), *TEXT, text_w, 3);
+    let sg = (!line.is_empty()).then(|| wrapped(ui, &line, egui::FontId::proportional(12.5), col, text_w, 2));
+    let text_h = tg.size().y + sg.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, (text_h + 16.0).max(34.0)), Sense::hover());
+    if !ui.is_rect_visible(r) { return false; }
+    let resp = ui.interact(r, ui.scope_id().with(("board_chat", &s.session_id)), Sense::click()).on_hover_text(format!("{}\nA chat that isn't a step of this board. It leaves the board when it is finished.\nClick to open it", s.name));
+    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    ui.painter().rect_filled(r, 8.0, edge);
+    ui.painter().rect_filled(r.with_min_x(r.left() + 4.0), CornerRadius { nw: 5, sw: 5, ne: 8, se: 8 }, if resp.hovered() { *PANEL3 } else { *PANEL2 });
+    let at = pos2(r.left() + 14.0, r.center().y - text_h / 2.0);
+    if let Some(g) = sg { ui.painter().galley(at + vec2(0.0, tg.size().y + 2.0), g, *DIM); }
+    ui.painter().galley(at, tg, *TEXT);
+    ui.painter().galley(pos2(r.right() - 10.0 - tag.size().x, r.top() + 9.0), tag, *DIM2);
+    resp.clicked()
 }
 
 /// The first line under a card's name and its colour, here and on the phone. A step that is being worked on says what its chat does (how
@@ -246,20 +291,20 @@ pub(super) fn card_col(ts: TaskState, c: usize, pending: bool) -> Color32 {
 }
 
 /// A folded column: how many, its name down the side, a bar per step while there is room. True = clicked.
-fn strip(ui: &mut egui::Ui, path: &str, c: usize, steps: &[(Sect, usize)], rect: egui::Rect, bar: &dyn Fn(usize) -> Color32) -> bool {
+fn strip(ui: &mut egui::Ui, path: &str, c: usize, steps: &[(Sect, usize)], chats: &[&SessionView], rect: egui::Rect, bar: &dyn Fn(usize) -> Color32) -> bool {
     use egui::{pos2, vec2};
-    let r = ui.interact(rect, ui.scope_id().with(("board_strip", path, c)), Sense::click()).on_hover_text(format!("{}: {} step{}\nClick to open", COLS[c], steps.len(), if steps.len() == 1 { "" } else { "s" }));
+    let r = ui.interact(rect, ui.scope_id().with(("board_strip", path, c)), Sense::click()).on_hover_text(format!("{}: {} step{}{}\nClick to open", COLS[c], steps.len(), if steps.len() == 1 { "" } else { "s" }, match chats.len() { 0 => String::new(), 1 => ", 1 chat".into(), n => format!(", {n} chats") }));
     if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); ui.painter().rect_filled(rect, 11.0, white(0.05)); }
     let x = rect.center().x;
-    ui.painter().text(pos2(x, rect.top() + 24.0), egui::Align2::CENTER_CENTER, steps.len().to_string(), bold(20.0), if steps.is_empty() { *DIM2 } else { *TEXT });
+    ui.painter().text(pos2(x, rect.top() + 24.0), egui::Align2::CENTER_CENTER, (steps.len() + chats.len()).to_string(), bold(20.0), if steps.is_empty() && chats.is_empty() { *DIM2 } else { *TEXT });
     let g = ui.painter().layout_no_wrap(COLS[c].into(), semibold(14.5), *TEXT);
     let (gw, gh) = (g.size().x, g.size().y);
     // Turned a quarter: the text's own top left corner is the turning point, so it ends up at the top right.
     ui.painter().add(egui::epaint::TextShape::new(pos2(x + gh / 2.0, rect.top() + 44.0), g, *TEXT).with_angle(std::f32::consts::FRAC_PI_2));
     let mut y = rect.top() + 44.0 + gw + 12.0;
-    for s in steps {
+    for col in steps.iter().map(|s| bar(s.1)).chain(chats.iter().map(|s| if chat_needs(s) { if s.level == Level::Failed { BAD } else { YOU } } else { BUSY })) {
         if y + 8.0 > rect.bottom() - 10.0 { break; }
-        ui.painter().rect_filled(egui::Rect::from_min_size(pos2(x - 13.0, y), vec2(26.0, 7.0)), 2.5, bar(s.1));
+        ui.painter().rect_filled(egui::Rect::from_min_size(pos2(x - 13.0, y), vec2(26.0, 7.0)), 2.5, col);
         y += 11.0;
     }
     r.clicked()
@@ -288,8 +333,17 @@ mod tests {
         let c = columns(&b, &|_| true, &sect);
         // The newest finished step first; the one that waits for you above the one that runs.
         assert_eq!(c.each_ref().map(|c| c.iter().map(|x| b.steps[x.1].id).collect::<Vec<_>>()), [vec![2, 1], vec![4, 3], vec![5], vec![6, 7]]);
-        assert_eq!(summary(&c).into_iter().map(|x| x.0).collect::<Vec<_>>(), ["1 needs you", "1 working", "1 next", "1 needs your OK", "2 of 7 done"]);
+        assert_eq!(summary(&c, &[]).into_iter().map(|x| x.0).collect::<Vec<_>>(), ["1 needs you", "1 working", "1 next", "1 needs your OK", "2 of 7 done"]);
         assert_eq!(columns(&b, &|id| id == 6, &sect).map(|c| c.len()), [0, 0, 0, 1]);
+        // Chats at work without a step count along; what each says and its edge.
+        let mut snap = Snapshot::default();
+        demo_phone_board(&mut snap, "board");
+        let chat = |level, wait| SessionView { live: true, level, wait, label: "Limit hit".into(), ..snap.sessions[0].clone() };
+        let (work, you, stopped, on) = (chat(Level::Busy, Wait::None), chat(Level::You, Wait::Reply("a yes".into())), chat(Level::Failed, Wait::None), chat(Level::Ready, Wait::On("the build".into())));
+        assert_eq!(summary(&c, &[&work, &you, &on]).into_iter().map(|x| x.0).take(2).collect::<Vec<_>>(), ["2 need you", "3 working"]);
+        let say = |s: &SessionView| { let (t, _, edge) = chat_say(&snap, s); (t, edge) };
+        assert_eq!([say(&you), say(&stopped), say(&on)], [("Needs your reply · a yes".into(), YOU), ("Limit hit".into(), BAD), ("Waiting on the build".into(), BUSY)]);
+        assert_eq!(say(&work).1, BUSY);
     }
 
     #[test]

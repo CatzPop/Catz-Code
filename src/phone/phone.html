@@ -936,7 +936,7 @@ function planOf(b) { const n = prefs.plans[pkey(b.path)]; return n != null && b.
 function planName(b, n) { const st = b.stages.find(x => x.feature === n); return st && st.featureTitle ? st.featureTitle : "Plan " + n; }
 // Opening a chat brings its project's board up; a project picked by hand stays until another chat is opened.
 function followBoard(h) { if (!state || !h || !h.id || h.id === followed || !h.ppath) return; followed = h.id; const b = (state.boards || []).find(x => pkey(x.path) === pkey(h.ppath)); if (b && b.total) { prefs.board = b.path; savePrefs(); } }
-function endMark(e) { if (!e) return el("span"); if (e.k === "you" || e.k === "busy") { const n = el("span", "endn " + e.k, String(e.n)); n.title = e.k === "you" ? "Steps that wait for you" : "Steps being worked on"; return n; } return el("span", "endw", e.k === "left" ? e.n + " left" : "done"); }
+function endMark(e) { if (!e) return el("span"); if (e.k === "you" || e.k === "busy") { const n = el("span", "endn " + e.k, String(e.n)); n.title = e.k === "you" ? "Steps and chats that wait for you" : "Steps being worked on, and other chats at work"; return n; } return el("span", "endw", e.k === "left" ? e.n + " left" : "done"); }
 function boardNavSheet() {
   openSheet("Boards", (m) => {
     const cur = curBoard(), bs = state.boards || [];
@@ -964,7 +964,7 @@ function boardMenuSheet() {
     m.append(lbl("Chats started here use"));
     const o = el("div", "two"); o.append(selects(state.models, prefs.bmodel || "", v => { prefs.bmodel = v; savePrefs(); }), selects(state.modes, prefs.bmode || "auto", v => { prefs.bmode = v; savePrefs(); })); m.append(o);
     if (b.serial && !b.bad) m.append(actBtn("Regroup steps", "This board runs one chat at a time. A chat can regroup the open steps so more run side by side.", () => { if (confirm("Start a chat that regroups this board's open steps?")) act("/api/board", Object.assign(bopt(b), { op: "regroup" }), "Regroup chat started", closeSheet); }));
-    m.append(el("div", "info", "Each card is a step: one piece of work that one chat does. Working: a chat is on it; with a yellow or red edge it stopped and waits for you. Next up: it starts next. Future: it waits for other steps, or for your OK."));
+    m.append(el("div", "info", "Each card is a step: one piece of work that one chat does. Working: a chat is on it; with a yellow or red edge it stopped and waits for you. A card marked “chat” is a chat at work that isn't a step; it leaves the board when it is finished. Next up: it starts next. Future: it waits for other steps, or for your OK."));
   });
 }
 function boardTab(m) {
@@ -974,6 +974,8 @@ function boardTab(m) {
   const plan = planOf(b), feat = {}, byId = {}, order = [];
   b.stages.forEach(st => st.steps.forEach(s => { feat[s.id] = st.feature; if (!byId[s.id]) order.push(s); byId[s.id] = s; }));
   const only = (id) => byId[id] && (plan == null || feat[id] === plan), cols = b.view.cols.map(c => c.filter(only));
+  // Chats at work that are no steps: cards of their own in Working, with the whole board only.
+  const chats = plan == null ? b.view.chats || [] : [], chatsIn = (c) => c === 1 ? chats : [], size = (c) => cols[c].length + chatsIn(c).length;
   const sectOf = (id) => (b.view.cards[id] || {}).sect;
   // Which board and plan (a tap lists every project).
   const head = el("div", "bpickr"), pick = el("button", "bpick"); pick.append(el("b", null, b.project));
@@ -981,7 +983,7 @@ function boardTab(m) {
   pick.append(el("span", "car", "▾")); pick.onclick = boardNavSheet;
   const more = el("button", "ib", "⋯"); more.setAttribute("aria-label", "Plan steps, model"); more.onclick = boardMenuSheet; head.append(pick, more); w.append(head);
   // What goes on, in words, and the run switch.
-  const n = cols.reduce((a, c) => a + c.length, 0), you = cols[1].filter(id => sectOf(id) === "turn").length, busy = cols[1].length - you, ok = cols[3].filter(id => sectOf(id) === "ok").length;
+  const n = cols.reduce((a, c) => a + c.length, 0), you = cols[1].filter(id => sectOf(id) === "turn").length + chats.filter(x => x.you).length, busy = size(1) - you, ok = cols[3].filter(id => sectOf(id) === "ok").length;
   const say = el("div", "bsum"), word = (t, c) => { const x = el("span", null, t); x.style.color = c; say.append(x); };
   if (you) word(you + (you === 1 ? " needs you" : " need you"), "var(--you)"); if (busy) word(busy + " working", "var(--busy)"); if (cols[2].length) word(cols[2].length + " next", "var(--text)");
   if (ok) word(ok + (ok === 1 ? " needs your OK" : " need your OK"), "var(--text)"); if (n) word(cols[0].length + " of " + n + " done", "var(--dim)");
@@ -1015,22 +1017,32 @@ function boardTab(m) {
   const kan = el("div", "kan"); w.append(kan);
   const width = wide() ? kan.clientWidth : 0, fits = [4, 3, 2].find(k => (width - (4 - k) * 65 - (k - 1) * 7) / k >= 400) || 1;
   const picked = boardCol[b.path], shut = new Set([0, 1, 2, 3]);
-  for (const c of (picked != null ? [picked] : []).concat([1, 2, 3, 0].filter(c => cols[c].length && c !== picked)).slice(0, fits)) shut.delete(c);
+  for (const c of (picked != null ? [picked] : []).concat([1, 2, 3, 0].filter(c => size(c) && c !== picked)).slice(0, fits)) shut.delete(c);
   if (shut.size === 4) shut.delete(1);
   const ctx = { b, runTxt, feat, showPlan: plan == null && b.view.plans.length > 0 };
   COLS.forEach((name, c) => {
     const col = el("div", "kcol" + (shut.has(c) ? " shut" : "")), h = el("button", "khead"), sq = el("i"); sq.style.background = COL_C[c]; h.append(sq, el("b", null, name));
-    if (shut.has(c)) { const bars = el("span", "kbars"); for (const id of cols[c].slice(0, 24)) { const t = el("i"); t.style.background = TONE[(b.view.cards[id] || {}).edge] || COL_C[c]; bars.append(t); } h.append(bars); }
-    h.append(el("span", "kn", String(cols[c].length))); h.onclick = () => { if (!shut.has(c)) return; boardCol[b.path] = c; renderTab(true); }; col.append(h);
+    if (shut.has(c)) { const bars = el("span", "kbars"); for (const id of cols[c].slice(0, 24)) { const t = el("i"); t.style.background = TONE[(b.view.cards[id] || {}).edge] || COL_C[c]; bars.append(t); } for (const x of chatsIn(c)) { const t = el("i"); t.style.background = TONE[x.edge] || COL_C[c]; bars.append(t); } h.append(bars); }
+    h.append(el("span", "kn", String(size(c)))); h.onclick = () => { if (!shut.has(c)) return; boardCol[b.path] = c; renderTab(true); }; col.append(h);
     if (!shut.has(c)) {
       const list = el("div", "klist"), key = b.path + "|all" + c, some = expanded[key] ? cols[c] : cols[c].slice(0, 30);
-      if (!cols[c].length) list.append(el("div", "none", COL_NONE[c]));
+      for (const x of chatsIn(c)) if (x.you) list.append(chatCard(x));
+      if (!size(c)) list.append(el("div", "none", COL_NONE[c]));
       for (const id of some) list.append(stepCard(ctx, byId[id], c));
+      for (const x of chatsIn(c)) if (!x.you) list.append(chatCard(x));
       if (some.length < cols[c].length) { const f = el("button", "fold", "Show all " + cols[c].length); f.onclick = () => { expanded[key] = true; renderTab(true); }; list.append(f); }
       col.append(list);
     }
     kan.append(col);
   });
+}
+// A chat at work that is no step of the board: a tap opens it.
+function chatCard(x) {
+  const c = el("div", "kcard"), top = el("div", "ktop"), tx = el("div", "ktx"); c.style.setProperty("--e", TONE[x.edge] || COL_C[1]);
+  tx.append(el("div", "kt", x.name));
+  const say = [x.say, x.start ? dur(Date.now() - x.start) : ""].filter(Boolean).join(" · "); if (say) { const l = el("div", "ks", say); l.style.color = TONE[x.tone] || "var(--dim)"; tx.append(l); }
+  top.append(tx, el("span", "kr", "chat")); top.onclick = () => { location.hash = "#" + encodeURIComponent(x.id); };
+  c.append(top); return c;
 }
 function stepCard(ctx, s, colIx) {
   const { b, runTxt } = ctx, v = b.view.cards[s.id] || {}, key = b.path + "#" + s.id, ref = s.ref || s.id, held = (b.held || []).includes(s.id), isOpen = boardPick[b.path] === s.id;

@@ -1,8 +1,8 @@
 // What the phone page draws, worked out by the rules the PC's own views use, as JSON: the board's columns, the Home page, the usage lists,
 // and the folded steps and "files changed" lines of a chat. The page only draws them (`src/phone/read.rs` serves them).
 use super::*;
-use super::board_kanban::{card_col, card_say, columns, pending};
-use super::board_nav::{end_of, feature_tabs, plan_name, End};
+use super::board_kanban::{card_col, card_say, chat_needs, chat_say, columns, pending};
+use super::board_nav::{end_of, end_of_all, feature_tabs, plan_name, End};
 use super::board_view::{held_words, parts_of, row_words, section};
 use crate::board::{Board, TaskState};
 use crate::history::Part;
@@ -18,7 +18,7 @@ fn end_json(e: End) -> Value { match e { End::None => Value::Null, End::Left(n) 
 pub fn closed_boards() -> HashSet<String> { read_json(&Prefs::file()).map(|v| Prefs::from_json(&v).closed_boards).unwrap_or_default() }
 
 /// A board as the PC's columns show it: `cols` = the step ids of Done / Working / Next up / Future in their order, `cards` = per step its list,
-/// the card's edge and its two lines, `plans` = the plans to pick from, `end` = what the list of boards says at the end of its row.
+/// the card's edge and its two lines, `chats` = the cards in Working that are no steps (the ones that need the user first), `plans` = the plans to pick from, `end` = what the list of boards says at the end of its row.
 pub fn board(snap: &Snapshot, p: &Project, b: &Board) -> Value {
     let tasks = snap.board_tasks.get(&p.path);
     let checks = snap.board_auto.checks.get(&p.path);
@@ -39,8 +39,10 @@ pub fn board(snap: &Snapshot, p: &Project, b: &Board) -> Value {
                 "words": row_words(b, id, ts, false, held_words(&snap.board_auto, &p.path, id), &parts, today) }));
         }
     }
+    let chats: Vec<Value> = loose(snap, &p.path).into_iter().map(|s| { let (say, col, edge) = chat_say(snap, s);
+        json!({ "id": s.session_id, "name": s.name, "say": say, "tone": tone(col), "edge": tone(edge), "you": chat_needs(s), "start": (crate::home_layout::status_of(s) == crate::home_layout::Status::Work && s.started_at > 0.0).then_some(s.started_at) }) }).collect();
     let plans: Vec<Value> = feature_tabs(b, None).iter().map(|f| json!({ "num": f.num, "name": plan_name(f), "end": end_json(end_of(snap, &p.path, b, &|id| b.feature_of(id).is_some_and(|x| x.num == f.num))) })).collect();
-    json!({ "cols": cols.iter().map(|c| c.iter().map(|x| b.steps[x.1].id).collect::<Vec<_>>()).collect::<Vec<_>>(), "cards": cards, "plans": plans, "end": end_json(end_of(snap, &p.path, b, &|_| true)) })
+    json!({ "cols": cols.iter().map(|c| c.iter().map(|x| b.steps[x.1].id).collect::<Vec<_>>()).collect::<Vec<_>>(), "cards": cards, "chats": chats, "plans": plans, "end": end_json(end_of_all(snap, &p.path, Some(b))) })
 }
 
 /// The Home page's lists. `retry` = the board step a stopped chat was on: carrying on with it goes through the board.
@@ -109,7 +111,15 @@ mod tests {
         let v = board(&snap, &p, &b);
         assert_eq!(v["cols"], json!([[1001], [], [1002], [1003, 1004, 1005]]), "{v}");
         assert_eq!((v["cards"]["1002"]["sect"].as_str(), v["cards"]["1003"]["words"].as_str(), v["cards"]["1005"]["say"].as_str()), (Some("start"), Some("After: Legs"), Some("Needs your OK")));
-        assert_eq!(v["end"], json!({ "k": "left", "n": 4 }));
+        assert_eq!((&v["end"], &v["chats"]), (&json!({ "k": "left", "n": 4 }), &json!([])));
+        // A chat at work that is no step's has a card of its own.
+        let mut demo = Snapshot::default();
+        demo_phone_board(&mut demo, "board");
+        snap.projects = vec![p.clone()];
+        snap.sessions = vec![SessionView { session_id: "c".into(), name: "Fix the hull".into(), cwd: p.path.clone(), live: true, level: Level::You, wait: Wait::Ok, ..demo.sessions[1].clone() }];
+        let v = board(&snap, &p, &b);
+        assert_eq!(v["chats"], json!([{ "id": "c", "name": "Fix the hull", "say": "Needs your OK", "tone": "you", "edge": "you", "you": true, "start": null }]));
+        assert_eq!(v["end"], json!({ "k": "you", "n": 1 }));
     }
 
     #[test]
