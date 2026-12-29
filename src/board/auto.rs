@@ -464,9 +464,11 @@ impl AutoMem {
         let (deciding, unsettled) = (self.deciding(), self.unsettled());
         let stands: Vec<u32> = b.steps.iter().map(|x| x.id).filter(|id| tasks.get(id).is_some_and(|t| t.state == TaskState::Ready
             && (t.session.is_some() || self.tried.contains(id) || !b.stage_of(*id).is_some_and(|i| sorted_out(b, tasks, &deciding, i))))
-            && !self.held.iter().any(|h| h.id == *id) && !unsettled.iter().any(|g| waits_on_check(b, *id, *g))).collect();
+            && !self.held.iter().any(|h| h.id == *id)).collect();
         self.stood.retain(|id, _| stands.contains(id));
-        stands.into_iter().filter(|id| now - *self.stood.entry(*id).or_insert(now) >= STUCK_MS).collect()
+        for id in &stands { self.stood.entry(*id).or_insert(now); }
+        // (A check only hides it, its time runs on: on a busy board one check follows the other.)
+        stands.into_iter().filter(|id| now - self.stood[id] >= STUCK_MS && !unsettled.iter().any(|g| waits_on_check(b, *id, *g))).collect()
     }
 }
 
@@ -1959,6 +1961,16 @@ mod shared_tests {
         old.get_mut(&2).unwrap().session = Some("s".into());
         assert_eq!(look(&mut m, &old, went + 603e3), none);
         assert!(look(&mut m, &old, went + 603e3 + STUCK_MS).contains(&2));
+        // One whose old chat stopped, held by a check too: not offered ahead of the check, but at once after it.
+        let mut m = AutoMem::default();
+        let mut old = t.clone();
+        old.get_mut(&3).unwrap().session = Some("s".into());
+        m.gate_queue(1, &ctx("cargo test"), 0.0);
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Running;
+        look(&mut m, &old, 0.0);
+        assert!(!look(&mut m, &old, 10.0 * STUCK_MS).contains(&3));
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed;
+        assert!(look(&mut m, &old, 10.0 * STUCK_MS + 1e3).contains(&3));
         // A stage with a step for the user to sort out: what is ready in it stands still too.
         let mut m = AutoMem::default();
         let mut failed = t.clone();
