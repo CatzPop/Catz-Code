@@ -295,6 +295,13 @@ impl Backend {
         t("plan_limits", &|| { plan_limits(); });
         t("load_projects", &|| { load_projects(); });
         t("build_feed", &|| { self.build_feed(); });
+        // Opening a chat: from the click to its feed being there, for chats not open before, then for the same ones again.
+        let ids: Vec<String> = self.snapshot.read().unwrap().sessions.iter().take(12).map(|s| s.session_id.clone()).collect();
+        for round in ["first time", "again"] {
+            let mut ms: Vec<f64> = ids.iter().map(|id| { let s = Instant::now(); self.select(vec![id.clone()]); while self.feed_for(id).session_id != *id && s.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(1)); } s.elapsed().as_secs_f64() * 1000.0 }).collect();
+            ms.sort_by(f64::total_cmp);
+            println!("open a chat, {round}: {} chats, ms {:.0?}", ms.len(), ms);
+        }
         t("links_tick", &|| self.links_tick());
         t("areas_tick", &|| self.areas_tick());
         t("console_tick", &|| self.console_tick());

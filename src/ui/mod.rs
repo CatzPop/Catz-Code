@@ -45,6 +45,9 @@ use std::time::{Duration, Instant};
 // white-alpha lines are the same in every theme.
 use crate::theme::{self, Tone};
 pub const BG: Tone = Tone(theme::BG);
+/// How many chats' feeds the window keeps to show at once when they are opened again, and how long a pane waits for a feed without saying so.
+const FEEDS_KEPT: usize = 12;
+const FEED_WAIT: Duration = Duration::from_millis(400);
 /// The ground of every pane and tab: plain black (user, 2026-12-13: no star field or colour wash behind any tab).
 pub const PANE_FILL: Color32 = Color32::BLACK;
 pub const HEAD_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 90);
@@ -283,6 +286,10 @@ pub struct Ui {
     new_pending: Option<String>, // area of the new-chat send in flight (the backend files the chat; this only restores the choice if the send fails)
     starting: bool, // new-chat screen: a send is in flight, waiting for take_select to switch to the new chat
     sel_mark: HashMap<usize, (u64, Instant)>, // per slot: feed version and time when its chat was opened; older feeds are stale
+    /// The feeds shown last, newest at the end (`FEEDS_KEPT`): a chat opened again shows its text at once, while the backend builds its feed anew.
+    feeds_seen: Vec<(String, Arc<FeedView>)>,
+    /// Per slot: the chat it showed before the one opened now. It stays on screen until the new one's feed is there (`Ui::held_chat`).
+    was_open: HashMap<usize, String>,
     /// The last panes (`Prefs::panes`) have been reopened (or there was nothing to reopen).
     sel_restored: bool,
     /// Finished chats the user hasn't looked at yet (`seen-chats.json`): stamped while a chat is drawn in a focused window.
@@ -569,7 +576,7 @@ impl Ui {
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx, late_dirs: vec![],
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, confirm_close: None, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
-            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, home_mode: prefs_mode, set_home_mode: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
+            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), feeds_seen: vec![], was_open: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, home_mode: prefs_mode, set_home_mode: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
             board_pick: HashMap::new(), board_chat: String::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, usage_rows: None, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
     }
 
@@ -595,9 +602,29 @@ impl Ui {
         let before = self.panes.views.clone();
         f(&mut self.panes);
         // Whatever feed is there now predates this selection (A → None → A would show A's old cards).
-        for i in 0..self.panes.views.len() { if before.get(i) != Some(&self.panes.views[i]) { self.sel_mark.insert(i, (self.b.feed_version(), Instant::now())); if !matches!(self.panes.views[i], Sel::Session(_)) { self.chat_tab.remove(&i); } } }
+        for i in 0..self.panes.views.len() { if before.get(i) != Some(&self.panes.views[i]) {
+            // (a chat whose feed never came was not on screen: the one before it still is)
+            match before.get(i) { Some(Sel::Session(old)) => if self.seen_feed(old).is_some() { self.was_open.insert(i, old.clone()); }, _ => { self.was_open.remove(&i); } }
+            self.sel_mark.insert(i, (self.b.feed_version(), Instant::now())); if !matches!(self.panes.views[i], Sel::Session(_)) { self.chat_tab.remove(&i); } } }
         self.focus_composer = true;
         self.sync_feeds();
+    }
+
+    fn seen_feed(&self, id: &str) -> Option<Arc<FeedView>> { self.feeds_seen.iter().find(|f| f.0 == id).map(|f| f.1.clone()) }
+    /// Notes the feed the backend has for a chat on screen.
+    fn keep_feed(&mut self, id: &str, feed: &Arc<FeedView>) {
+        if self.feeds_seen.last().is_some_and(|f| f.0 == id && Arc::ptr_eq(&f.1, feed)) { return; }
+        self.feeds_seen.retain(|f| f.0 != id);
+        self.feeds_seen.push((id.into(), feed.clone()));
+        if self.feeds_seen.len() > FEEDS_KEPT { self.feeds_seen.remove(0); }
+    }
+    /// The chat just opened as `id` in the pane being drawn has no feed yet: the chat that was there, drawn for these few frames in place of an
+    /// empty pane. None = show `id` (it has a feed, shows a tab, or its feed takes too long).
+    fn held_chat(&self, id: &str) -> Option<String> {
+        let i = self.cur_pane;
+        if self.demo.is_some() || self.prefs.public || self.chat_tab.contains_key(&i) || self.sel_mark.get(&i)?.1.elapsed() > FEED_WAIT { return None; }
+        if self.b.feed_for(id).session_id == id || self.seen_feed(id).is_some() { return None; }
+        self.was_open.get(&i).filter(|old| *old != id && self.seen_feed(old).is_some()).cloned()
     }
 
     /// `--shot --tab <name>`: the first open chat pane shows that tab in place of its feed (what a click on the tab does).
@@ -676,6 +703,7 @@ impl Ui {
         for (old, id) in order {
             let known = snap.sessions.iter().any(|s| s.session_id == *id);
             self.move_box(old, id);
+            if self.seen_feed(id).is_none() { if let Some(f) = self.seen_feed(old) { self.keep_feed(id, &f); } } // the same chat: its text stays
             if known {
                 self.home.state().code.renamed(old, id);
                 for k in ["reply", "ask"] { move_draft(&mut self.home.state().drafts, &format!("{k}:{old}"), &format!("{k}:{id}")); } // the inspector's own boxes
@@ -925,7 +953,18 @@ impl Ui {
         // a chat on screen in a window that has focus counts as looked at (the dot for "finished, not seen yet" goes)
         if let Sel::Session(id) | Sel::Tab(id, _) = &view { if ui.ctx().input(|i| i.viewport().focused == Some(true)) { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { self.seen.mark(s); } } }
         match view {
-            Sel::Session(id) => self.detail(ui, snap, &id, cx),
+            Sel::Session(id) => match self.held_chat(&id) {
+                // A picture only: it takes no clicks, and the keyboard goes to the chat that was opened.
+                Some(old) => {
+                    let focus = std::mem::take(&mut self.focus_composer);
+                    // (on `ui` itself: a scope would change the ids, and with them how far the old chat is scrolled)
+                    ui.visuals_mut().disabled_alpha = 1.0; ui.disable();
+                    self.detail(ui, snap, &old, cx);
+                    self.focus_composer = focus;
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                }
+                None => self.detail(ui, snap, &id, cx),
+            },
             Sel::New(p) => self.new_chat(ui, snap, &p),
             Sel::Board(p) => self.board_view(ui, snap, &p),
             Sel::Usage => self.usage_view(ui, snap),
@@ -1460,6 +1499,56 @@ mod tests {
             app.select(view(&a)); frame(&mut app, &s, vec![]); frame(&mut app, &s, vec![]); assert!(app.panes.find(&view(&a)).is_some());
             for i in app.panes.open() { app.set_pane(i, Sel::None); }
         }
+        println!("whole way: ok");
+    }
+    /// Opening a chat never shows an empty pane in between, and its first picture is its end, not its top.
+    #[cfg(windows)]
+    #[test]
+    fn opening_a_chat_never_blanks_the_pane() { super::in_a_home_of_its_own("ui::tests::opening_in_a_home_of_its_own"); }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by opening_a_chat_never_blanks_the_pane, with a home of its own"]
+    fn opening_in_a_home_of_its_own() {
+        use super::*;
+        let Some(home) = own_home() else { return };
+        crate::backend::PASSIVE.store(true, SeqCst);
+        let dir = home.join(".claude/projects/C--demo"); std::fs::create_dir_all(&dir).unwrap();
+        for id in ["one", "two", "three"] {
+            let lines: String = (0..80).map(|i| format!("{}\n", serde_json::json!({ "type": "assistant", "uuid": format!("{id}-{i}"), "sessionId": id, "timestamp": format!("2026-01-01T00:{:02}:{:02}.000Z", i / 60, i % 60), "cwd": "C:\\demo",
+                "message": { "id": format!("m{i}"), "role": "assistant", "content": [{ "type": "text", "text": format!("{id} says {i}.") }] } }))).collect();
+            std::fs::write(dir.join(format!("{id}.jsonl")), lines).unwrap();
+        }
+        let ctx = egui::Context::default(); let mut fonts = egui::FontDefinitions::default(); let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap()); // as eframe sets it
+        let b = Backend::new(Arc::new(|| {}));
+        let mut app = Ui::new(b.clone());
+        let demo = crate::home_demo::demo_by_name("home").unwrap().0;
+        let snap = Arc::new(Snapshot { sessions: ["one", "two", "three"].iter().map(|id| SessionView { session_id: id.to_string(), name: id.to_string(), cwd: "C:\\demo".into(), live: false, level: Level::Done, ..demo.sessions[0].clone() }).collect(), ..Default::default() });
+        // The texts one frame puts on screen.
+        fn texts(s: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) { match s { egui::Shape::Vec(v) => for s in v { texts(s, clip, out); }, egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => out.push(t.galley.text().to_string()), _ => {} } }
+        let mut frame = |app: &mut Ui| -> Vec<String> {
+            app.test_snap = Some(snap.clone()); app.poll();
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400.0, 800.0))), ..Default::default() };
+            let mut o = ctx.clone().run_ui(input, |ui| app.draw(ui)); o.textures_delta.clear();
+            let mut out = vec![]; for c in &o.shapes { texts(&c.shape, c.clip_rect, &mut out); } out
+        };
+        let says = |t: &[String], id: &str, i: usize| t.iter().any(|t| t.contains(&format!("{id} says {i}.")));
+        app.select(Sel::Session("one".into()));
+        let from = Instant::now(); while !says(&frame(&mut app), "one", 79) { assert!(from.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(5)); }
+        for (old, id) in [("one", "two"), ("two", "one"), ("one", "three"), ("three", "two")] {
+            app.select(Sel::Session(id.into()));
+            let from = Instant::now();
+            for n in 0.. {
+                let t = frame(&mut app);
+                assert!(says(&t, id, 79) || says(&t, old, 79), "{old} -> {id}, frame {n}: the pane is empty or not at the chat's end: {t:?}");
+                assert!(!says(&t, id, 0), "{old} -> {id}, frame {n}: the chat's top");
+                if says(&t, id, 79) && b.feed_for(id).session_id == id && n > 5 { break; }
+                assert!(from.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+        // Seen before: there in the very first frame.
+        app.select(Sel::Session("three".into())); assert!(says(&frame(&mut app), "three", 79));
         println!("whole way: ok");
     }
     /// What the window tells the backend for closing idle chats (`Ui::says`).

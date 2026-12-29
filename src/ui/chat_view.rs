@@ -11,21 +11,26 @@ impl Ui {
         // The tab shown in this pane: None = the chat itself, else one of its inspector tabs, drawn here in place of the feed.
         let active = self.chat_tab.get(&self.cur_pane).copied();
         let mut feed = self.b.feed_for(id);
+        let built = feed.session_id == id;
+        if built { self.keep_feed(id, &feed); } else if let Some(f) = self.seen_feed(id) { feed = f; }
         if let Some(which) = self.demo.as_deref().filter(|d| *d != "many") { feed = Arc::new(demo_feed(&feed, id, which)); }
         if id.starts_with("home-") { feed = Arc::new(public_feed(snap, id)); } // public mode: a made-up conversation
         let s = snap.sessions.iter().find(|s| s.session_id == id).cloned();
-        // A feed built before this selection is stale (old pending cards). Wait for a newer version; fall back
-        // after one backend cycle (poke → build_state → build_feed) in case it had nothing new to rebuild (its change key didn't move).
+        // A feed built before this selection is stale: its text shows at once (`has_feed`), but its pending cards may be answered by now. They wait
+        // for a newer version; fall back after one backend cycle (poke → build_state → build_feed) in case it had nothing new to rebuild (its
+        // change key didn't move).
         let fresh = self.sel_mark.get(&self.cur_pane).is_none_or(|(v, at)| feed.version > *v || at.elapsed() > Duration::from_millis(400));
-        let ready_feed = feed.session_id == id && fresh;
-        if feed.session_id == id && !fresh { ui.ctx().request_repaint_after(Duration::from_millis(200)); }
+        let has_feed = !feed.session_id.is_empty();
+        let ready_feed = feed.session_id == id && fresh && (built || self.demo.is_some() || self.prefs.public);
+        if has_feed && !ready_feed { ui.ctx().request_repaint_after(Duration::from_millis(200)); }
         if ready_feed {
             // Forget answers/selections/answered marks for this session's requests that are no longer pending.
             let pending: HashSet<&str> = feed.chat.iter().flat_map(|c| c.pending.iter().map(|p| p.request_id.as_str())).collect();
             let gone: Vec<String> = self.req_owner.iter().filter(|(r, o)| o.as_str() == id && !pending.contains(r.as_str())).map(|(r, _)| r.clone()).collect();
             for r in gone { self.req_owner.remove(&r); self.answers.remove(&r); self.qsel.remove(&r); self.answered.remove(&r); }
         }
-        let chat = if ready_feed { feed.chat.clone() } else { None };
+        // (disabled = the chat that was here before the one being opened, `held_chat`: as it was, cards too; nothing in it can be clicked)
+        let chat = if ready_feed || !ui.is_enabled() { feed.chat.clone() } else { feed.chat.clone().map(|c| ChatView { pending: vec![], ..c }) };
         let busy = chat.as_ref().is_some_and(|c| c.busy);
         let name = s.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Session".into());
         let working = turn_running(chat.as_ref().map(|c| c.busy), s.as_ref().map(|s| (s.live, s.level)));
@@ -36,8 +41,8 @@ impl Ui {
         // Header: one row shared with the inspector (`home_inspector::chat_head`: dot, name, state, tabs, facts, ⋯, ✕), then the controls.
         let (pname, parea) = cx.l.chat(id).map(|c| (c.project_name.clone(), c.area.clone())).unwrap_or_default();
         egui::Panel::top("dhead").show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| {
-            let st = if ready_feed { feed.stats.clone() } else { Default::default() };
-            let model = feed.model.as_deref().filter(|_| ready_feed).or(s.as_ref().and_then(|s| s.model.as_deref()));
+            let st = if has_feed { feed.stats.clone() } else { Default::default() };
+            let model = feed.model.as_deref().filter(|_| has_feed).or(s.as_ref().and_then(|s| s.model.as_deref()));
             let facts = crate::home_inspector::head_facts(&pname, &parea, model, s.as_ref().and_then(|s| s.context_pct), s.as_ref().and_then(|s| crate::util::chat_spend(s.cost_usd, s.tokens_total)));
             // Branch, time, commands, files changed, folder: the facts' hover.
             let hover = s.as_ref().map(|s| {
@@ -217,7 +222,7 @@ impl Ui {
         // Subagents: one line above the card / message box; a click opens the list over it.
         // A prompt waiting for an answer comes first: with too little room left above it the line is left out.
         let over_composer = ui.available_height();
-        if ready_feed && !feed.subagents.is_empty() && over_composer >= 90.0 {
+        if has_feed && !feed.subagents.is_empty() && over_composer >= 90.0 {
             egui::Panel::bottom("agents").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 4, bottom: 0 })).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 if self.agents_open {
@@ -252,11 +257,14 @@ impl Ui {
         let under_way = working || chat.as_ref().is_some_and(|c| !c.pending.is_empty()) || s.as_ref().is_some_and(|s| s.wait == Wait::Ok);
         let mut files_act: Option<FilesAct> = None; // a click on a "files changed" line
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 10, top: 4, bottom: 0 })).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt(("feed", id)).stick_to_bottom(true).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            let mut drawn_at = 0.0;
+            let out = egui::ScrollArea::vertical().id_salt(("feed", id)).stick_to_bottom(true).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+                drawn_at = viewport.min.y;
                 ui.set_width(ui.available_width() - 8.0);
                 let origin = ui.cursor().top();
                 if self.row_cache.len() > 4000 { self.row_cache.clear(); }
-                if !ready_feed { ui.horizontal(|ui| { avatar(ui, 28.0, true); ui.label(RichText::new("Loading…").color(DIM)); }); return; }
+                if !has_feed && self.sel_mark.get(&self.cur_pane).is_some_and(|m| m.1.elapsed() < FEED_WAIT) { ui.ctx().request_repaint_after(FEED_WAIT); return; } // (no word that only flashes)
+                if !has_feed { ui.horizontal(|ui| { avatar(ui, 28.0, true); ui.label(RichText::new("Loading…").color(DIM)); }); return; }
                 if feed.feed.is_empty() && chat.as_ref().is_none_or(|c| !c.busy) { ui.label(RichText::new("No messages yet.").italics().color(DIM2)); }
                 let maxw = ui.available_width();
                 // The timeline rail goes under everything: reserve its slot now, fill it once the node positions are known.
@@ -365,6 +373,8 @@ impl Ui {
                 ui.painter().set(rail, egui::Shape::Vec(shapes));
                 ui.add_space(14.0);
             });
+            // The scroll area sticks to the end only after drawing: a chat just opened would show its top for one frame. Draw this frame again.
+            if (out.state.offset().y - drawn_at).abs() > out.inner_rect.height() { ui.ctx().request_discard("the chat's feed jumped to its end"); }
         });
         match files_act {
             Some(FilesAct::Review) => self.show_tab_here(id, crate::home_layout::Tab::Code),
