@@ -30,7 +30,8 @@ impl Ui {
             for r in gone { self.req_owner.remove(&r); self.answers.remove(&r); self.qsel.remove(&r); self.answered.remove(&r); }
         }
         let chat = if ready_feed { feed.chat.clone() } else { feed.chat.clone().map(|c| ChatView { pending: vec![], ..c }) };
-        let busy = chat.as_ref().is_some_and(|c| c.busy);
+        // (no feed yet: what the chat list says, so Ctrl+Enter still queues and Stop is there)
+        let busy = chat.as_ref().map_or_else(|| !has_feed && s.as_ref().is_some_and(|s| s.is_our_chat && s.live && s.level == Level::Busy), |c| c.busy);
         let name = s.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Session".into());
         let working = turn_running(chat.as_ref().map(|c| c.busy), s.as_ref().map(|s| (s.live, s.level)));
         // Waiting on you (a permission card or question) wins over working: the chat is still mid-turn then.
