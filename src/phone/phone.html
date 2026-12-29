@@ -487,7 +487,7 @@ const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify(p
 const wideMq = window.matchMedia("(min-width:900px)");
 const wide = () => wideMq.matches;
 const ico = (k) => { const NS = "http://www.w3.org/2000/svg", v = document.createElementNS(NS, "svg"), u = document.createElementNS(NS, "use"); u.setAttribute("href", "#i-" + k); v.append(u); return v; };
-let searchOn = false; const colOpen = {}; // phone: the search page is up; board columns opened or folded by hand
+let searchOn = false, findFrom = "home"; const colOpen = {}; // phone: the search page is up; board columns opened or folded by hand
 let state = null, stateSig = "", stateAt = 0, feedKey = "", feedId = null, head = null, timer = null, failures = 0;
 let stepStarting = {}, chatView = "chat", conSig = "", hist = null, histAt = 0, usageSel = -1, newArea = "";
 if (!prefs.fold) prefs.fold = {};
@@ -537,7 +537,7 @@ let toastTimer = null;
 function toast(msg, ok) { const t = $("toast"); t.textContent = msg; t.className = "toast" + (ok ? " ok" : ""); t.style.display = "block"; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.style.display = "none"; }, ok ? 2200 : 5000); }
 function setConn(ok) { failures = ok ? 0 : failures + 1; $("conn").classList.toggle("off", failures > 1); $("conn").title = failures > 1 ? "Can't reach the dashboard (is the PC on and the dashboard running?)" : "Connected"; }
 // Routes: "" chats · home · board · usage · new[:path] · <chat id>
-function route() { let h = ""; try { h = decodeURIComponent(location.hash.slice(1)); } catch (e) { h = ""; } if (!h) return { v: "tab", tab: wide() ? "chats" : "home" }; if (h === "projects") return { v: "tab", tab: "chats" }; if (h === "home" || h === "board" || h === "usage") return { v: "tab", tab: h };
+function route() { let h = ""; try { h = decodeURIComponent(location.hash.slice(1)); } catch (e) { h = ""; } if (!h) return { v: "tab", tab: wide() ? "chats" : "home" }; if (h === "find") return { v: "tab", tab: wide() ? "chats" : "home", find: !wide() }; if (h === "projects") return { v: "tab", tab: "chats" }; if (h === "home" || h === "board" || h === "usage") return { v: "tab", tab: h };
   if (h === "new" || h.startsWith("new:")) return { v: "new", project: h.slice(4) }; return { v: "chat", id: h }; }
 const hashOf = (t) => t === "chats" ? (wide() ? "" : "#projects") : "#" + t;
 function setFootPad() { const d = $("dock"); const h = document.body.classList.contains("sub-mode") && d.style.display !== "none" ? d.offsetHeight : 0; document.documentElement.style.setProperty("--foot", h + "px"); $("main").style.paddingBottom = (h + 24) + "px"; }
@@ -569,8 +569,8 @@ function renderNav() {
   const base = document.title.replace(/^\(\d+\)\s*/, ""); document.title = (urgent ? "(" + urgent + ") " : "") + base;
 }
 document.querySelectorAll("#nav button").forEach(b => { b.onclick = () => {
-  const t = b.dataset.tab; setTab(t); if (searchOn) endSearch(); const r = route();
-  if (r.v === "tab" && r.tab === t) { renderTab(true); return; }
+  const t = b.dataset.tab; setTab(t); const r = route();
+  if (r.v === "tab" && r.tab === t && !r.find) { renderTab(true); return; }
   location.hash = hashOf(t); }; });
 function endSearch() { searchOn = false; query = ""; filter = "all"; hits = null; hitsFor = ""; }
 
@@ -591,7 +591,7 @@ function renderTab(force) {
   renderNav();
 }
 function fillTab(host, t, r, force) {
-  const slim = !wide(); if (slim && t === "home" && searchOn) t = "find";
+  const slim = !wide(); if (slim && r.find) t = "find";
   if (!state) { host.dataset.tab = ""; host.dataset.sig = ""; host.replaceChildren(el("div", "empty", failures > 1 ? "Can't reach the dashboard. Is the PC on, the dashboard running, and your device on the same network?" : "Loading…")); return; }
   const sig = t + "|" + stateSig + "|" + filter + "|" + query + "|" + (r.v === "chat" ? r.id : "") + "|" + Math.floor(Date.now() / 30000);
   if (!force && host.dataset.sig === sig && host.querySelector(".tabbody")) return;
@@ -756,9 +756,9 @@ function chatsTab(top, body, r, mode) {
     top.dataset.built = "1"; if (mode === "tree") top.append(el("h2", "mh", "Projects"));
     const line = el("div", "topline"), seg = el("div", "seg");
     for (const [k, l] of [["tree", "Tree"], ["status", "By status"]]) { const b = el("button", null, l); b.dataset.k = k; b.onclick = () => { prefs.view = k; savePrefs(); renderTab(true); }; seg.append(b); }
-    const q = el("input", "srch"); q.type = "search"; q.placeholder = "Search chats…"; q.value = query; q.id = "srch";
+    const q = el("input", "srch"); q.type = "search"; q.placeholder = "Search chats…"; q.value = query; if (mode !== "tree") q.id = "srch";
     q.oninput = () => { setQuery(q.value.trim().toLowerCase()); renderTab(true); runSearch(); };
-    line.append(seg, q); if (mode === "find") { const x = el("button", "cancel", "Cancel"); x.onclick = () => { endSearch(); renderTab(true); }; line.append(x); }
+    line.append(seg, q); if (mode === "find") { const x = el("button", "cancel", "Cancel"); x.onclick = () => { location.hash = hashOf(findFrom); }; line.append(x); }
     if (mode === "tree") line.style.display = "none"; top.append(line, el("div", "chips"), el("div", "minibox"));
   }
   const view = mode === "find" ? "status" : mode === "tree" ? "tree" : prefs.view === "status" ? "status" : "tree";
@@ -1209,7 +1209,7 @@ function chatCard(x) {
   const c = el("div", "kcard"), top = el("div", "ktop"), tx = el("div", "ktx"); c.style.setProperty("--e", TONE[x.edge] || COL_C[1]);
   tx.append(el("div", "kt", x.name));
   const say = [x.say, x.start ? dur(Date.now() - x.start) : ""].filter(Boolean).join(" · "); if (say) { const l = el("div", "ks", say); l.style.color = TONE[x.tone] || "var(--dim)"; tx.append(l); }
-  top.append(tx, wide() ? el("span", "kr", "chat") : mark(x.you ? "need" : "work")); top.onclick = () => { location.hash = "#" + encodeURIComponent(x.id); };
+  top.append(tx, wide() ? el("span", "kr", "chat") : mark(x.edge === "bad" ? "bad" : x.you ? "need" : x.start ? "work" : "wait")); top.onclick = () => { location.hash = "#" + encodeURIComponent(x.id); };
   c.append(top); return c;
 }
 function stepCard(ctx, s, colIx) {
@@ -1241,7 +1241,7 @@ function stepCard(ctx, s, colIx) {
   const words = [ctx.showPlan && ctx.feat[s.id] != null ? planName(b, ctx.feat[s.id]) : "", v.words].filter(Boolean).join("  ·  "); if (words && colIx !== 0) tx.append(el("div", "ks", words));
   top.append(tx);
   if (stepStarting[key]) { const x = el("button", "btn sm", "Starting…"); x.disabled = true; top.append(x); main = null; }
-  else if (main && (["turn", "start"].includes(v.sect) || held)) { top.append(mk(main)); main = null; } else top.append(!wide() && colIx === 1 ? mark(v.sect === "turn" ? "need" : s.state === "running" ? "work" : "wait") : el("span", "kr", ref));
+  else if (main && (["turn", "start"].includes(v.sect) || held)) { top.append(mk(main)); main = null; } else top.append(!wide() && colIx === 1 ? mark(v.sect === "turn" ? (v.edge === "bad" ? "bad" : "need") : s.state === "running" ? "work" : "wait") : el("span", "kr", ref));
   top.onclick = () => { boardPick[b.path] = isOpen ? null : s.id; renderTab(true); };
   c.append(top); if (!isOpen) return c;
   const d = el("div", "kbody"), row = el("div", "row"), sub = (t, col) => { const x = el("div", "sub", t); if (col) x.style.color = col; d.append(x); };
@@ -1401,13 +1401,13 @@ function renderBar(f) {
   const sig = JSON.stringify([h.id, h.level, h.label, h.agents, h.model, h.spend, h.headLine, h.ctx, h.branch, h.stopped, h.topic, h.status, h.wait, h.credit, h.cmds, chatView, running, h.changes ? [h.changes.touched.length, h.changes.outOfScope.length] : 0]);
   bar.className = "on"; if (sig === barSig) return; barSig = sig;
   bar.replaceChildren();
-  // A phone says it in one line under the name; branch, context and the files are in the chat's ⋯ menu.
-  const ts = $("tsub"), info0 = headInfo(h.spend, h.model), w0 = failed ? "Stopped early" : h.wait && h.wait.line ? cap(h.wait.line.split(" · ")[0]) : "";
-  ts.replaceChildren(); if (w0) { const x = el("span", null, w0); x.style.color = failed ? "var(--bad)" : SCOL[st]; ts.append(x); }
-  const rest0 = [h.project, info0, h.credit ? "API credit" : ""].filter(Boolean).join(" · "); if (rest0) ts.append(document.createTextNode((w0 ? " · " : "") + rest0));
   const top = el("div", "st"), chips = el("div", "chipsx");
   let txt = failed ? "Stopped early" : h.wait && h.wait.line ? cap(h.wait.line.split(" · ")[0]) : h.level === "you" ? "Needs your answer" : (h.label || LABEL[h.level] || "");
   if (h.level === "busy" && h.agents) txt += " · " + h.agents + " agent" + (h.agents > 1 ? "s" : "");
+  // A phone says it in one line under the name; branch, context and the files are in the chat's ⋯ menu.
+  const ts = $("tsub"), w0 = failed || st === "need" || st === "work" || st === "wait" ? txt : ""; ts.replaceChildren();
+  if (w0) { const x = el("span", null, w0); x.style.color = failed ? "var(--bad)" : SCOL[st]; ts.append(x); }
+  const rest0 = [h.project, headInfo(h.spend, h.model), h.credit ? "API credit" : ""].filter(Boolean).join(" · "); if (rest0) ts.append(document.createTextNode((w0 ? " · " : "") + rest0));
   const pill = el("span", "spill", txt); pill.style.setProperty("--c", failed ? "var(--bad)" : SCOL[st]); pill.title = h.wait && h.wait.line ? h.wait.line : txt; chips.append(pill);
   const info = headInfo(h.spend, h.model); if (info) chips.append(el("span", "info2", info)); // the PC's "$1.24 · Opus 5.6" beside the title
   if (h.branch) chips.append(el("span", "chip br", "branch: " + h.branch));
@@ -1648,7 +1648,7 @@ function showStarting(id) {
   const st = el("div", "st"), pill = el("span", "spill", "Starting…"); pill.style.setProperty("--c", "var(--busy)"); st.append(pill); st.style.paddingBottom = "8px"; $("bar").append(st);
   const m = $("main"); m.replaceChildren(); const wrap = el("div", "wrapw"); m.append(wrap);
   if (sentEcho && sentEcho.id === id) { const row = el("div", "msg user sending"); row.append(el("div", "bub", sentEcho.text)); wrap.append(row); }
-  head = { id, canSend: true, busy: true }; showDock(true, "chat");
+  $("tsub").textContent = "Starting…"; head = { id, canSend: true, busy: true }; showDock(true, "chat");
 }
 
 // ---------- approvals & questions ----------
@@ -1935,7 +1935,7 @@ function onRoute() {
   closeSheet();
   routeGen++; window.scrollTo(0, 0); feedKey = ""; pendKey = null; barSig = ""; $("bar").className = "";
   $("main").dataset.sig = ""; $("main").dataset.tab = "";
-  const r = route(); document.body.dataset.v = r.v; document.body.dataset.tab = r.tab || ""; $("tsub").textContent = "";
+  const r = route(); document.body.dataset.v = r.v; document.body.dataset.tab = r.tab || ""; if (r.find) searchOn = true; else if (r.v === "tab" && searchOn) endSearch(); $("tsub").textContent = "";
   if (r.v === "new") { if (state) renderNew(r); else $("main").replaceChildren(); renderSide(true); }
   else if (r.v === "tab") { $("main").replaceChildren(); showDock(false); document.body.classList.remove("sub-mode"); if (state) renderTab(true); }
   else { document.body.classList.add("sub-mode"); $("main").replaceChildren(); renderSide(true); }
@@ -1944,11 +1944,12 @@ function onRoute() {
 window.addEventListener("hashchange", onRoute);
 wideMq.addEventListener("change", () => { $("side").dataset.sig = ""; $("side").dataset.tab = ""; $("main").dataset.sig = ""; $("main").dataset.tab = ""; onRoute(); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
-$("back").onclick = () => { location.hash = hashOf(tab); };
+$("back").onclick = () => { location.hash = searchOn && !wide() ? "#find" : hashOf(tab); };
 $("mbtn").onclick = () => { if (state) menuSheet(); };
 $("startb").onclick = () => { newArea = ""; location.hash = "#new"; };
 $("ringb").onclick = () => { setTab("usage"); location.hash = "#usage"; };
-$("findb").onclick = () => { if (!state) return; searchOn = true; setTab("home"); if (route().tab !== "home") location.hash = "#home"; else renderTab(true); const q = $("srch"); if (q) q.focus(); };
+// Its own address, so the phone's Back closes it. Drawn right here, not on hashchange: an iPhone opens the keyboard only for a focus inside the tap.
+$("findb").onclick = () => { if (!state) return; if (!route().find) { findFrom = tab; history.pushState(null, "", "#find"); onRoute(); } const q = $("srch"); if (q) q.focus(); };
 $("optb").onclick = () => { if (!state) return; const r = route(); if (r.v === "chat") chatSheet(); else if (r.tab === "board" && curBoard()) boardMenuSheet(); else if (r.tab === "usage") usageSheet(); else listSheet(); };
 $("title").onclick = () => { if (route().v === "tab") location.hash = wide() ? "" : "#home"; };
 $("newbtn").onclick = () => { newArea = ""; location.hash = "#new"; };
