@@ -29,8 +29,7 @@ impl Ui {
             let gone: Vec<String> = self.req_owner.iter().filter(|(r, o)| o.as_str() == id && !pending.contains(r.as_str())).map(|(r, _)| r.clone()).collect();
             for r in gone { self.req_owner.remove(&r); self.answers.remove(&r); self.qsel.remove(&r); self.answered.remove(&r); }
         }
-        // (disabled = the chat that was here before the one being opened, `held_chat`: as it was, cards too; nothing in it can be clicked)
-        let chat = if ready_feed || !ui.is_enabled() { feed.chat.clone() } else { feed.chat.clone().map(|c| ChatView { pending: vec![], ..c }) };
+        let chat = if ready_feed { feed.chat.clone() } else { feed.chat.clone().map(|c| ChatView { pending: vec![], ..c }) };
         let busy = chat.as_ref().is_some_and(|c| c.busy);
         let name = s.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Session".into());
         let working = turn_running(chat.as_ref().map(|c| c.busy), s.as_ref().map(|s| (s.live, s.level)));
@@ -249,7 +248,22 @@ impl Ui {
             });
         }
 
-        // Feed
+        // Feed. The chat was just opened and has none yet: the text that was here stays for these few frames, as a picture (nothing in it can be clicked).
+        let frame = ui.ctx().cumulative_frame_nr();
+        let held = if has_feed { None } else { self.held_chat(frame) };
+        let old_id = held.as_ref().map(|h| h.0.clone());
+        let id = old_id.as_deref().unwrap_or(id);
+        let (feed, has_feed, chat, s, working) = match held {
+            Some((_, f)) => {
+                ui.visuals_mut().disabled_alpha = 1.0; ui.disable();
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+                let (c, s) = (f.chat.clone(), snap.sessions.iter().find(|s| s.session_id == id).cloned());
+                let working = turn_running(c.as_ref().map(|c| c.busy), s.as_ref().map(|s| (s.live, s.level)));
+                (f, true, c, s, working)
+            }
+            None => (feed, has_feed, chat, s, working),
+        };
+        if has_feed { self.feed_drawn.insert(self.cur_pane, (id.to_string(), frame)); }
         let live_file = cx.st.code_live.get(id).filter(|l| working && crate::ui::code_view::writes_file(l)).cloned();
         if live_file.is_none() && !cx.st.code_live.contains_key(id) { cx.st.code.forget_typed(id); }
         let cwd = s.as_ref().map(|s| s.cwd.clone()).unwrap_or_default();
