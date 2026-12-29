@@ -1890,11 +1890,13 @@ async function runTick() {
       if (!state || (wide() && Date.now() - stateAt > 2800)) { try { await loadState(); if (stale()) return 0; renderSide(); } catch (e) { if (stale()) return 0; if (!state) throw e; } }
       let f;
       try { f = await api("/api/feed?id=" + encodeURIComponent(id) + (feedKey || picsKey ? "&since=" + encodeURIComponent(feedKey + "_" + picsKey) : "")); }
-      catch (e) { if (stale()) return 0; if (String(e.message) === "404" && Date.now() < graceUntil) { setConn(true); if (!head || !feedKey) showStarting(id); return 800; } throw e; }
+      catch (e) { if (stale()) return 0; if (String(e.message) === "404" && Date.now() < graceUntil) { setConn(true); enterChat(); if (!head || !feedKey) showStarting(id); return 800; } throw e; }
       if (stale()) return 0;
       setConn(true);
+      if (pendLate) { const p = pendLate; pendLate = null; if (f.same) { const end = nearBottom(); renderPend(p, id); if (end) window.scrollTo(0, document.body.scrollHeight); } }
       if (f.pics) { const got = await loadPics(f.pics); if (stale()) return 0; feedPics = got; picsKey = f.picsKey; }
       if (f.head && f.head.id && f.head.id !== id) { history.replaceState(null, "", "#" + encodeURIComponent(f.head.id)); feedId = f.head.id; dockFor = f.head.id; drafts[f.head.id] = drafts[id] || ""; }
+      enterChat(); if (!f.same) keepFeed(f.head.id, f);
       if (chatView !== "chat") {
         const v = chatView;
         head = f.head; renderBar(f); if (!f.same) { renderPend(f.pend || [], f.head.id); feedKey = f.key; } showDock(true, "chat");
@@ -1931,14 +1933,35 @@ async function runTick() {
   }
   return document.hidden ? 15000 : (r.v === "chat" ? 1500 : r.v === "new" ? 10000 : 2500);
 }
+// The chats opened last (id -> its feed as it came, with its pictures): one opened again shows at once, while the PC is asked for what is new.
+const FEEDS_KEPT = 10, CHAT_WAIT = 400, feedsSeen = new Map();
+function keepFeed(id, f) { feedsSeen.delete(id); feedsSeen.set(id, { f, pics: feedPics, picsKey }); if (feedsSeen.size > FEEDS_KEPT) feedsSeen.delete(feedsSeen.keys().next().value); }
+let pendLate = null; // the cards of a chat shown that way: only once the PC says that nothing changed, they may be answered by now
+// A chat not seen yet: what was on the page stays until its feed is there (`enterChat`), or this long.
+let entering = 0;
+function enterChat() {
+  if (!entering) return; clearTimeout(entering); entering = 0;
+  const r = route(); document.body.dataset.v = r.v; document.body.dataset.tab = ""; $("tsub").textContent = ""; $("bar").className = ""; barSig = "";
+  document.body.classList.add("sub-mode"); $("main").replaceChildren(); $("main").dataset.sig = ""; $("main").dataset.tab = ""; window.scrollTo(0, 0);
+}
+function showChat(id) {
+  if (id === feedId && chatView !== "chat") { feedKey = ""; pendKey = null; barSig = ""; conSig = ""; $("main").replaceChildren(); return; } // turned the phone: its Code or Console tab stays
+  feedId = id; feedKey = ""; pendKey = null; head = null; chatView = "chat"; conSig = ""; $("jump").style.display = "none";
+  clearTimeout(entering); entering = setTimeout(() => { const s = state && state.sessions.find(x => x.id === id); enterChat(); if (s) $("title").textContent = s.name; $("pend").replaceChildren(); $("main").append(el("div", "empty", "Loading…")); }, CHAT_WAIT);
+  const k = feedsSeen.get(id); if (!k) return;
+  enterChat(); feedPics = k.pics; picsKey = k.picsKey; pendLate = k.f.pend || [];
+  renderFeed(Object.assign({}, k.f, { pend: [] })); feedKey = k.f.key;
+}
 function onRoute() {
+  const to = route();
+  if (to.v === "chat") { closeSheet(); routeGen++; pendLate = null; if (searchOn) endSearch(); showChat(to.id); renderSide(true); tick(); return; }
+  clearTimeout(entering); entering = 0; pendLate = null; feedId = null;
   closeSheet();
   routeGen++; window.scrollTo(0, 0); feedKey = ""; pendKey = null; barSig = ""; $("bar").className = "";
   $("main").dataset.sig = ""; $("main").dataset.tab = "";
   const r = route(); document.body.dataset.v = r.v; document.body.dataset.tab = r.tab || ""; if (r.find) searchOn = true; else if (r.v === "tab" && searchOn) endSearch(); $("tsub").textContent = "";
   if (r.v === "new") { if (state) renderNew(r); else $("main").replaceChildren(); renderSide(true); }
-  else if (r.v === "tab") { $("main").replaceChildren(); showDock(false); document.body.classList.remove("sub-mode"); if (state) renderTab(true); }
-  else { document.body.classList.add("sub-mode"); $("main").replaceChildren(); renderSide(true); }
+  else { $("main").replaceChildren(); showDock(false); document.body.classList.remove("sub-mode"); if (state) renderTab(true); }
   tick();
 }
 window.addEventListener("hashchange", onRoute);
