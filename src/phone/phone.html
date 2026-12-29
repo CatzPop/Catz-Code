@@ -1916,7 +1916,7 @@ async function runTick() {
         if (v === "commands") renderCommands(c, f.head); else renderConsole(c, f.head);
         return document.hidden ? 15000 : 2000;
       }
-      if (!f.same) { renderFeed(f); feedKey = f.key; } else { head = f.head; followBoard(f.head); renderBar(f); renderSubs(f.head); showDock(true, "chat"); }
+      if (!f.same) { renderFeed(f); feedKey = f.key; } else { head = f.head; $("title").textContent = document.title = f.head.name; followBoard(f.head); renderBar(f); renderSubs(f.head); showDock(true, "chat"); }
     } else {
       feedId = null; feedKey = ""; head = null;
       const changed = await loadState();
@@ -1948,13 +1948,15 @@ function showChat(id) {
   if (id === feedId && chatView !== "chat") { feedKey = ""; pendKey = null; barSig = ""; conSig = ""; $("main").replaceChildren(); return; } // turned the phone: its Code or Console tab stays
   feedId = id; feedKey = ""; pendKey = null; head = null; chatView = "chat"; conSig = ""; $("jump").style.display = "none";
   clearTimeout(entering); entering = setTimeout(() => { const s = state && state.sessions.find(x => x.id === id); enterChat(); if (s) $("title").textContent = s.name; $("pend").replaceChildren(); $("main").append(el("div", "empty", "Loading…")); }, CHAT_WAIT);
+  // The message box is the new chat's at once, with its own draft: what is sent now goes there, while the old text may still be on the page.
+  if ($("dock").style.display === "block") { $("pend").replaceChildren(); showDock(true, "chat"); }
   const k = feedsSeen.get(id); if (!k) return;
   enterChat(); feedPics = k.pics; picsKey = k.picsKey; pendLate = k.f.pend || [];
   renderFeed(Object.assign({}, k.f, { pend: [] })); feedKey = k.f.key;
 }
 function onRoute() {
   const to = route();
-  if (to.v === "chat") { closeSheet(); routeGen++; pendLate = null; if (searchOn) endSearch(); showChat(to.id); renderSide(true); tick(); return; }
+  if (to.v === "chat") { closeSheet(); routeGen++; pendLate = null; showChat(to.id); renderSide(true); tick(); return; }
   clearTimeout(entering); entering = 0; pendLate = null; feedId = null;
   closeSheet();
   routeGen++; window.scrollTo(0, 0); feedKey = ""; pendKey = null; barSig = ""; $("bar").className = "";
