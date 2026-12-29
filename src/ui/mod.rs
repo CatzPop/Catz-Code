@@ -1537,6 +1537,16 @@ mod tests {
         // The message box is the new chat's from the first frame, also while the text of the old one is still there.
         app.feeds_seen.retain(|f| f.0 != "one"); app.select(Sel::Session("one".into()));
         if !says(&frame(&mut app), "one", 79) { assert!(ctx.text_edit_focused(), "nothing takes what is typed"); }
+        // The pane's own tabs, and two chats in one tab group: a click shows the text in the very next frame.
+        let i = app.panes.find(&Sel::Session("one".into())).unwrap();
+        app.chat_tab.insert(i, crate::home_layout::Tab::Code); for _ in 0..3 { frame(&mut app); } app.chat_tab.remove(&i);
+        let from = Instant::now(); while !says(&frame(&mut app), "one", 79) { assert!(from.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(5)); }
+        app.chat_tab.insert(i, crate::home_layout::Tab::Code); for _ in 0..3 { frame(&mut app); } app.chat_tab.remove(&i); assert!(says(&frame(&mut app), "one", 79));
+        app.open_beside("two"); let j = app.panes.find(&Sel::Session("two".into())).unwrap();
+        app.edit_panes(|p| p.place(panes::Pane::Slot(j), panes::Target::Pane(panes::Pane::Slot(i)), panes::Zone::Center));
+        let from = Instant::now(); while !says(&frame(&mut app), "two", 79) { assert!(from.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(5)); }
+        for (k, id) in [(i, "one"), (j, "two"), (i, "one")] { app.panes.activate(panes::Pane::Slot(k)); let t = frame(&mut app); assert!(says(&t, id, 79) && !says(&t, if k == i { "two" } else { "one" }, 79), "{id}: {t:?}"); }
+        app.set_pane(j, Sel::None); frame(&mut app);
         // A chat under the Home page isn't what was on screen: it doesn't come up in between.
         let from = Instant::now(); while !says(&frame(&mut app), "one", 79) { assert!(from.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(5)); }
         app.home_page = true; for _ in 0..3 { frame(&mut app); }

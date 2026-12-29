@@ -265,6 +265,15 @@ fn set_first_in(dir: &Path, picks: &[(String, bool)], passive: bool) -> std::io:
     }
 }
 
+impl Queue {
+    /// This look at the mode alone, with the lists of the last whole look `was`: the Builds view opened again shows them until the next look, a moment
+    /// later, instead of an empty pane.
+    fn with_list(self, was: &Queue) -> Queue {
+        if !self.there || !was.there || !was.full { return self; }
+        Queue { there: self.there, off: self.off, mode: self.mode, away_builds: self.away_builds, away_min: self.away_min, long_min: self.long_min, ..was.clone() }
+    }
+}
+
 /// What a thread that reads the queue keeps between two looks.
 #[derive(Default)]
 struct Look { settings: String, first: Vec<String>, /** each build's processor time over the last seconds */ cpu: HashMap<u32, Vec<(f64, f64)>>, past: Vec<Past>, past_at: Option<(u64, std::time::SystemTime)>, idle: Option<(u64, u64)> }
@@ -384,7 +393,7 @@ pub fn queue(ctx: &eframe::egui::Context, view: bool, demo: bool) -> Arc<Queue> 
             loop {
                 let now = crate::util::now_ms();
                 let view = (now as u64).saturating_sub(VIEWED.load(Relaxed)) <= VIEW_MS;
-                let q = if view { look.all(&dir(), now, &alive) } else { look.head(&dir()) };
+                let q = if view { look.all(&dir(), now, &alive) } else { let was = QUEUE.lock().unwrap().clone(); look.head(&dir()).with_list(&was) };
                 let old = std::mem::replace(&mut *QUEUE.lock().unwrap(), Arc::new(q.clone()));
                 // (the view's times go on by themselves)
                 if view || *old != q { ctx.request_repaint(); }
@@ -685,6 +694,11 @@ mod tests {
         std::fs::write(d.join("off"), "").unwrap();
         assert!(look.head(&d).off);
         assert_eq!(look.all(&d.join("none"), NOW, &live), Queue { full: true, ..Default::default() }, "no queue on this PC");
+        // The view was closed for a while: its lists are still there when it opens again, with the mode as it is now.
+        let was = look.all(&d, NOW, &live); assert!(!was.run.is_empty());
+        let now = Queue { mode: "paused".into(), ..look.head(&d) }; assert!(!now.full);
+        assert_eq!(now.with_list(&was), Queue { mode: "paused".into(), ..was.clone() });
+        assert_eq!(Queue::default().with_list(&was), Queue::default(), "the queue is gone");
         let _ = std::fs::remove_dir_all(&d);
     }
 
