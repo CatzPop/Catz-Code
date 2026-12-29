@@ -268,7 +268,9 @@ pub struct BoardAuto {
     pub low_mem: Option<crate::board::LowMem>,
     /// Steps that start by themselves when the pause ends, or when there is memory again: project path -> step ids.
     pub held: HashMap<String, Vec<u32>>,
-    /// Of those, the ones queued for a limit's reset that is still to come, and when (ms): also with no `pause` showing (a restart, stale meters).
+    /// Boards that run by themselves: the ready steps that don't start until the user says "Resume" (`AutoMem::stuck`): project path -> step ids.
+    pub stuck: HashMap<String, Vec<u32>>,
+    /// Of those in `held`, the ones queued for a limit's reset that is still to come, and when (ms): also with no `pause` showing (a restart, stale meters).
     pub held_at: HashMap<String, HashMap<u32, f64>>,
     /// Limit-stopped steps that continue by themselves, and about when (ms): project path -> step id.
     pub resume_at: HashMap<String, HashMap<u32, f64>>,

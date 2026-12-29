@@ -277,11 +277,11 @@ impl Ui {
                     if ui.button("Close board").on_hover_text("Take this board off the Dev board. BOARD.md stays in the project; reopen it from the list of projects.").clicked() { tool = Some("close"); ui.close(); }
                 });
                 if writable && auto_on {
-                    // Stuck while running by itself (a restart, a check paused): ready steps nobody started, checks that wait for you.
-                    let stuck: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| state(*id) == T::Ready && !held.contains(id)).collect();
+                    // Stuck while running by itself: ready steps that won't start without you, checks that wait for you. (The state again: the list may be a moment old.)
+                    let stuck: Vec<u32> = auto.stuck.get(&p.path).into_iter().flatten().copied().filter(|id| state(*id) == T::Ready).collect();
                     let paused = paused_checks(snap, p);
                     if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: a step starts by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full or Windows is low on memory.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
-                    if auto.pause.is_none() && auto.low_mem.is_none() && (!stuck.is_empty() || !paused.is_empty()) && button(ui, "Resume", Btn::Primary, true).on_hover_text("Starts every ready step that hasn't started now (the board starts them by itself within a minute, but not one whose start didn't take, whose old chat stopped, or that sits in a stage with a failed or to-check step) and runs paused checks again.").clicked() {
+                    if auto.pause.is_none() && auto.low_mem.is_none() && (!stuck.is_empty() || !paused.is_empty()) && button(ui, "Resume", Btn::Primary, true).on_hover_text("Starts the ready steps that don't start by themselves (their start didn't take, their old chat stopped, or their stage has a failed or to-check step) and runs paused checks again.").clicked() {
                         if !stuck.is_empty() { self.b.board_start_many(&p.path, stuck, mode.clone(), model.clone()); }
                         for id in paused { self.b.board_check_rerun(&p.path, id); }
                     }

@@ -65,6 +65,8 @@ pub(super) const RESUME_GRACE_MS: f64 = 90e3;
 /// Auto-advance waits until the new current stage has looked the same this long: a chat that marks its step [x] and adds the
 /// "rest" stage in two edits would otherwise start the stage after it in between.
 pub const ADVANCE_SETTLE_MS: f64 = 30e3;
+/// How long a ready step that doesn't start by itself stands before the board offers "Resume" (a start needs a moment to show up as a chat).
+pub const STUCK_MS: f64 = 60e3;
 /// How long after a limit stop is first seen its reset time may still be picked up from the meters.
 pub(super) const RESUME_LATE_MS: f64 = 120e3;
 
@@ -165,6 +167,8 @@ pub struct AutoMem {
     advance: Option<(Vec<u32>, f64)>,
     /// Steps auto-advance asked to start that still read as ready (memory only): tried once; one whose start didn't take waits for Resume.
     tried: std::collections::HashSet<u32>,
+    /// Ready steps that don't start by themselves, and since when (ms, memory only): see `stuck`.
+    stood: std::collections::HashMap<u32, f64>,
     /// Steps whose chat was seen working and hasn't been gated since (kept over a restart: a chat that finished while the dashboard was
     /// closed is still checked; one whose check already fired isn't in it, so it isn't checked again).
     worked: std::collections::HashSet<u32>,
@@ -392,14 +396,10 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     let state = |id: u32| tasks.get(&id).map(|t| t.state);
     let now_state: std::collections::HashMap<u32, TaskState> = b.steps.iter().filter_map(|x| state(x.id).map(|t| (x.id, t))).collect();
     let mut settled = true;
-    // The steps whose check is still being decided: each may yet be reopened, so what depends on it doesn't start (`waits_on_check`). A step
-    // held that way isn't in the startable set, so the set changes and the settle time starts over once the check is through.
-    let deciding: Vec<u32> = mem.gates.iter().filter(|(_, g)| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting)).map(|(id, _)| *id).chain(mem.merges.keys().copied().filter(|id| mem.merge_stands(*id))).collect();
-    // So does one the gate isn't through with because BOARD.md couldn't be written: its [x] still has to come off, or its worktree to be merged.
-    let unsettled: Vec<u32> = deciding.iter().chain(mem.undone.keys()).chain(mem.reopen.keys()).copied().collect();
+    // A step that waits on a check isn't in the startable set, so the set changes and the settle time starts over once the check is through.
+    let (deciding, unsettled) = (mem.deciding(), mem.unsettled());
     let by_check = |id: u32| unsettled.iter().any(|g| waits_on_check(b, id, *g));
-    // A failed or to-check task in stage `i` is the user's to sort out before the rest of the stage starts; one whose check is still being decided isn't.
-    let sorted_out = |i: usize| !b.stages[i].steps.iter().any(|o| match state(*o) { Some(T::Failed) => true, Some(T::Check) => !deciding.contains(o), _ => false });
+    let sorted_out = |i: usize| sorted_out(b, tasks, &deciding, i);
     // A tried step that started (or got locked again) is forgotten: if it is ever ready with no chat again, it may be started again.
     // Switching the toggle off and on again tries them all once more.
     mem.tried.retain(|id| auto && now_state.get(id) == Some(&T::Ready));
@@ -450,6 +450,29 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
         if !r.sent && !low && pause.is_none() && r.at.is_some_and(|at| now >= at + RESUME_GRACE_MS) { r.sent = true; acts.push(AutoAct::Continue(id)); }
     }
     acts
+}
+
+impl AutoMem {
+    /// The steps whose check is still being decided: each may yet be reopened, so what depends on it doesn't start (`waits_on_check`).
+    fn deciding(&self) -> Vec<u32> { self.gates.iter().filter(|(_, g)| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting)).map(|(id, _)| *id).chain(self.merges.keys().copied().filter(|id| self.merge_stands(*id))).collect() }
+    /// So does one the gate isn't through with because BOARD.md couldn't be written: its [x] still has to come off, or its worktree to be merged.
+    fn unsettled(&self) -> Vec<u32> { self.deciding().into_iter().chain(self.undone.keys().copied()).chain(self.reopen.keys().copied()).collect() }
+    /// The ready steps that wait for the user's "Resume", in board order: for `STUCK_MS` nothing has been about to start them. One that settles, is queued or
+    /// waits on a check starts by itself. What is left: a start that didn't take, an old chat that stopped, a stage with a failed or to-check step.
+    /// Asked after each `auto_step` of a board that runs by itself.
+    pub fn stuck(&mut self, b: &Board, tasks: &std::collections::HashMap<u32, Task>, now: f64) -> Vec<u32> {
+        let (deciding, unsettled) = (self.deciding(), self.unsettled());
+        let stands: Vec<u32> = b.steps.iter().map(|x| x.id).filter(|id| tasks.get(id).is_some_and(|t| t.state == TaskState::Ready
+            && (t.session.is_some() || self.tried.contains(id) || !b.stage_of(*id).is_some_and(|i| sorted_out(b, tasks, &deciding, i))))
+            && !self.held.iter().any(|h| h.id == *id) && !unsettled.iter().any(|g| waits_on_check(b, *id, *g))).collect();
+        self.stood.retain(|id, _| stands.contains(id));
+        stands.into_iter().filter(|id| now - *self.stood.entry(*id).or_insert(now) >= STUCK_MS).collect()
+    }
+}
+
+/// A failed or to-check task in stage `i` is the user's to sort out before the rest of the stage starts; one whose check is still being decided isn't.
+fn sorted_out(b: &Board, tasks: &std::collections::HashMap<u32, Task>, deciding: &[u32], i: usize) -> bool {
+    !b.stages[i].steps.iter().any(|o| match tasks.get(o).map(|t| t.state) { Some(TaskState::Failed) => true, Some(TaskState::Check) => !deciding.contains(o), _ => false })
 }
 
 /// Step `id` may not start while the check of step `g` is still being decided: `g` is the step itself, one it needs, one it shares files
@@ -1906,6 +1929,42 @@ mod shared_tests {
         m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed;
         assert!(auto_step(&mut m, &after, &tasks(&after), true, None, false, 90e3).is_empty(), "the settle time starts once the check is through");
         assert_eq!(auto_step(&mut m, &after, &tasks(&after), true, None, false, 90e3 + ADVANCE_SETTLE_MS), vec![AutoAct::Start(vec![Held { id: 5, auto: true, mode: None, model: None, at: None }])]);
+    }
+
+    /// "Resume" is for steps that won't start by themselves: not while the board settles, a start is on its way or a check is being decided.
+    #[test]
+    fn only_steps_that_stay_put_are_stuck() {
+        let b = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [x] 1. one\nFiles: a.rs\n\n## [ ] 2. two\nFiles: b.rs\n\n## [ ] 3. three\nNeeds: 1\nFiles: c.rs\n");
+        let t = b.tasks(|_| None);
+        let mut m = AutoMem::default();
+        let mut look = |m: &mut AutoMem, t: &std::collections::HashMap<u32, Task>, now: f64| { auto_step(m, &b, t, true, None, false, now); m.stuck(&b, t, now) };
+        m.gate_queue(1, &ctx("cargo test"), 0.0);
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Running;
+        let none: Vec<u32> = vec![];
+        assert_eq!(look(&mut m, &t, 0.0), none);
+        assert_eq!(look(&mut m, &t, 1e3), none, "2 settles, 3 waits on the check of 1");
+        let went = 1e3 + ADVANCE_SETTLE_MS;
+        assert_eq!(look(&mut m, &t, went), none, "2 was just started");
+        // Its start didn't take: the user's. 3 still waits on the check, however long that runs.
+        assert_eq!(look(&mut m, &t, went + STUCK_MS), [2]);
+        assert_eq!(look(&mut m, &t, went + 600e3), [2]);
+        // The check is through: 3 settles and starts by itself.
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed;
+        assert_eq!(look(&mut m, &t, went + 601e3), [2]);
+        // The chat of 2 came after all, and stopped with the step still [ ]: a new wait, then the user's again.
+        let mut run = t.clone();
+        run.get_mut(&2).unwrap().state = TaskState::Running;
+        assert_eq!(look(&mut m, &run, went + 602e3), none);
+        let mut old = t.clone();
+        old.get_mut(&2).unwrap().session = Some("s".into());
+        assert_eq!(look(&mut m, &old, went + 603e3), none);
+        assert!(look(&mut m, &old, went + 603e3 + STUCK_MS).contains(&2));
+        // A stage with a step for the user to sort out: what is ready in it stands still too.
+        let mut m = AutoMem::default();
+        let mut failed = t.clone();
+        failed.get_mut(&2).unwrap().state = TaskState::Failed;
+        look(&mut m, &failed, 0.0);
+        assert_eq!(look(&mut m, &failed, STUCK_MS), [3]);
     }
 
     #[test]

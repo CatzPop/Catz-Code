@@ -803,6 +803,7 @@ impl Backend {
             let look_before = m.saved_look();
             let acts = crate::board::auto_step(m, b, t, on.contains_key(path), pause, over, now);
             queue_changed |= m.saved_queue() != queue_before;
+            if on.contains_key(path) && b.errors.is_empty() { let s = m.stuck(b, t, now); if !s.is_empty() { view.stuck.insert(path.clone(), s); } }
             for act in acts {
                 match act {
                     crate::board::AutoAct::Start(held) => {

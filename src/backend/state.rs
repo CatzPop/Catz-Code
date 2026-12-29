@@ -1374,7 +1374,7 @@ impl Backend {
             a.low_mem.map(|l| l.free >> 30).hash(&mut h); // (whole GB: the number moves all the time)
             let mut held: Vec<_> = a.held.iter().collect(); held.sort(); held.hash(&mut h);
             let mut broken: Vec<_> = a.broken.iter().collect(); broken.sort(); broken.hash(&mut h);
-            let mut tw: Vec<_> = a.trust_waits.iter().collect(); tw.sort(); tw.hash(&mut h);
+            let mut tw: Vec<_> = a.trust_waits.iter().collect(); tw.sort(); tw.hash(&mut h); let mut st: Vec<_> = a.stuck.iter().collect(); st.sort(); st.hash(&mut h);
             let mut at: Vec<(&String, u32, i64)> = a.held_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); at.sort(); at.hash(&mut h);
             let mut res: Vec<(&String, u32, i64)> = a.resume_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); res.sort(); res.hash(&mut h);
             let mut wr: Vec<(&String, &String, usize)> = a.wraps.iter().flat_map(|(k, m)| m.iter().map(move |(s, t)| (k, s, t.len()))).collect(); wr.sort(); wr.hash(&mut h);
