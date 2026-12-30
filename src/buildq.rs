@@ -154,8 +154,8 @@ pub struct Past { pub end: f64, pub root: String, pub from: String, pub chat: St
 pub struct Queue {
     /// This PC has a build queue; its `off` file switches it off.
     pub there: bool, pub off: bool,
-    /// auto, here, away or paused; `away_builds`, `away_min`, `long_min` (a build this old lets one more in): what its settings say.
-    pub mode: String, pub away_builds: usize, pub away_min: usize, pub long_min: usize,
+    /// auto, here, away, ham or paused; `ham_builds`, `away_builds`, `away_min`, `long_min` (a build this old lets one more in): what its settings say.
+    pub mode: String, pub ham_builds: usize, pub away_builds: usize, pub away_min: usize, pub long_min: usize,
     pub run: Vec<Job>, pub wait: Vec<Job>, /** newest first, since midnight */ pub past: Vec<Past>,
     /// The waiting builds' keys in the order they would have without any priority.
     pub plain: Vec<String>,
@@ -165,7 +165,7 @@ pub struct Queue {
     /// The view's part has been read.
     pub full: bool,
 }
-pub const MODES: [&str; 4] = ["auto", "here", "away", "paused"];
+pub const MODES: [&str; 5] = ["auto", "here", "away", "ham", "paused"];
 
 /// The queue's settings text with another mode: its other lines stay as they are.
 fn with_mode(text: &str, mode: &str) -> String {
@@ -270,7 +270,7 @@ impl Queue {
     /// later, instead of an empty pane.
     fn with_list(self, was: &Queue) -> Queue {
         if !self.there || !was.there || !was.full { return self; }
-        Queue { there: self.there, off: self.off, mode: self.mode, away_builds: self.away_builds, away_min: self.away_min, long_min: self.long_min, ..was.clone() }
+        Queue { there: self.there, off: self.off, mode: self.mode, ham_builds: self.ham_builds, away_builds: self.away_builds, away_min: self.away_min, long_min: self.long_min, ..was.clone() }
     }
 }
 
@@ -283,7 +283,7 @@ impl Look {
         // can't be read just now (it is being replaced): what it said last, so a pause never seems gone
         match std::fs::read_to_string(dir.join("settings.txt")) { Ok(t) => self.settings = t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.settings.clear(), Err(_) => {} }
         let mode = self.set("mode").filter(|m| MODES.contains(m)).unwrap_or("auto").to_string();
-        Queue { there: true, off: dir.join("off").exists(), mode, away_builds: self.num("away_builds", 3), away_min: self.num("away_after_min", 10), long_min: self.num("long_after_s", 180).div_ceil(60), ..Default::default() }
+        Queue { there: true, off: dir.join("off").exists(), mode, ham_builds: self.num("ham_builds", 6), away_builds: self.num("away_builds", 3), away_min: self.num("away_after_min", 10), long_min: self.num("long_after_s", 180).div_ceil(60), ..Default::default() }
     }
     fn set(&self, k: &str) -> Option<&str> { self.settings.lines().rev().find_map(|l| l.split_once('=').filter(|x| x.0.trim() == k).map(|x| x.1.trim())) } // (the queue, too, goes by the last such line)
     fn num(&self, k: &str, or: usize) -> usize { self.set(k).and_then(|v| v.parse().ok()).unwrap_or(or) }
@@ -317,7 +317,7 @@ impl Look {
         q.wait = wait;
         match read_first(dir) { Ok(v) => self.first = v, Err(_) => {} } // (being replaced: what it said last)
         q.first = self.first.clone();
-        let free = if q.mode == "away" { self.num("away_free_threads", 0) } else { self.num("here_free_threads", 4) };
+        let free = if q.mode == "ham" { 0 } else if q.mode == "away" { self.num("away_free_threads", 0) } else { self.num("here_free_threads", 4) };
         let may = q.run.iter().map(|j| j.limit).max().unwrap_or(q.threads.saturating_sub(free)).clamp(1, q.threads);
         q.kept = q.threads - may;
         // together they never have more than that: the busiest ones give up theirs, so every build keeps some
@@ -413,7 +413,7 @@ fn demo_queue() -> Queue {
     let (beyond, clipper) = (r"C:\demo\beyond".to_string(), r"C:\demo\clipper".to_string());
     let j = |pid, name: &str, root: &String, args: &str, at: f64, run: f64, last: f64, now: &[&str]| Job { pid, chat: id(name), from: if name.is_empty() { "check" } else { "chat" }.into(), root: root.clone(), args: args.into(), at: t - at, run: if run > 0.0 { t - run } else { 0.0 }, last, now: now.iter().map(|x| x.to_string()).collect(), limit: 12, used: now.len(), ..Default::default() };
     let p = |ago: f64, from: &str, name: &str, root: &String, args: &str, ran: f64, code| Past { end: t - ago, root: root.clone(), from: from.into(), chat: id(name), ran, code, args: args.into() };
-    Queue { there: true, mode: "auto".into(), away_builds: 3, away_min: 10, long_min: 3, threads: 16, kept: 4, cpu: 71, mem: 13, full: true,
+    Queue { there: true, mode: "auto".into(), ham_builds: 6, away_builds: 3, away_min: 10, long_min: 3, threads: 16, kept: 4, cpu: 71, mem: 13, full: true,
         run: vec![j(1, "Erosion pass", &beyond, "build --release", 560_000.0, 541_500.0, 1_320_000.0, &["world_gen", "noise_fields", "wgpu_core", "naga", "heightmap", "render_graph", "mesh_tools"]), j(2, "Wall jump", &beyond, "test movement", 50_000.0, 40_000.0, 66_000.0, &["movement", "physics"])],
         wait: vec![Job { first: true, ..j(3, "", &clipper, "test --locked", 80_000.0, 0.0, 60_000.0, &[]) }, j(4, "Patrol + chase", &beyond, "test ai::", 90_000.0, 0.0, 60_000.0, &[])],
         first: vec![clipper.clone()],
@@ -776,6 +776,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("settings.txt")).unwrap(), "here_builds=1\r\nmode=away\r\nkeep_free_gb=5\r\n");
         assert!(set_mode_in(&d, "fast", false).is_err());
         assert_eq!(Look::default().head(&d).mode, "away");
+        set_mode_in(&d, "ham", false).unwrap();
+        assert_eq!((Look::default().head(&d).mode.as_str(), Look::default().head(&d).ham_builds), ("ham", 6));
+        set_mode_in(&d, "away", false).unwrap();
         set_mode_in(&d, "paused", true).unwrap();
         assert_eq!(Look::default().head(&d).mode, "away", "a read-only copy writes nothing");
         // written by hand, with spaces
